@@ -298,7 +298,9 @@ async fn a_node_purges_wal_segments_and_restarts_with_everything() {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
         loop {
             let segs = stats.segments.load(std::sync::atomic::Ordering::Relaxed);
-            if segs <= 8 && log.pending_purge().is_none() {
+            let synced = stats.synced_purge_index.load(std::sync::atomic::Ordering::Relaxed);
+            if synced > 0 && segs <= 8 && log.pending_purge().is_none() {
+                assert!(synced <= stats.durable_applied.load(std::sync::atomic::Ordering::Relaxed));
                 break;
             }
             assert!(

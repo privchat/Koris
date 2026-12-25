@@ -118,3 +118,7 @@ Rust 模块直接导出独立仓库 koris-client 和 koris-protocol，固定 Git
 每组固定键空间跑八轮，不重启服务端，每轮静置 60 秒后采样。区分逻辑历史、页缓存、WAL、分配器保留，最后才执行诊断 trim。每轮检查写入、压缩进度、FD、Watch 与租约回收。过期游标必须重取快照并接收后续变更。详见独立 SDK 的 tools/k07.py。
 
 [对照 fcc4c0d](https://github.com/privchat/koris-kotlin/actions/runs/51815086038) 和 [修复 38e8883](https://github.com/privchat/koris-kotlin/actions/runs/51816320429) 各跑 8 轮 Linux Release，每版历史组 80 万次、缓存组 86.4 万次写入。两版 240 次静置检查均为 0 活跃 Watch，FD 19～20。短程 Memcheck 各四组未报丢失。修复版 16 万次 Watch 写入后，关闭周期压缩与保留 1000 revision 的静置 RSS 分别为 281.0 和 51.4 MiB。该差异来自同版不同策略。容量用例证明单热键压缩后只保留 16 个槽位。压缩组跨轮堆增长仍待归因，不能据此保证生产内存上限。
+
+## K-07B 周期归因
+
+同一实例的 /metrics 暴露三个低基数 gauge。koris_raft_snapshot_index 是已完成快照覆盖的最后日志索引，koris_raft_purged_index 是 OpenRaft 逻辑清理水位，koris_wal_synced_purge_index 只在本进程 purge 标记同步成功后推进，重启归零。标记落盘并不保证已删除所有文件，需同时观察段数。日志索引和 MVCC revision 分属不同空间，按同一时刻采样，禁止直接相减。清理内存日志时同步刷新 WAL 缓存字节。

@@ -194,6 +194,8 @@ pub struct WalStats {
     pub bytes_appended: AtomicU64,
     pub segments: AtomicU64,
     pub cached_bytes: AtomicU64,
+    /// Highest purge marker synced in this process, not a segment deletion count.
+    pub synced_purge_index: AtomicU64,
     pub checkpoints: AtomicU64,
     pub checkpoint_nanos: AtomicU64,
     /// Longest single checkpoint since the process started.
@@ -774,6 +776,7 @@ impl WalLogStore {
         self.write_synced(vec![(KIND_PURGE, purged.index, Arc::new(bytes))], Some(purged.index))
             .await?;
         let mut st = self.state.lock().unwrap();
+        self.stats.synced_purge_index.fetch_max(purged.index, Ordering::Relaxed);
         if st.pending_purge.is_some_and(|p| p.index <= purged.index) {
             st.pending_purge = None;
         }
@@ -1051,6 +1054,7 @@ impl RaftLogStorage<TypeConfig> for WalLogStore {
                 .copied()
                 .or(st.last_purged.map(|p| p.index));
             st.remove_upto(log_id.index);
+            self.stats.cached_bytes.store(st.cached_bytes as u64, Ordering::Relaxed);
             if st.last_purged.is_none_or(|p| p.index < log_id.index) {
                 st.last_purged = Some(log_id);
             }

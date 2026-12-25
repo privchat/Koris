@@ -220,6 +220,8 @@ async fn traffic_is_counted_by_method_and_watches_are_gauged() {
     assert_eq!(must(&body, "fastetcd_engine_info{engine=\"redb\"}"), 1.0);
     // Raft keeping up: 5 writes went through the log.
     let applied = must(&body, "etcd_server_proposals_applied_total");
+    assert!(must(&body, "koris_raft_snapshot_index") <= applied);
+    assert!(must(&body, "koris_raft_purged_index") <= applied);
     let committed = must(&body, "etcd_server_proposals_committed_total");
     assert!(applied >= 5.0, "applied {applied}");
     assert!(committed >= applied, "committed {committed} < applied {applied}");

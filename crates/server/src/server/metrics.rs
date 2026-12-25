@@ -139,6 +139,8 @@ pub struct Metrics {
     pub is_leader: Gauge,
     pub proposals_committed: Gauge,
     pub proposals_applied: Gauge,
+    pub raft_purged_index: Gauge,
+    pub raft_snapshot_index: Gauge,
     pub put_total: Counter,
     pub delete_total: Counter,
     pub range_total: Counter,
@@ -194,6 +196,8 @@ impl Metrics {
         let is_leader = Gauge::default();
         let proposals_committed = Gauge::default();
         let proposals_applied = Gauge::default();
+        let raft_purged_index = Gauge::default();
+        let raft_snapshot_index = Gauge::default();
         let put_total = Counter::default();
         let delete_total = Counter::default();
         let range_total = Counter::default();
@@ -230,6 +234,8 @@ impl Metrics {
             is_leader: is_leader.clone(),
             proposals_committed: proposals_committed.clone(),
             proposals_applied: proposals_applied.clone(),
+            raft_purged_index: raft_purged_index.clone(),
+            raft_snapshot_index: raft_snapshot_index.clone(),
             put_total: put_total.clone(),
             delete_total: delete_total.clone(),
             range_total: range_total.clone(),
@@ -407,6 +413,8 @@ impl Metrics {
                 "The total number of consensus proposals committed (the raft committed index)",
                 proposals_committed,
             );
+            reg.register("koris_raft_snapshot_index", "Last Raft log index included in a completed snapshot", raft_snapshot_index);
+            reg.register("koris_raft_purged_index", "Last Raft log index logically purged by OpenRaft", raft_purged_index);
             reg.register(
                 "etcd_server_proposals_applied_total",
                 "The total number of consensus proposals applied (the raft applied index)",
@@ -566,6 +574,8 @@ impl Metrics {
             .set((leader != 0 && leader == state.member_id) as i64);
         self.proposals_applied
             .set(raft_m.last_applied.map_or(0, |l| l.index) as i64);
+        self.raft_snapshot_index.set(raft_m.snapshot.map_or(0, |l| l.index) as i64);
+        self.raft_purged_index.set(raft_m.purged.map_or(0, |l| l.index) as i64);
         self.proposals_committed.set(state.committed_index() as i64);
         let ops = state.sm.mvcc().op_counts();
         catch_up(&self.put_total, ops.put);
@@ -780,6 +790,7 @@ pub struct WalMetrics {
     checkpoint_commit_max_seconds: Gauge<f64, AtomicU64>,
     bytes_appended: Counter,
     segments: Gauge,
+    synced_purge_index: Gauge,
     cached_bytes: Gauge,
     checkpoints: Counter,
     checkpoint_seconds: Counter<f64, AtomicU64>,
@@ -810,6 +821,7 @@ impl WalMetrics {
             checkpoint_commit_max_seconds: Gauge::default(),
             bytes_appended: Counter::default(),
             segments: Gauge::default(),
+            synced_purge_index: Gauge::default(),
             cached_bytes: Gauge::default(),
             checkpoints: Counter::default(),
             checkpoint_seconds: Counter::default(),
@@ -877,6 +889,11 @@ impl WalMetrics {
             "fastetcd_wal_bytes_appended",
             "Bytes appended to the raft WAL",
             self.bytes_appended.clone(),
+        );
+        reg.register(
+            "koris_wal_synced_purge_index",
+            "Highest Raft purge marker synced to WAL since startup, independent of segment deletion",
+            self.synced_purge_index.clone(),
         );
         reg.register("fastetcd_wal_segments", "Raft WAL segment files", self.segments.clone());
         reg.register(
@@ -965,6 +982,7 @@ impl WalMetrics {
             .set(load(&s.checkpoint_commit_max_nanos) as f64 / 1e9);
         catch_up(&self.bytes_appended, load(&s.bytes_appended));
         self.segments.set(load(&s.segments) as i64);
+        self.synced_purge_index.set(load(&s.synced_purge_index) as i64);
         self.cached_bytes.set(load(&s.cached_bytes) as i64);
         catch_up(&self.checkpoints, load(&s.checkpoints));
         catch_up_seconds(&self.checkpoint_seconds, load(&s.checkpoint_nanos));
