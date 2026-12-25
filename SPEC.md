@@ -123,6 +123,8 @@ Rust 模块直接导出独立仓库 koris-client 和 koris-protocol，固定 Git
 
 同一实例的 /metrics 暴露三个低基数 gauge。koris_raft_snapshot_index 是已完成快照覆盖的最后日志索引，koris_raft_purged_index 是 OpenRaft 逻辑清理水位，koris_wal_synced_purge_index 只在本进程 purge 标记同步成功后推进，重启归零。标记落盘并不保证已删除所有文件，需同时观察段数。日志索引和 MVCC revision 分属不同空间，按同一时刻采样，禁止直接相减。清理内存日志时同步刷新 WAL 缓存字节。
 
+[736fc10](https://github.com/privchat/Koris/commit/736fc10) 修复单节点 LeaderFlush 已完成时间戳随提交次数增长的问题。单节点不发送 Replicate，追加日志时也必须按完成序号回收，保留未刷盘项，队列上限 16。[常规 Release](https://github.com/privchat/koris-kotlin/actions/runs/51841097562) 与 [分配栈诊断](https://github.com/privchat/koris-kotlin/actions/runs/51841097423) 均通过。六组末轮 OpenRaft 大块存活分配均从 6814 降至 670 KiB。保留 1000 revision 的 Watch 组末轮 glibc 在用堆从 13217 降至 7314 KiB，RSS 从 47760 变为 50620 KiB。已验证队列有界，未承诺进程 RSS 上限。 [数据与复验](docs/benchmarks/k07b.md)
+
 ## Rust 客户端能力与分阶段交付
 
 > Draft · 2026-12-25 · 对象为独立仓库 `koris-client`。本节规划客户端能力，沿用 v1、K-01～04 与 K-06 线协议。下列类型及方法为建议接口名，尚未承诺为已发布 API。
