@@ -24,4 +24,6 @@ jobs:
           cargo check --locked -p koris --no-default-features --features server --bin koris
           cargo tree --locked -p koris --no-default-features --features client -e normal --prefix none > /tmp/client-tree
           if grep -E '^(koris-(raft|storage|proto)|openraft|redb|prost|tonic) ' /tmp/client-tree; then exit 1; fi
+      - name: Guard single-member flush bookkeeping in the vendored patch
+        run: cargo test --manifest-path vendor/openraft/Cargo.toml --locked --lib leader_flush_tests
       - run: cargo test --locked --workspace --no-fail-fast

@@ -113,6 +113,15 @@ change with fastetcd's references taken out of its comments.
 The #167 and #57 changes are not offered upstream yet (0.10 has its own
 transfer_leader).
 
+## Koris K-07B amendment
+
+A single-member leader does not send Replicate commands. Trim completed
+LeaderFlush timestamps before appending the next one as well as before
+checking stalls. The completion counter is published before the semaphore
+permit is released. At most 16 pending timestamps are needed. This leaves
+flush notification, quorum calculation and the oldest pending time intact.
+Run the excluded crate's leader_flush_tests in addition to the workspace suite.
+
 ## Dropping it
 
 When an openraft release does this itself (0.10's IO pipeline separates

@@ -151,14 +151,63 @@ impl<C: RaftTypeConfig> Default for LeaderFlush<C> {
 }
 
 impl<C: RaftTypeConfig> LeaderFlush<C> {
-    /// Whether the oldest unflushed append was submitted `after` ago or
-    /// longer.
-    fn stalled(&mut self, after: Duration) -> bool {
+    fn discard_flushed(&mut self) {
         let done = *self.flushed_rx.borrow();
         while self.times.front().is_some_and(|(seq, _)| *seq < done) {
             self.times.pop_front();
         }
+    }
+
+    fn record_submission(&mut self) {
+        // A single-member leader never runs Replicate. Reclaim completed
+        // timestamps here too, after acquiring the permit. The forwarder
+        // publishes completion before it returns a permit.
+        self.discard_flushed();
+        debug_assert!(self.times.len() < MAX_UNFLUSHED_LEADER_APPENDS);
+        self.times.push_back((self.submitted, std::time::Instant::now()));
+        self.submitted += 1;
+    }
+
+    /// Whether the oldest unflushed append was submitted `after` ago or
+    /// longer.
+    fn stalled(&mut self, after: Duration) -> bool {
+        self.discard_flushed();
         self.times.front().is_some_and(|(_, t)| t.elapsed() >= after)
+    }
+}
+
+#[cfg(test)]
+mod leader_flush_tests {
+    use super::{Duration, LeaderFlush, MAX_UNFLUSHED_LEADER_APPENDS};
+    use crate::engine::testing::UTConfig;
+
+    #[test]
+    fn single_node_does_not_accumulate_completed_timestamps() {
+        let mut f = LeaderFlush::<UTConfig>::default();
+        // Single-member groups never issue Replicate or call stalled().
+        for n in 0..160_000 {
+            f.flushed_tx.send_replace(n);
+            f.record_submission();
+        }
+        assert_eq!(f.times.len(), 1);
+        assert!(f.times.capacity() <= MAX_UNFLUSHED_LEADER_APPENDS);
+        assert_eq!(f.times[0].0, 159_999);
+    }
+
+    #[test]
+    fn partial_flush_keeps_the_oldest_unfinished_append() {
+        let mut f = LeaderFlush::<UTConfig>::default();
+        for _ in 0..MAX_UNFLUSHED_LEADER_APPENDS {
+            f.record_submission();
+        }
+        let oldest = f.times[1];
+        f.flushed_tx.send_replace(1);
+        f.record_submission();
+        assert_eq!(f.times.len(), MAX_UNFLUSHED_LEADER_APPENDS);
+        assert_eq!(f.times[0], oldest);
+        assert!(f.stalled(Duration::ZERO));
+        f.flushed_tx.send_replace(f.submitted);
+        assert!(!f.stalled(Duration::ZERO));
     }
 }
 
@@ -833,8 +882,7 @@ where
             rx,
             _permit: permit,
         };
-        self.leader_flush.times.push_back((self.leader_flush.submitted, std::time::Instant::now()));
-        self.leader_flush.submitted += 1;
+        self.leader_flush.record_submission();
         let pending = match &self.leader_flush.tx {
             Some(fwd) => match fwd.send(pending) {
                 Ok(()) => return Ok(()),
