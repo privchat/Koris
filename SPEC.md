@@ -33,7 +33,7 @@ bizType 1 表示 v1。关联与分帧由 msgtrans 负责。UTF-8 JSON 请求含 
 | 12 | 未支持的版本或操作 |
 | 13 / 14 | 响应异常 / 正在排空 |
 
-管理命令来自显式白名单。支持 auth.authenticate、auth.enable、auth.disable、auth.status、auth.user.*、auth.role.*、cluster.member.*、maintenance 的一元操作，具体集合见 crates/server/src/wire.rs。权限检查复用现有服务。内部节点管理与快照流不向 v1 客户端开放。独立监控端口提供 /livez、/readyz 和 /metrics。监控线程对完整路由持弱引用，避免延长存储生命周期。
+管理命令来自显式白名单。支持 auth.authenticate、auth.enable、auth.disable、auth.status、auth.user.*、auth.role.*、cluster.member.*、maintenance 的一元操作，具体集合见 crates/server/src/server/wire.rs。权限检查复用现有服务。内部节点管理与快照流不向 v1 客户端开放。独立监控端口提供 /livez、/readyz 和 /metrics。监控线程对完整路由持弱引用，避免延长存储生命周期。
 
 ### Watch 与配置
 
@@ -53,7 +53,7 @@ koris 启动先开放独立的监控端口，/readyz 保持未就绪。msgtrans 
 
 ## 名称与兼容边界
 
-Koris 由 koris-server、koris-raft、koris-storage、koris-proto 和 koris-migrate 组成。Rust 端维护本协议和行为，独立 koris-kotlin 在 CI 中固定完整服务端提交。包名调整不改变 bizType 1、持久化格式及已有节点的 peer RPC 名称。新旧客户端互通通过真实请求与重启验收。
+Koris 由 koris、koris-raft、koris-storage、koris-proto 和 koris-migrate 组成。Rust 端维护本协议和行为，独立 koris-kotlin 在 CI 中固定完整服务端提交。包名调整不改变 bizType 1、持久化格式及已有节点的 peer RPC 名称。新旧客户端互通通过真实请求与重启验收。
 
 ## K-01～04 · v1 增量契约
 
@@ -99,3 +99,13 @@ korisctl 使用 status、members、leases、ttl ID、get KEY 和 login USER。�
 启动探针与进度采样使用独立线程。EarlyServer 负责该线程的生存期。即使启动未安装完整路由或主运行时被阻塞，释放所有者也必须能够取消采样和监听、等待独立线程结束、释放监听端口。单次进程启动时的固定残留与持续写入时的 RSS 增长应分开验收。
 
 [修复后 Linux Memcheck](https://github.com/privchat/koris-kotlin/actions/runs/51777889152) 检查了仅写 200 次和 Watch 200、600、2,000 次的独立进程。确定、间接、可能丢失的分配均为 0。该结果验证监控线程退出路径。长稳曲线来自修复前的 ec2fe54，生产容量仍需按部署负载验收。
+
+## Rust 模块与 K-07 资源策略
+
+Cargo 包、库、服务二进制统一为 `koris`。默认启用 server 和 client，可分别关闭。
+`koris::protocol` 仅依赖 serde 与 serde_json，定义 v1 Command、Reply、Error、1 MiB 载荷上限和消息类型 1/2/3（请求、Watch、会话探测）。
+`koris::client::Client` 复用连接，供 korisctl 和真实进程测试调用。远端须指定 SPKI pin。
+`koris::server` 独占 Raft、存储及内部 protobuf。CI 单独编译三种组合，检查客户端依赖树。
+
+周期压缩只由 leader 提议。省略 retention 且 expected-nodes 为正时保留 max(10000, 100 × 节点数) 个 revision，否则默认关闭。显式 0 关闭周期压缩，正值直接指定窗口。默认每 15 秒检查，间隔必须为正。停机时取消并等待该任务。磁盘紧急回收独立生效。部署窗口按峰值 revision/s × 最大离线秒数留余量，越过压缩水位必须重拉快照。
+默认页、值、WAL 缓存分别取可用内存约 15%、5%、5%，上限 256、128、64 MiB，无法检测时取上限。可分别覆盖或独占使用 --cache-budget-bytes（至少 1 MiB，按 3:1:1 分配，余数归页缓存，值缓存按 16 分片向下取整）。预算不包含索引、历史、连接和分配器，不能据此推断 RSS 硬上限。

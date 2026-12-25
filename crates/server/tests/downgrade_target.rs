@@ -14,8 +14,8 @@ use std::time::Duration;
 use koris_proto::etcdserverpb as pb;
 use koris_proto::etcdserverpb::maintenance_server::Maintenance as _;
 use koris_raft::version_gate::{GateError, MembersAtLeast};
-use koris_server::maintenance::MaintenanceService;
-use koris_server::ServerState;
+use koris::server::maintenance::MaintenanceService;
+use koris::server::ServerState;
 use tonic::{Code, Request};
 
 fn as_version(state: &Arc<ServerState>, version: &str) -> Arc<ServerState> {
@@ -90,12 +90,12 @@ async fn the_leader_clears_a_target_every_member_runs() {
     let newer = as_version(&h.state, "1.46.0");
     downgrade(&newer, ENABLE, "1.45.0").await.unwrap();
     // Not finished while this member answers as 1.46.
-    koris_server::downgrade::follow(newer.clone());
+    koris::server::downgrade::follow(newer.clone());
     tokio::time::sleep(Duration::from_secs(6)).await;
     assert!(info(&newer).await.enabled, "cleared while a member runs 1.46");
     // Restarted onto the target (here, answering as it).
     let at_target = as_version(&h.state, "1.45.2");
-    koris_server::downgrade::follow(at_target.clone());
+    koris::server::downgrade::follow(at_target.clone());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while info(&at_target).await.enabled {
         assert!(tokio::time::Instant::now() < deadline, "the finished downgrade was never cleared");

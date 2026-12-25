@@ -185,7 +185,7 @@ async fn a_lease_grant_with_ttl_0_gets_the_minimum_ttl() {
     let mut lease = LeaseClient::connect(h.endpoint.clone()).await.unwrap();
     for ttl in [0, -5] {
         let r = lease.lease_grant(pb::LeaseGrantRequest { ttl, id: 0 }).await.unwrap().into_inner();
-        assert_eq!(r.ttl, koris_server::lease::MIN_LEASE_TTL_SECS, "TTL {ttl}");
+        assert_eq!(r.ttl, koris::server::lease::MIN_LEASE_TTL_SECS, "TTL {ttl}");
         assert!(r.id != 0);
     }
 }

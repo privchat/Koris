@@ -6,7 +6,7 @@ use std::sync::Arc;
 use openraft::BasicNode;
 use tempfile::tempdir;
 
-use koris_server::admin;
+use koris::server::admin;
 use koris_storage::mvcc::{Mutation, MvccStore};
 use koris_storage::redb_engine::RedbEngine;
 use koris_storage::KvStore;

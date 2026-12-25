@@ -11,13 +11,13 @@ use std::sync::Arc;
 async fn metrics_endpoint_exposes_etcd_compatible_names() {
     let h = start_test_server_full().await;
 
-    let m = koris_server::metrics::Metrics::new();
+    let m = koris::server::metrics::Metrics::new();
     // A random loopback address, so nothing else takes the port between
     // this probe and the server's own bind (#63).
     let listener = tokio::net::TcpListener::bind((spawned::random_loopback(), 0)).await.unwrap();
     let bound = listener.local_addr().unwrap();
     drop(listener);
-    koris_server::metrics::spawn_server(bound, m, Arc::new(reconstruct(&h)));
+    koris::server::metrics::spawn_server(bound, m, Arc::new(reconstruct(&h)));
 
     // Wait briefly for the server to come up.
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -61,7 +61,7 @@ async fn metrics_endpoint_exposes_etcd_compatible_names() {
 
 // Pull the inner state out of the test handles. ServerState isn't
 // `Default` so we re-use the one the harness already built.
-fn reconstruct(h: &common::TestServerHandles) -> koris_server::ServerState {
+fn reconstruct(h: &common::TestServerHandles) -> koris::server::ServerState {
     (*h.state).clone()
 }
 
@@ -74,10 +74,10 @@ use koris_proto::etcdserverpb::kv_client::KvClient;
 use koris_proto::etcdserverpb::kv_server::KvServer;
 use koris_proto::etcdserverpb::watch_client::WatchClient;
 use koris_proto::etcdserverpb::watch_server::WatchServer;
-use koris_server::auth::AuthInterceptor;
-use koris_server::kv::KvService;
-use koris_server::watch::WatchService;
-use koris_server::ServerState;
+use koris::server::auth::AuthInterceptor;
+use koris::server::kv::KvService;
+use koris::server::watch::WatchService;
+use koris::server::ServerState;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 
@@ -91,7 +91,7 @@ async fn client_port(state: Arc<ServerState>) -> String {
     let app: axum::Router = routes.routes().into_axum_router().layer(
         axum::middleware::from_fn_with_state(
             state.traffic.clone(),
-            koris_server::traffic::grpc_middleware,
+            koris::server::traffic::grpc_middleware,
         ),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -114,7 +114,7 @@ async fn metrics_url(state: Arc<ServerState>) -> String {
     let listener = tokio::net::TcpListener::bind((spawned::random_loopback(), 0)).await.unwrap();
     let bound = listener.local_addr().unwrap();
     drop(listener);
-    koris_server::metrics::spawn_server(bound, koris_server::metrics::Metrics::new(), state);
+    koris::server::metrics::spawn_server(bound, koris::server::metrics::Metrics::new(), state);
     let url = format!("http://{bound}/metrics");
     for _ in 0..50 {
         if reqwest::get(&url).await.is_ok() {

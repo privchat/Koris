@@ -6,7 +6,7 @@
 //!   - `auth_roles` — `rolename -> bincode(StoredRole)`
 //!
 //! Phase 1 stores the data; permission enforcement on KV is wired
-//! through a tonic interceptor (see `crates/server/src/auth.rs`).
+//! through a tonic interceptor (see `crates/server/src/server/auth.rs`).
 
 use serde::{Deserialize, Serialize};
 

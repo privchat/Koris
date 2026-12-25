@@ -13,9 +13,9 @@ use std::time::Duration;
 use koris_raft::kv_log_store::KvLogStore;
 use koris_raft::types::{NodeId, TypeConfig};
 use koris_raft::FastetcdStateMachine;
-use koris_server::recovery::{RecoveryAlarm, RecoveryRecord};
-use koris_server::space::SpaceConfig;
-use koris_server::ServerState;
+use koris::server::recovery::{RecoveryAlarm, RecoveryRecord};
+use koris::server::space::SpaceConfig;
+use koris::server::ServerState;
 use koris_storage::mvcc::MvccStore;
 use koris_storage::redb_engine::RedbEngine;
 use koris_storage::{KvStore, WriteBatch, WriteOptions};
@@ -26,7 +26,7 @@ async fn serve(state: Arc<ServerState>) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, koris_server::health::router(state)).await.unwrap();
+        axum::serve(listener, koris::server::health::router(state)).await.unwrap();
     });
     format!("http://{addr}")
 }
@@ -155,7 +155,7 @@ async fn no_leader_fails_health_and_readyz_not_livez() {
 async fn serve_metrics(state: Arc<ServerState>) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = koris_server::metrics::router(koris_server::metrics::Metrics::new(), state).await;
+    let app = koris::server::metrics::router(koris::server::metrics::Metrics::new(), state).await;
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -199,8 +199,8 @@ async fn the_metrics_listener_reports_no_leader() {
 #[tokio::test]
 async fn the_metrics_listener_answers_while_the_member_starts() {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let mut startup = koris_server::startup::Startup::new();
-    let early = koris_server::metrics::spawn_early_server(port, startup.status());
+    let mut startup = koris::server::startup::Startup::new();
+    let early = koris::server::metrics::spawn_early_server(port, startup.status());
     let base = format!("http://{port}");
     let mut tries = 0;
     let (code, body) = loop {
@@ -235,7 +235,7 @@ async fn the_metrics_listener_answers_while_the_member_starts() {
 
     // Serving: the member's own answers.
     let h = start_test_server_full().await;
-    early.install(koris_server::metrics::Metrics::new(), h.state.clone()).await;
+    early.install(koris::server::metrics::Metrics::new(), h.state.clone()).await;
     assert_eq!(get(&base, "/livez").await, (200, "ok\n".into()));
     assert_eq!(get(&base, "/readyz").await, (200, "ok\n".into()));
     assert_eq!(get(&base, "/health").await, (200, r#"{"health":"true","reason":""}"#.into()));
@@ -251,27 +251,27 @@ async fn the_metrics_listener_answers_while_the_member_starts() {
 /// fastetcd, #138), so a kubelet can still restart a start that is stuck.
 #[test]
 fn a_stalled_start_fails_livez() {
-    let r = koris_server::startup::StartupReport {
+    let r = koris::server::startup::StartupReport {
         phase: "data_file_open",
         since_start: Duration::from_secs(300),
         in_phase: Duration::from_secs(300),
-        since_progress: koris_server::startup::STALL,
+        since_progress: koris::server::startup::STALL,
         repair: Some(0.3),
         done: false,
-        stall: koris_server::startup::STALL,
+        stall: koris::server::startup::STALL,
     };
-    let resp = koris_server::metrics::starting_response(&r, "/livez");
+    let resp = koris::server::metrics::starting_response(&r, "/livez");
     assert_eq!(resp.status().as_u16(), 503);
-    let ok = koris_server::startup::StartupReport { since_progress: Duration::from_secs(3), ..r };
-    assert_eq!(koris_server::metrics::starting_response(&ok, "/livez").status().as_u16(), 200);
+    let ok = koris::server::startup::StartupReport { since_progress: Duration::from_secs(3), ..r };
+    assert_eq!(koris::server::metrics::starting_response(&ok, "/livez").status().as_u16(), 200);
 }
 
 #[tokio::test]
 async fn dropping_early_metrics_releases_listener_before_install() {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     for _ in 0..3 {
-        let startup = koris_server::startup::Startup::new();
-        let early = koris_server::metrics::spawn_early_server(port, startup.status());
+        let startup = koris::server::startup::Startup::new();
+        let early = koris::server::metrics::spawn_early_server(port, startup.status());
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while tokio::net::TcpStream::connect(port).await.is_err() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;

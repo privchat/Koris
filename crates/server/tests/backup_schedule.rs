@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use koris_raft::types::NodeId;
-use koris_server::backup::{self, BackupConfig, MembershipRoles, Scheduler};
+use koris::server::backup::{self, BackupConfig, MembershipRoles, Scheduler};
 use koris_storage::mvcc::{Mutation, MvccStore};
 use koris_storage::redb_engine::RedbEngine;
 use koris_storage::KvStore;

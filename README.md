@@ -71,3 +71,26 @@ Koris is derived from [fastetcd](https://github.com/glennswest/fastetcd). See [L
 For a planned handoff or recovery after leader loss, opt into `session.portable.grant`. The Kotlin adapter exposes this as `registerPortableSession`. Use `resumeSession` on the new leader with the same namespace and authentication token. The handle authorizes handoff even if the old connection is still open. Keep it in memory and replace it after every successful transfer.
 
 Koris uses a lease-bound key under `/koris/v1/sessions/{namespace}/` and a compare-and-swap transaction to select one winner. Restrict writes to trusted registration clients. Each portable renewal also reads the key. Ordinary sessions avoid this cost. Recreate watches after moving and reconcile application state if a reply is lost. A registration lease does not fence business writes.
+
+## Rust API
+
+The Cargo package and server binary are both named `koris`. The default build
+includes `koris::server` and `koris::client`. Both use `koris::protocol`.
+For a client application, disable default features and enable only `client`.
+For payload types alone, disable default features without enabling either role.
+
+```rust
+use koris::{client::Client, protocol::{Command, Reply}};
+
+async fn status() -> anyhow::Result<Reply> {
+    let client = Client::connect("127.0.0.1:2379".parse()?, None, None).await?;
+    let reply = client.request(Command {
+        op: "maintenance.status".into(), body: serde_json::json!({}), token: None,
+    }).await;
+    client.disconnect().await?;
+    reply
+}
+```
+
+Remote addresses require a pinned TLS public key. Reuse one client across
+requests. The Rust client exposes request/reply operations only.

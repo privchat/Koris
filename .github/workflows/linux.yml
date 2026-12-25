@@ -17,4 +17,11 @@ jobs:
         with:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Verify independent Rust entry points
+        run: |
+          cargo check --locked -p koris --no-default-features --lib
+          cargo check --locked -p koris --no-default-features --features client --bin korisctl
+          cargo check --locked -p koris --no-default-features --features server --bin koris
+          cargo tree --locked -p koris --no-default-features --features client -e normal --prefix none > /tmp/client-tree
+          if grep -E '^(koris-(raft|storage|proto)|openraft|redb|prost|tonic) ' /tmp/client-tree; then exit 1; fi
       - run: cargo test --locked --workspace --no-fail-fast

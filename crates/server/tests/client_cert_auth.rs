@@ -37,12 +37,12 @@ use koris_proto::etcdserverpb::watch_server::WatchServer;
 use koris_raft::kv_log_store::KvLogStore;
 use koris_raft::types::{NodeId, TypeConfig};
 use koris_raft::FastetcdStateMachine;
-use koris_server::auth::{AuthInterceptor, AuthService};
-use koris_server::kv::KvService;
-use koris_server::maintenance::MaintenanceService;
-use koris_server::tls::{Port, TlsFiles};
-use koris_server::watch::WatchService;
-use koris_server::ServerState;
+use koris::server::auth::{AuthInterceptor, AuthService};
+use koris::server::kv::KvService;
+use koris::server::maintenance::MaintenanceService;
+use koris::server::tls::{Port, TlsFiles};
+use koris::server::watch::WatchService;
+use koris::server::ServerState;
 use koris_storage::mvcc::MvccStore;
 use koris_storage::redb_engine::RedbEngine;
 

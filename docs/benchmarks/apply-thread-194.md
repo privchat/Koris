@@ -25,7 +25,7 @@ worth asking again with that node's numbers.
 
 ## How it was measured
 
-- **Probe** (`crates/server/src/runtime_probe.rs`). A plain OS thread
+- **Probe** (`crates/server/src/server/runtime_probe.rs`). A plain OS thread
   spawns an empty task on the runtime every 10 ms and records the time
   from the spawn to the task's first poll. That is the wait any woken
   task has, the apply task included.

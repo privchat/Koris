@@ -24,12 +24,12 @@ use koris_raft::wal_log_store::{wal_dir, WalLogOptions, WalLogStore};
 use koris_raft::network::{GrpcNetworkFactory, RaftPeerService};
 use koris_raft::types::{NodeId, TypeConfig};
 use koris_raft::FastetcdStateMachine;
-use koris_server::cluster::ClusterService;
-use koris_server::kv::KvService;
-use koris_server::lease::LeaseService;
-use koris_server::maintenance::MaintenanceService;
-use koris_server::watch::WatchService;
-use koris_server::ServerState;
+use koris::server::cluster::ClusterService;
+use koris::server::kv::KvService;
+use koris::server::lease::LeaseService;
+use koris::server::maintenance::MaintenanceService;
+use koris::server::watch::WatchService;
+use koris::server::ServerState;
 use koris_storage::mvcc::MvccStore;
 use koris_storage::redb_engine::RedbEngine;
 
@@ -88,7 +88,7 @@ async fn start_node(
     let forwarder = koris_raft::WriteForwarder::new(peers.clone());
     let state = Arc::new(ServerState::new(raft.clone(), sm, 7, id, forwarder));
     let kv = KvService::new(state.clone());
-    let test_dir: koris_server::cluster::MemberDirectory =
+    let test_dir: koris::server::cluster::MemberDirectory =
         std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::BTreeMap::new()));
     ClusterService::seed_self(
         &test_dir,
@@ -99,7 +99,7 @@ async fn start_node(
     )
     .await;
     // As main does: routes and MemberList follow the membership (#211).
-    koris_server::cluster::follow_membership(raft.clone(), peers.clone(), test_dir.clone(), id);
+    koris::server::cluster::follow_membership(raft.clone(), peers.clone(), test_dir.clone(), id);
     let cluster_svc = ClusterService::new(state.clone(), id, peers.clone(), test_dir);
     let maintenance = MaintenanceService::new(state.clone());
     let watch = WatchService::new(state.clone());
@@ -1236,7 +1236,7 @@ async fn put_versions_switch_on_every_member_and_survive_compaction() {
     let nodes = [&n1, &n2, &n3];
     for n in nodes {
         // As main does.
-        koris_server::put_versions::follow(n.state.clone());
+        koris::server::put_versions::follow(n.state.clone());
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while !nodes.iter().all(|n| n.state.sm.mvcc().has_put_versions()) {

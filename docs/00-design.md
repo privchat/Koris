@@ -234,7 +234,7 @@ The same methods are served as etcd's v3 JSON gateway (`POST /v3/...`).
    read, as in etcd.
 6. Sort (`sort_order`, `sort_target`) and the `min`/`max` mod and create
    revision filters are applied to the result as etcd's `executeRange`
-   does (#154, `crates/server/src/range_options.rs`): with either, the
+   does (#154, `crates/server/src/server/range_options.rs`): with either, the
    range is read whole, filtered, sorted (stably; NONE with a target
    other than KEY is ascending), then cut to `limit` with `more`; `count`
    is the count before the filters. clientv3's `concurrency` Mutex and

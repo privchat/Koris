@@ -1744,6 +1744,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "koris"
+version = "1.45.2"
+dependencies = [
+ "anyhow",
+ "argon2",
+ "async-trait",
+ "axum 0.7.9",
+ "base64 0.22.1",
+ "bcrypt",
+ "bincode",
+ "clap",
+ "etcd-client",
+ "futures",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "koris-proto",
+ "koris-raft",
+ "koris-storage",
+ "msgtrans",
+ "openraft",
+ "prometheus-client",
+ "prost 0.13.5",
+ "rand 0.8.6",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-stream",
+ "tonic 0.12.3",
+ "tonic-health",
+ "tower 0.5.3",
+ "tracing",
+ "tracing-subscriber",
+ "x509-parser 0.16.0",
+]
+
+[[package]]
 name = "koris-migrate"
 version = "1.45.2"
 dependencies = [
@@ -1793,51 +1838,6 @@ dependencies = [
  "tokio",
  "tonic 0.12.3",
  "tracing",
-]
-
-[[package]]
-name = "koris-server"
-version = "1.45.2"
-dependencies = [
- "anyhow",
- "argon2",
- "async-trait",
- "axum 0.7.9",
- "base64 0.22.1",
- "bcrypt",
- "bincode",
- "clap",
- "etcd-client",
- "futures",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-util",
- "koris-proto",
- "koris-raft",
- "koris-storage",
- "msgtrans",
- "openraft",
- "prometheus-client",
- "prost 0.13.5",
- "rand 0.8.6",
- "rcgen",
- "reqwest",
- "rustls",
- "rustls-pemfile",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.18",
- "tokio",
- "tokio-stream",
- "tonic 0.12.3",
- "tonic-health",
- "tower 0.5.3",
- "tracing",
- "tracing-subscriber",
- "x509-parser 0.16.0",
 ]
 
 [[package]]

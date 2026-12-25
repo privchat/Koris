@@ -47,3 +47,5 @@ RT-06、08 已在 macOS ARM64 验证回环 TLS、错误 CA 拒绝、鉴权写入
 - [ ] K-07 生产容量边界仍待验。按部署的峰值 revision 速率和最长回放要求设置保留窗口，长周期复核压缩后堆、FD、Watch 与重同步次数。
 - [x] 独立 koris-kotlin 已在本地完成拆分。移除 neton-koris，保留通用发现与配置接口。macOS ARM64 通过 SDK 依赖检查、TLS、三节点切主及应用支付验收。Linux x64 和 ARM64 编译通过。
 - [x] SDK Linux 互通和应用支付验收通过。
+
+- [x] K-07 Rust 三入口独立构建、显式关闭周期压缩、三项缓存联合预算。Linux Release 对照另记于 docs/benchmarks/k07.md。

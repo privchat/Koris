@@ -142,9 +142,9 @@ async fn a_periodic_backup_restores_into_a_new_data_dir() {
         .revision;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let file = loop {
-        if let Some(path) = koris_server::backup::list(&a.with_extension("snapshots"))
+        if let Some(path) = koris::server::backup::list(&a.with_extension("snapshots"))
             .into_iter()
-            .find(|p| koris_server::backup::verify(p).is_ok_and(|h| h.revision == last_rev))
+            .find(|p| koris::server::backup::verify(p).is_ok_and(|h| h.revision == last_rev))
         {
             break path;
         }
@@ -157,7 +157,7 @@ async fn a_periodic_backup_restores_into_a_new_data_dir() {
     m.child.kill().await.unwrap();
     let size = std::fs::metadata(&file).unwrap().len();
 
-    let header = koris_server::backup::verify(&file).expect("a checksummed backup file");
+    let header = koris::server::backup::verify(&file).expect("a checksummed backup file");
     assert_eq!(
         header.revision, last_rev,
         "the snapshot holds the last write"

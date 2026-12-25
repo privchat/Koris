@@ -1,31 +1,36 @@
 //! Real msgtrans client for binary-level storage and lifecycle regression.
 #![allow(dead_code)]
+use koris::{
+    client::Client,
+    protocol::{Command, Reply},
+};
 use koris_proto::etcdserverpb::*;
-use msgtrans::{RequestOptions, TcpClientConfig, TransportClient, TransportClientBuilder};
 use tonic::{Response, Status};
-pub struct KvClient(TransportClient);
+pub struct KvClient(Client);
 macro_rules! method {
- ($name:ident,$op:literal,$req:ty,$resp:ty) => {
- pub async fn $name(&mut self, req:$req)->Result<Response<$resp>,Status> {
- let payload=serde_json::to_vec(&serde_json::json!({"op":$op,"body":req})).unwrap();
- let reply=self.0.request_with_options(payload.into(),RequestOptions::default().biz_type(1)).await.map_err(|e|Status::unavailable(e.to_string()))?;
- let mut body:serde_json::Value=serde_json::from_slice(&reply).unwrap();
- if let Some(e)=body.get("error") {
- return Err(Status::new(tonic::Code::from_i32(e["code"].as_i64().unwrap() as i32),e["message"].as_str().unwrap()))
- }
- Ok(Response::new(serde_json::from_value(body["result"].take()).unwrap()))
- }
- };
+    ($name:ident,$op:literal,$req:ty,$resp:ty) => {
+        pub async fn $name(&mut self, req: $req) -> Result<Response<$resp>, Status> {
+            let input = Command {
+                op: $op.into(),
+                body: serde_json::to_value(req).unwrap(),
+                token: None,
+            };
+            match self
+                .0
+                .request(input)
+                .await
+                .map_err(|e| Status::unavailable(e.to_string()))?
+            {
+                Reply::Error(e) => Err(Status::new(tonic::Code::from_i32(e.code), e.message)),
+                Reply::Result(v) => Ok(Response::new(serde_json::from_value(v).unwrap())),
+            }
+        }
+    };
 }
 impl KvClient {
     pub async fn connect(url: String) -> anyhow::Result<Self> {
         let addr = url.strip_prefix("http://").unwrap_or(&url);
-        let mut client = TransportClientBuilder::new()
-            .protocol(TcpClientConfig::new(addr)?)
-            .build()
-            .await?;
-        client.connect().await?;
-        Ok(Self(client))
+        Ok(Self(Client::connect(addr.parse()?, None, None).await?))
     }
     method!(put, "kv.put", PutRequest, PutResponse);
     method!(range, "kv.range", RangeRequest, RangeResponse);

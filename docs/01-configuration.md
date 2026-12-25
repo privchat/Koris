@@ -184,7 +184,7 @@ exclusively and refuses if it is in use.
 | `fastetcd fsck [--repair]` | Check structure, format version, raft membership and MVCC counters; `--repair` fixes the raft/format metadata. |
 | `fastetcd defrag` | Return freed pages to the filesystem; works on a full volume with no quorum. |
 | `fastetcd sizing --nodes N [--pods-per-node P]` | Volume size for a cluster shape, with the arithmetic. Needs no data dir. |
-| `fastetcd persisted-requests` | The client requests in the member's raft log, from its first entry, one JSON object per line, for etcd's robustness suite (#195; format in `crates/server/src/persisted_requests.rs`). Reads the WAL without changing it, so unlike the others it also runs on a running member. Fails unless the member ran with `--wal-keep-purged` from its start and never installed a snapshot. |
+| `fastetcd persisted-requests` | The client requests in the member's raft log, from its first entry, one JSON object per line, for etcd's robustness suite (#195; format in `crates/server/src/server/persisted_requests.rs`). Reads the WAL without changing it, so unlike the others it also runs on a running member. Fails unless the member ran with `--wal-keep-purged` from its start and never installed a snapshot. |
 
 ## Other binaries
 

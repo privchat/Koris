@@ -10,16 +10,16 @@ use tonic::transport::Server;
 use koris_proto::koris_raft::raft_peer_server::RaftPeerServer;
 use koris_raft::wal_log_store::WalLogStore;
 use koris_raft::network::{GrpcNetworkFactory, RaftPeerService};
-use koris_server::tls::{check_peer_url_schemes, Port, TlsFiles};
+use koris::server::tls::{check_peer_url_schemes, Port, TlsFiles};
 use koris_raft::types::{NodeId, TypeConfig};
 use koris_raft::FastetcdStateMachine;
-use koris_server::auth::{AuthInterceptor, AuthService};
-use koris_server::cluster::ClusterService;
-use koris_server::kv::KvService;
-use koris_server::lease::LeaseService;
-use koris_server::maintenance::MaintenanceService;
-use koris_server::watch::WatchService;
-use koris_server::ServerState;
+use koris::server::auth::{AuthInterceptor, AuthService};
+use koris::server::cluster::ClusterService;
+use koris::server::kv::KvService;
+use koris::server::lease::LeaseService;
+use koris::server::maintenance::MaintenanceService;
+use koris::server::watch::WatchService;
+use koris::server::ServerState;
 use koris_storage::mvcc::MvccStore;
 
 /// Raft-backed MVCC store.
@@ -267,7 +267,7 @@ struct Args {
     #[arg(
         long,
         default_value = "10s",
-        value_parser = koris_server::watch::parse_go_duration,
+        value_parser = koris::server::watch::parse_go_duration,
         alias = "experimental-watch-progress-notify-interval"
     )]
     watch_progress_notify_interval: std::time::Duration,
@@ -279,19 +279,13 @@ struct Args {
     #[arg(long, default_value_t = 1800)]
     snapshot_interval_secs: u64,
 
-    /// Auto-compaction retention, in revisions. Keeps the most recent N
-    /// key revisions and compacts older history, bounding the MVCC store
-    /// (and therefore snapshot cost). `0` disables it (the default) —
-    /// under Kubernetes the apiserver drives compaction itself. Matches
-    /// etcd's `--auto-compaction-retention` in `revision` mode.
-    #[arg(long, default_value_t = 0)]
-    auto_compaction_retention: i64,
+    /// Revisions to retain. Explicit zero disables periodic compaction.
+    /// If omitted, derive from expected nodes or disable when unspecified.
+    #[arg(long, value_parser=clap::value_parser!(i64).range(0..))]
+    auto_compaction_retention: Option<i64>,
 
-    /// How often the auto-compaction ticker runs, in seconds.
-    #[arg(
-        long,
-        default_value_t = 300
-    )]
+    /// Seconds between leader compaction checks.
+    #[arg(long, default_value_t = 15, value_parser=clap::value_parser!(u64).range(1..))]
     auto_compaction_interval_secs: u64,
 
     /// Ceiling on the store's on-disk footprint, in bytes. `0` (the
@@ -391,7 +385,7 @@ struct Args {
     /// dominates the estimate.
     #[arg(
         long,
-        default_value_t = koris_server::sizing::DEFAULT_PODS_PER_NODE
+        default_value_t = koris::server::sizing::DEFAULT_PODS_PER_NODE
     )]
     expected_pods_per_node: u64,
 
@@ -421,14 +415,16 @@ struct Args {
     )]
     value_cache_max_entry_bytes: u64,
 
-    /// The storage engine's (redb's) own page cache, in bytes. redb's
-    /// default is 1 GiB; koris sets 256 MiB, so memory stays near
-    /// this plus `--value-cache-bytes` plus the key index (upstream #82).
-    #[arg(
-        long,
-        default_value_t = 256 * 1024 * 1024
-    )]
-    engine_cache_bytes: u64,
+    /// Combined page/value/WAL cache targets (3:1:1). Not an RSS limit.
+    #[arg(long, conflicts_with_all=["engine_cache_bytes","value_cache_bytes","wal_cache_bytes"],
+          value_parser=clap::value_parser!(u64).range(1048576..))]
+    cache_budget_bytes: Option<u64>,
+
+    /// Page cache bytes (default 15% of available memory, capped at 256 MiB).
+    #[arg(long)]
+    engine_cache_bytes: Option<u64>,
+
+
 
     /// Size each raft WAL segment is preallocated to (upstream #85). The
     /// raft log is appended to these files in `<data-dir>/wal/`; a
@@ -447,10 +443,9 @@ struct Args {
     #[arg(long, default_value_t = 0)]
     wal_max_bytes: u64,
 
-    /// Recent raft log entries kept in RAM, in bytes, so replicating to
-    /// a follower rarely reads the WAL back from disk.
-    #[arg(long, default_value_t = 64 * 1024 * 1024)]
-    wal_cache_bytes: u64,
+    /// WAL cache bytes (default 5% of available memory, capped at 64 MiB).
+    #[arg(long)]
+    wal_cache_bytes: Option<u64>,
 
     /// Keep the WAL segments a purge covers on disk instead of deleting
     /// them, as etcd keeps its WAL files, so `koris persisted-requests`
@@ -517,7 +512,7 @@ struct Args {
         value_enum,
         default_value = "restore"
     )]
-    on_corruption: koris_server::recovery::OnCorruption,
+    on_corruption: koris::server::recovery::OnCorruption,
 
     /// Largest client request, in bytes, as etcd's `--max-request-bytes`
     /// (upstream #54): a write whose log entry is larger is refused with
@@ -592,7 +587,7 @@ enum Command {
         nodes: u64,
         /// Average pods per node. `max-pods` defaults to 110; real
         /// clusters average far lower, and this term dominates.
-        #[arg(long, default_value_t = koris_server::sizing::DEFAULT_PODS_PER_NODE)]
+        #[arg(long, default_value_t = koris::server::sizing::DEFAULT_PODS_PER_NODE)]
         pods_per_node: u64,
     },
     /// Rewrite the data file so space freed by deletes, compaction and
@@ -656,7 +651,7 @@ fn first_url(list: &str) -> anyhow::Result<String> {
     Ok(bare)
 }
 
-/// This member's raft id (`koris_server::node_id`, upstream #232):
+/// This member's raft id (`koris::server::node_id`, upstream #232):
 /// `--node-id`; else, joining an existing cluster, the id `MemberAdd`
 /// gave its advertised peer URL, or on a restart the id its own raft
 /// membership has at that URL; else its `--name`.
@@ -673,11 +668,11 @@ fn advertised_peer_url(args: &Args) -> String {
         .to_string()
 }
 
-fn resolve_node_id(args: &Args) -> anyhow::Result<(NodeId, koris_server::node_id::Source)> {
-    use koris_server::node_id::{resolve, Source};
+fn resolve_node_id(args: &Args) -> anyhow::Result<(NodeId, koris::server::node_id::Source)> {
+    use koris::server::node_id::{resolve, Source};
     let existing = !args.initial_cluster_state.eq_ignore_ascii_case("new");
     let advertised = advertised_peer_url(args);
-    let recorded = koris_server::node_id::read(&args.data_dir)?;
+    let recorded = koris::server::node_id::read(&args.data_dir)?;
     if let (Some(flag), Some(rec)) = (args.node_id, recorded) {
         if flag != rec {
             tracing::warn!(
@@ -776,7 +771,7 @@ async fn run_subcommand(
     node_id: NodeId,
     command: &Command,
 ) -> anyhow::Result<()> {
-    use koris_server::admin;
+    use koris::server::admin;
     match command {
         Command::Backup { out } => admin::cmd_backup(&args.data_dir, node_id, out).await,
         Command::Restore { backup, force } => {
@@ -784,7 +779,7 @@ async fn run_subcommand(
         }
         Command::Defrag => admin::cmd_defrag(&args.data_dir).await,
         Command::PersistedRequests => {
-            koris_server::persisted_requests::cmd_persisted_requests(&args.data_dir)
+            koris::server::persisted_requests::cmd_persisted_requests(&args.data_dir)
         }
         Command::Sizing {
             nodes,
@@ -792,7 +787,7 @@ async fn run_subcommand(
         } => {
             print!(
                 "{}",
-                koris_server::sizing::report(koris_server::sizing::ClusterShape {
+                koris::server::sizing::report(koris::server::sizing::ClusterShape {
                     nodes: *nodes,
                     pods_per_node: *pods_per_node,
                     snapshot_count: args.snapshot_count,
@@ -814,7 +809,7 @@ async fn run_subcommand(
             all_members.insert(node_id, openraft::BasicNode::new(own_peer_url));
             let own_url = advertised_peer_url(args);
             for (name, url) in parse_initial_cluster(&args.initial_cluster)? {
-                let id = koris_server::node_id::of_listed(&name, &url, node_id, &own_url);
+                let id = koris::server::node_id::of_listed(&name, &url, node_id, &own_url);
                 all_members.insert(id, openraft::BasicNode::new(url));
             }
             let code = admin::cmd_fsck(&args.data_dir, &all_members, node_id, *repair).await?;
@@ -837,8 +832,11 @@ fn parse_log_level(v: &str) -> Result<String, String> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Each phase of a start logs how long it took (#165).
-    let mut startup = koris_server::startup::Startup::new();
+    let mut startup = koris::server::startup::Startup::new();
     let args = Args::parse();
+    let (page_budget, value, wal) = args.cache_targets(koris::server::ram_cache::usable_memory_bytes());
+    let derived_compaction = args.retention();
+
     anyhow::ensure!(args.admin_addr.is_none_or(|a| a.ip().is_loopback()), "admin requires loopback");
     let addr: std::net::SocketAddr = args.listen_client_urls.parse()?;
     let client_tls = match (&args.cert_file, &args.key_file) {
@@ -865,10 +863,10 @@ async fn main() -> anyhow::Result<()> {
 
     // Record the id with the data, as etcd does, so a later start keeps it
     // even if this member's address changes while it is down (#232).
-    if koris_server::node_id::should_record(node_id_source)
-        && koris_server::node_id::read(&args.data_dir)? != Some(node_id)
+    if koris::server::node_id::should_record(node_id_source)
+        && koris::server::node_id::read(&args.data_dir)? != Some(node_id)
     {
-        koris_server::node_id::write(&args.data_dir, node_id)?;
+        koris::server::node_id::write(&args.data_dir, node_id)?;
     }
 
     let initial_cluster = parse_initial_cluster(&args.initial_cluster)?;
@@ -933,7 +931,7 @@ async fn main() -> anyhow::Result<()> {
         None
     } else {
         let metrics_addr = listen_addr(&args.listen_metrics_url)?;
-        Some(koris_server::metrics::spawn_early_server(metrics_addr, startup.status()))
+        Some(koris::server::metrics::spawn_early_server(metrics_addr, startup.status()))
     };
 
     // Log the no-op compat flags we received so operators can see
@@ -953,7 +951,7 @@ async fn main() -> anyhow::Result<()> {
     let data_file = args.data_dir.join("fastetcd.redb");
     // A restore from backup that a crash cut short is finished first, so
     // the restored store is not taken for a new one (fastetcd#37).
-    koris_server::recovery::finish_interrupted_restore(&data_file)?;
+    koris::server::recovery::finish_interrupted_restore(&data_file)?;
     let store_is_new = !data_file.exists();
 
     // A corrupt data file is restored from a backup on a lone member
@@ -961,7 +959,7 @@ async fn main() -> anyhow::Result<()> {
     let own_url = advertised_peer_url(&args);
     let configured_members = initial_cluster
         .iter()
-        .map(|(name, url)| koris_server::node_id::of_listed(name, url, node_id, &own_url))
+        .map(|(name, url)| koris::server::node_id::of_listed(name, url, node_id, &own_url))
         .chain(std::iter::once(node_id))
         .collect::<std::collections::BTreeSet<_>>()
         .len();
@@ -977,16 +975,16 @@ async fn main() -> anyhow::Result<()> {
     // workers must stay free to answer the probes meanwhile (#176).
     let (engine, _recovered) = {
         let data_file = data_file.clone();
-        let options = koris_server::recovery::OpenOptions {
+        let options = koris::server::recovery::OpenOptions {
             backup_dir: args.backup_dir.clone(),
             on_corruption: args.on_corruption,
             node_id,
             configured_members,
-            engine_cache_bytes: Some(args.engine_cache_bytes as usize),
+            engine_cache_bytes: Some(usize::try_from(page_budget)?),
         };
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
-            runtime.block_on(koris_server::recovery::open_or_recover(&data_file, &options))
+            runtime.block_on(koris::server::recovery::open_or_recover(&data_file, &options))
         })
         .await??
     };
@@ -1010,7 +1008,7 @@ async fn main() -> anyhow::Result<()> {
     let write_behind_stats = write_behind.stats();
     let engine: Arc<dyn koris_storage::KvStore> = Arc::new(write_behind);
     let recovery_alarm =
-        Arc::new(koris_server::recovery::RecoveryAlarm::load(&engine).await?);
+        Arc::new(koris::server::recovery::RecoveryAlarm::load(&engine).await?);
     if let Some(r) = recovery_alarm.active() {
         tracing::error!(
             backup_revision = r.backup_revision,
@@ -1024,7 +1022,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Chosen once per store and persisted, so a restart or an upgrade
     // never changes the id clients have pinned (fastetcd#17).
-    let (cluster_id, cluster_id_source) = koris_server::cluster_id::resolve(
+    let (cluster_id, cluster_id_source) = koris::server::cluster_id::resolve(
         &engine,
         args.cluster_id,
         store_is_new,
@@ -1032,15 +1030,15 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
     tracing::info!(cluster_id, source = ?cluster_id_source, "cluster id");
-    if cluster_id_source == koris_server::cluster_id::Source::Random {
+    if cluster_id_source == koris::server::cluster_id::Source::Random {
         tracing::info!(
             cluster_id,
             "no --cluster-id or --initial-cluster-token: a random cluster id for this new \
              store (the cluster's, once replicated, may differ: its leader's wins, #38)"
         );
     }
-    let cache_config = koris_server::ram_cache::config(
-        args.value_cache_bytes,
+    let cache_config = koris::server::ram_cache::config(
+        Some(value),
         args.value_cache_max_entry_bytes,
     );
     let mvcc = MvccStore::open_with(engine.clone(), cache_config).await?;
@@ -1048,7 +1046,8 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(
         value_cache_bytes = cache_stats.value_budget_bytes,
         value_cache_max_entry_bytes = args.value_cache_max_entry_bytes,
-        engine_cache_bytes = args.engine_cache_bytes,
+        engine_cache_bytes = page_budget,
+        wal_cache_bytes = wal,
         index_keys = cache_stats.index_keys,
         index_bytes = cache_stats.index_bytes,
         "RAM cache: every key's index is resident; latest values cached up to the budget"
@@ -1080,7 +1079,7 @@ async fn main() -> anyhow::Result<()> {
             .upgrade_backup_dir
             .clone()
             .unwrap_or_else(|| args.data_dir.join("backups"));
-        if let Err(e) = koris_server::admin::backup_before_version(
+        if let Err(e) = koris::server::admin::backup_before_version(
             sm.mvcc(),
             &args.data_dir,
             &backup_dir,
@@ -1111,7 +1110,7 @@ async fn main() -> anyhow::Result<()> {
         engine,
         koris_raft::wal_log_store::WalLogOptions {
             segment_bytes: args.wal_segment_bytes,
-            cache_bytes: args.wal_cache_bytes as usize,
+            cache_bytes: usize::try_from(wal)?,
             election_timeout: std::time::Duration::from_millis(args.election_timeout),
             keep_purged: args.wal_keep_purged,
             ..Default::default()
@@ -1187,7 +1186,7 @@ async fn main() -> anyhow::Result<()> {
     let mut all_members: BTreeMap<NodeId, openraft::BasicNode> = BTreeMap::new();
     all_members.insert(node_id, openraft::BasicNode::new(own_peer_url.clone()));
     // The entry at this member's own URL is this member (#232).
-    let listed_id = |name: &str, url: &str| koris_server::node_id::of_listed(name, url, node_id, &own_peer_url);
+    let listed_id = |name: &str, url: &str| koris::server::node_id::of_listed(name, url, node_id, &own_peer_url);
     for (name, url) in &initial_cluster {
         let nid = listed_id(name, url);
         all_members.insert(nid, openraft::BasicNode::new(url.clone()));
@@ -1198,7 +1197,7 @@ async fn main() -> anyhow::Result<()> {
     let peers = Arc::new(RwLock::new(peers_map.into_iter().collect()));
 
     // Seed the cluster directory with peers we know at boot.
-    let directory: koris_server::cluster::MemberDirectory =
+    let directory: koris::server::cluster::MemberDirectory =
         Arc::new(tokio::sync::RwLock::new(std::collections::BTreeMap::new()));
     {
         let mut dir = directory.write().await;
@@ -1206,7 +1205,7 @@ async fn main() -> anyhow::Result<()> {
             let nid = listed_id(name, url);
             dir.insert(
                 nid,
-                koris_server::cluster::MemberInfo {
+                koris::server::cluster::MemberInfo {
                     name: name.clone(),
                     peer_urls: vec![url.clone()],
                     client_urls: Vec::new(),
@@ -1226,7 +1225,7 @@ async fn main() -> anyhow::Result<()> {
     // in place, keeping the MVCC data.
     {
         // In-place upgrade / recovery (#9, #11), shared with `fsck --repair`.
-        koris_server::admin::recover_data_dir(
+        koris::server::admin::recover_data_dir(
             &sm,
             &mut log,
             &all_members,
@@ -1301,7 +1300,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("cluster_state=existing — skipping raft.initialize; waiting to be joined");
     }
     startup.phase("raft_start");
-    koris_server::startup::log_raft_ready(raft.clone(), startup.started());
+    koris::server::startup::log_raft_ready(raft.clone(), startup.started());
 
     let forwarder = koris_raft::WriteForwarder::with_tls(peers.clone(), peer_dial_tls).with_dial(peer_dial);
 
@@ -1311,7 +1310,7 @@ async fn main() -> anyhow::Result<()> {
     // deleting keys to make room is refused. The monitor reclaims at the
     // high-water mark and raises NOSPACE — refusing writes but not reads
     // or deletes — well before the wall.
-    let space_cfg = koris_server::space::SpaceConfig {
+    let space_cfg = koris::server::space::SpaceConfig {
         quota_backend_bytes: args.quota_backend_bytes.max(0) as u64,
         high_water_percent: args.space_high_water_percent,
         alarm_percent: args.space_alarm_percent,
@@ -1319,7 +1318,7 @@ async fn main() -> anyhow::Result<()> {
         interval: std::time::Duration::from_secs(args.space_check_interval_secs.max(1)),
         reclaim_retention: args.space_reclaim_retention.max(1),
         auto_defrag: args.auto_defrag,
-        rewrite: koris_server::space::RewriteConfig {
+        rewrite: koris::server::space::RewriteConfig {
             free_percent: args.defrag_free_percent,
             min_file_bytes: args.defrag_min_file_bytes,
             interval: std::time::Duration::from_secs(args.defrag_check_interval_secs.max(1)),
@@ -1332,9 +1331,9 @@ async fn main() -> anyhow::Result<()> {
             "space monitoring is disabled (--space-check-interval-secs 0) — \
              nothing will reclaim space or raise a NOSPACE alarm"
         );
-        koris_server::space::SpaceGuard::disabled()
+        koris::server::space::SpaceGuard::disabled()
     } else {
-        koris_server::space::SpaceGuard::new(args.data_dir.clone(), space_cfg)
+        koris::server::space::SpaceGuard::new(args.data_dir.clone(), space_cfg)
     });
 
     // Declared cluster shape (#14 follow-up): check the volume is big
@@ -1343,24 +1342,24 @@ async fn main() -> anyhow::Result<()> {
     // — an operator who knows better than the model should not be
     // stopped from starting, and a control plane that will not boot is
     // worse than one that is going to need attention later.
-    let mut derived_compaction = args.auto_compaction_retention;
+
     if args.expected_nodes > 0 {
-        let shape = koris_server::sizing::ClusterShape {
+        let shape = koris::server::sizing::ClusterShape {
             nodes: args.expected_nodes,
             pods_per_node: args.expected_pods_per_node,
             snapshot_count: args.snapshot_count,
             max_snapshots: args.max_snapshots as u64,
             upgrade_backup_retain: args.upgrade_backup_retain as u64,
         };
-        let est = koris_server::sizing::estimate(shape);
+        let est = koris::server::sizing::estimate(shape);
         let fs = koris_storage::fs_space::probe(&args.data_dir);
         let volume = fs.map(|f| f.total).unwrap_or(0);
         if volume > 0 && volume < est.recommended_volume_bytes {
             tracing::error!(
                 expected_nodes = args.expected_nodes,
-                volume = %koris_server::sizing::human(volume),
-                needs = %koris_server::sizing::human(est.recommended_volume_bytes),
-                provision = %koris_server::sizing::human(est.provision_bytes),
+                volume = %koris::server::sizing::human(volume),
+                needs = %koris::server::sizing::human(est.recommended_volume_bytes),
+                provision = %koris::server::sizing::human(est.provision_bytes),
                 "DATA VOLUME IS TOO SMALL for the declared cluster size. A raft \
                  snapshot is a full copy of the database, so the floor is roughly \
                  twice the data before headroom. Run `koris sizing --nodes N` \
@@ -1371,29 +1370,9 @@ async fn main() -> anyhow::Result<()> {
         } else {
             tracing::info!(
                 expected_nodes = args.expected_nodes,
-                volume = %koris_server::sizing::human(volume),
-                needs = %koris_server::sizing::human(est.recommended_volume_bytes),
+                volume = %koris::server::sizing::human(volume),
+                needs = %koris::server::sizing::human(est.recommended_volume_bytes),
                 "data volume is sized for the declared cluster"
-            );
-        }
-        // An unbounded MVCC history is the usual reason a bounded volume
-        // fills. If the operator declared a cluster size but left
-        // compaction off, bound it.
-        //
-        // The retention window is in revisions, but what we actually
-        // want to hold constant is *time*: node leases alone write about
-        // 6 revisions per node per minute (a 10s renewal each), so
-        // scaling retention with node count keeps roughly a fixed window
-        // regardless of cluster size. 100 revisions per node is ~16
-        // minutes at that rate — comfortably more than the apiserver's
-        // own 5-minute compaction interval, so this never fights it, and
-        // the floor keeps a tiny cluster from compacting too eagerly.
-        if derived_compaction == 0 {
-            derived_compaction = (args.expected_nodes as i64).saturating_mul(100).max(10_000);
-            tracing::info!(
-                retention = derived_compaction,
-                "--expected-nodes set and --auto-compaction-retention left at 0: \
-                 enabling revision-mode auto-compaction derived from the cluster size"
             );
         }
     }
@@ -1402,7 +1381,7 @@ async fn main() -> anyhow::Result<()> {
     // member's own; an explicit --cluster-id that contradicts it is
     // refused (fastetcd#38).
     let cluster_id =
-        koris_server::cluster_id::reconcile(sm.mvcc().engine(), cluster_id, cluster_id_source, sm.mvcc().cluster_id())
+        koris::server::cluster_id::reconcile(sm.mvcc().engine(), cluster_id, cluster_id_source, sm.mvcc().cluster_id())
             .await?;
     let server_state = Arc::new(
         ServerState::new(
@@ -1422,14 +1401,14 @@ async fn main() -> anyhow::Result<()> {
         .with_peer_read_index_and_batching(log_progress.clone())
         .with_max_request_bytes(args.max_request_bytes),
     );
-    koris_server::cluster_id::follow(server_state.clone(), cluster_id_source);
-    koris_server::start_revision::follow(server_state.clone());
-    koris_server::put_versions::follow(server_state.clone());
-    koris_server::downgrade::follow(server_state.clone());
+    koris::server::cluster_id::follow(server_state.clone(), cluster_id_source);
+    koris::server::start_revision::follow(server_state.clone());
+    koris::server::put_versions::follow(server_state.clone());
+    koris::server::downgrade::follow(server_state.clone());
 
     // Periodic backups to a separate volume (fastetcd#37).
     if let Some(dir) = &args.backup_dir {
-        let cfg = koris_server::backup::BackupConfig {
+        let cfg = koris::server::backup::BackupConfig {
             dir: dir.clone(),
             interval: std::time::Duration::from_secs(args.backup_interval_secs.max(1)),
             every_revisions: args.backup_every_revisions,
@@ -1443,7 +1422,7 @@ async fn main() -> anyhow::Result<()> {
             retain = cfg.retain,
             "periodic backups enabled"
         );
-        koris_server::backup::spawn(
+        koris::server::backup::spawn(
             cfg,
             backup_engine,
             server_state.sm.mvcc().clone(),
@@ -1451,10 +1430,10 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Spawn the lease auto-expiry ticker — leader-only, no-op on followers.
-    koris_server::lease_expiry::spawn(server_state.clone());
+    koris::server::lease_expiry::spawn(server_state.clone());
     // On the leader: report members that cannot read a batched log (#77).
-    koris_server::batch_guard::spawn_watch(server_state.clone());
-    if koris_server::space::spawn(server_state.clone()).is_some() {
+    koris::server::batch_guard::spawn_watch(server_state.clone());
+    if koris::server::space::spawn(server_state.clone()).is_some() {
         tracing::info!(
             quota_backend_bytes = args.quota_backend_bytes,
             high_water_percent = args.space_high_water_percent,
@@ -1464,7 +1443,7 @@ async fn main() -> anyhow::Result<()> {
             "space monitor started"
         );
     }
-    if koris_server::space::spawn_rewrite(server_state.clone()).is_some() {
+    if koris::server::space::spawn_rewrite(server_state.clone()).is_some() {
         tracing::info!(
             free_percent = args.defrag_free_percent,
             min_file_bytes = args.defrag_min_file_bytes,
@@ -1473,12 +1452,13 @@ async fn main() -> anyhow::Result<()> {
             "background rewrite of the data file enabled"
         );
     }
-    if let Some(_h) = koris_server::compaction::spawn(
+    let compactor = koris::server::compaction::spawn(
         server_state.clone(),
-        koris_server::compaction::Mode::Revision,
+        koris::server::compaction::Mode::Revision,
         derived_compaction,
-        std::time::Duration::from_secs(args.auto_compaction_interval_secs.max(1)),
-    ) {
+        std::time::Duration::from_secs(args.auto_compaction_interval_secs),
+    );
+    if compactor.is_some() {
         tracing::info!(
             retention = derived_compaction,
             "MVCC auto-compaction enabled (revision mode)"
@@ -1524,14 +1504,14 @@ async fn main() -> anyhow::Result<()> {
     );
     // Routes and MemberList follow the applied raft membership, not
     // only `--initial-cluster` and this member's own Cluster RPCs (#211).
-    let _membership_routes = koris_server::cluster::follow_membership(raft.clone(), peers.clone(), directory.clone(), node_id);
+    let _membership_routes = koris::server::cluster::follow_membership(raft.clone(), peers.clone(), directory.clone(), node_id);
     let maintenance = MaintenanceService::new(server_state.clone());
     let watch = WatchService::new(server_state.clone())
         .with_progress_notify_interval(args.watch_progress_notify_interval);
     let lease = LeaseService::new(server_state.clone());
     // etcd's Lock and Election services (#64).
-    let lock = koris_server::concurrency::LockService::new(server_state.clone());
-    let election = koris_server::concurrency::ElectionService::new(server_state.clone());
+    let lock = koris::server::concurrency::LockService::new(server_state.clone());
+    let election = koris::server::concurrency::ElectionService::new(server_state.clone());
     // The store's own auth state, updated by raft apply (#32).
     let auth_state = server_state.auth.clone();
     // Every gRPC call on the client port is counted for /metrics (#29).
@@ -1586,7 +1566,7 @@ async fn main() -> anyhow::Result<()> {
     // wrapped by AuthInterceptor; Auth stays open so clients can
     // call Authenticate without a pre-existing token.
     let interceptor = AuthInterceptor::new(auth_state.clone());
-    let gateway = koris_server::gateway::Gateway {
+    let gateway = koris::server::gateway::Gateway {
         kv: kv.clone(),
         lease: lease.clone(),
         cluster: cluster.clone(),
@@ -1599,7 +1579,7 @@ async fn main() -> anyhow::Result<()> {
         traffic,
     };
     let encrypted = client_tls.is_some();
-    let (server, owner, admin) = koris_server::wire::server(client_listen, gateway, client_tls, auth_state, args.admin_addr).await?;
+    let (server, owner, admin) = koris::server::wire::server(client_listen, gateway, client_tls, auth_state, args.admin_addr).await?;
     let client_handle = {
         let listener = server.clone();
         let mut task = tokio::spawn(async move { listener.serve().await.map_err(anyhow::Error::from) });
@@ -1634,7 +1614,7 @@ async fn main() -> anyhow::Result<()> {
     // Metrics endpoint (Prometheus /metrics).
     // Bound at the start (#176); the full routes answer from here.
     if let Some(early) = &early_metrics {
-        let metrics = koris_server::metrics::Metrics::new();
+        let metrics = koris::server::metrics::Metrics::new();
         // The shared runtime's scheduling delay (#194).
         if let Err(e) = metrics.runtime.spawn(tokio::runtime::Handle::current()) {
             tracing::warn!(error = %e, "could not start the runtime scheduling probe");
@@ -1644,7 +1624,7 @@ async fn main() -> anyhow::Result<()> {
 
     startup.listening();
     // etcd's line, which tools that start etcd wait for (#195).
-    koris_server::startup::log_ready_to_serve(raft.clone());
+    koris::server::startup::log_ready_to_serve(raft.clone());
 
     // SIGTERM is how a kubelet, systemd or podman stops a member; SIGINT
     // a terminal. Either stops cleanly (#161).
@@ -1672,6 +1652,10 @@ async fn main() -> anyhow::Result<()> {
             tracing::warn!("koris session drain incomplete");
         }
         drop(owner);
+    }
+    if let Some(task) = compactor {
+        task.abort();
+        let _ = task.await;
     }
     stop_cleanly(&shutdown_raft, shutdown_applied, &peer_mvcc).await;
     outcome
@@ -1752,6 +1736,18 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Args, clap::Error> {
         Args::try_parse_from(std::iter::once("fastetcd").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn history_and_budget_policy() {
+        let base = parse(&[]).unwrap();
+        assert_eq!(base.retention(), 0);
+        assert_eq!(base.cache_targets(Some(100_000_000)), (15_000_000, 5_000_000, 5_000_000));
+        assert_eq!(parse(&["--expected-nodes","200"]).unwrap().retention(), 20000);
+        assert_eq!(parse(&["--expected-nodes","2","--auto-compaction-retention","0"]).unwrap().retention(), 0);
+        assert!(parse(&["--auto-compaction-interval-secs","0"]).is_err());
+        assert!(parse(&["--cache-budget-bytes","10000001","--value-cache-bytes","0"]).is_err());
+        assert_eq!(parse(&["--cache-budget-bytes","10000001"]).unwrap().cache_targets(None), (6000001,2000000,2000000));
     }
 
     #[test]
@@ -1866,5 +1862,27 @@ mod tests {
         assert_eq!(replication_timeout(None, 250, 10_000).unwrap(), 10_000);
         assert_eq!(replication_timeout(Some(3000), 250, 1000).unwrap(), 3000);
         assert!(replication_timeout(Some(100), 250, 1000).is_err());
+    }
+}
+
+impl Args {
+    fn retention(&self) -> i64 {
+        self.auto_compaction_retention.unwrap_or_else(|| match self.expected_nodes {
+            0 => 0,
+            n => i64::try_from(n).unwrap_or(i64::MAX).saturating_mul(100).max(10_000),
+        })
+    }
+
+    fn cache_targets(&self, usable: Option<u64>) -> (u64, u64, u64) {
+        if let Some(total) = self.cache_budget_bytes {
+            let fifth = total / 5;
+            return (total - 2 * fifth, fifth, fifth);
+        }
+        let share = usable.unwrap_or(u64::MAX) / 20;
+        (
+            self.engine_cache_bytes.unwrap_or((share * 3).min(256 << 20)),
+            self.value_cache_bytes.unwrap_or_else(|| koris::server::ram_cache::default_value_cache_bytes(usable)),
+            self.wal_cache_bytes.unwrap_or(share.min(64 << 20)),
+        )
     }
 }

@@ -43,7 +43,7 @@ Kept here whole, newest notes as they were. Write new intentions here.
     - Snapshot install goes through `MvccStore::install_tables` (commit
       + counters + index rebuild + cache clear under the write lock).
     - `--engine-cache-bytes` sets redb's cache (its default is 1 GiB);
-      default 256 MiB. Memory = value cache + engine cache + index.
+      default 15% of available memory up to 256 MiB. Memory = value cache + engine cache + index.
     - Metrics: value cache hits/misses/evictions/bytes/entries/budget,
       index keys/bytes, `fastetcd_mvcc_get_duration_seconds{cache}`.
     Work items:
@@ -1286,7 +1286,7 @@ Kept here whole, newest notes as they were. Write new intentions here.
     1.33.1.
 
 83. **etcd's Lock and Election services (#64, P3) — done (1.34.0).**
-    `crates/server/src/concurrency.rs`, protos under
+    `crates/server/src/server/concurrency.rs`, protos under
     `crates/proto/protos/etcd/server/`; gateway routes; tests
     `concurrency_grpc.rs`. Found: waitDeletes with a bound < 1 (a key at
     revision 1, fastetcd's first) waited on itself; fixed. Design

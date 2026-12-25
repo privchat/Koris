@@ -700,8 +700,8 @@ Memory to expect, beyond the process's own few tens of MiB:
 |---|---|
 | Key index | ~(key length + 64 B) per key, plus 16 B per revision kept (history since the last compaction) and ~40 B per generation. Tens of MiB for a large Kubernetes cluster. |
 | Value cache | Up to `--value-cache-bytes` (default min(128 MiB, 5% of memory)). |
-| Engine cache | Up to `--engine-cache-bytes` (default 256 MiB), redb's page cache, filled as pages are read. |
-| Raft log cache | Up to `--wal-cache-bytes` (default 64 MiB): recent raft entries, for replication. |
+| Engine cache | Up to `--engine-cache-bytes` (default 15% of available memory up to 256 MiB), redb's page cache, filled as pages are read. |
+| Raft log cache | Up to `--wal-cache-bytes` (default 5% of available memory up to 64 MiB): recent raft entries, for replication. |
 | Write-behind | Up to `--write-behind-bytes` (default 64 MiB): applied writes not yet in the data file (about 100 ms worth). |
 
 | Raft snapshot | A build or install adds about one chunk of records and a few MiB of buffers, not a copy of the database (#62, since 1.32.3; a build also fills the engine cache as it reads every page). Before 1.32.3 it was about one decoded copy of the database on each end: ~480 MiB of data cost a leader +430–620 MiB to build and a learner ~680 MiB to install, against +40–270 MiB and ~85 MiB now (`tests/snapshot_memory.sh`). |

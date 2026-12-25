@@ -21,8 +21,8 @@ use koris_raft::wal_log_store::{wal_dir, WalLogOptions, WalLogStore};
 use koris_raft::network::{GrpcNetworkFactory, PeerEndpoints, RaftPeerService};
 use koris_raft::types::{NodeId, TypeConfig};
 use koris_raft::FastetcdStateMachine;
-use koris_server::kv::KvService;
-use koris_server::ServerState;
+use koris::server::kv::KvService;
+use koris::server::ServerState;
 use koris_storage::mvcc::MvccStore;
 use koris_storage::redb_engine::RedbEngine;
 

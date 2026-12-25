@@ -128,7 +128,7 @@ member's auth digest taken for divergence (`AuthGate::check` re-surveys
 for 3 s); the pre-version safety backup taken after the WAL migration.
 
 Previous: **`1.25.0`** — Health routes check what etcd's do (#69,
-`crates/server/src/health.rs`): /health (alarms, leader, read),
+`crates/server/src/server/health.rs`): /health (alarms, leader, read),
 /livez (serializable read), /readyz (CORRUPT, reads, non-learner);
 grpc.health.v1 follows /readyz; chart probes /livez + /readyz.
 
@@ -138,11 +138,11 @@ fsyncs the data file with no lock (`KvStore::presync`), then commits
 durably; back-pressure also past `MAX_LAYERS` (1024) layers.
 
 Previous: **`1.24.0`** — etcd's `process_*` metrics (#84: RSS off the node,
-`crates/server/src/process_metrics.rs`); the blade rig
+`crates/server/src/server/process_metrics.rs`); the blade rig
 (`tests/bench/blade_getlatency.py`, #89/#84).
 
 Previous: **`1.23.1`** — Auth errors use etcd's codes and texts (#105, #127,
-`crates/server/src/etcd_errors.rs`): an unknown token is
+`crates/server/src/server/etcd_errors.rs`): an unknown token is
 `ErrInvalidAuthToken`, no token `ErrUserEmpty`, so clientv3
 re-authenticates after a member restart; denials `ErrPermissionDenied`.
 `tests/clientv3_reauth.sh`.
@@ -322,7 +322,7 @@ Previous: **`1.8.0`** — etcd's v3 JSON gateway on the client port (#28):
 `POST /v3/...` for every KV, Lease, Watch, Cluster, Maintenance and Auth
 method at etcd v3.6's routes, with its JSON (serde from `pbjson-build`,
 proto names, int64 as strings, base64 bytes, enums by name) and
-grpc-gateway's errors. `crates/server/src/gateway.rs` runs each call
+grpc-gateway's errors. `crates/server/src/server/gateway.rs` runs each call
 through `AuthInterceptor` and the gRPC service code; the token comes
 from `Authorization` (gRPC now accepts `authorization` metadata too).
 `--enable-grpc-gateway` (default on). Docs: `docs/03-deploy.md`.
@@ -331,7 +331,7 @@ Previous: **`1.7.1`** — Build fix: `Cargo.lock` records `fastetcd-server`'s `h
 
 Previous: **`1.7.0`** — `/metrics` shows traffic (#29), with etcd's names:
 `grpc_server_started_total`/`grpc_server_handled_total` by method and
-code (axum middleware on the client port, `crates/server/src/traffic.rs`),
+code (axum middleware on the client port, `crates/server/src/server/traffic.rs`),
 `etcd_debugging_mvcc_{put,delete,range,txn}_total` (counted in
 `MvccStore`), watch stream/watcher/slow-watcher gauges, raft committed/
 applied indexes and pending proposals, `etcd_server_is_leader`,
@@ -375,7 +375,7 @@ used to commit to the serving member only and tokens were per member, so
 RBAC held on some members and not others. Now every change and every
 `Authenticate` token is a log entry each member validates and applies
 (`FastetcdLogEntry::Auth`, `MvccStore::apply_auth`), snapshots carry the
-auth tables in a compatible trailer, and a gate (`crates/server/src/
+auth tables in a compatible trailer, and a gate (`crates/server/src/server/
 auth_sync.rs`, peer `AuthSync` RPC) refuses auth changes while any member
 is older or unreachable, or while members hold different tables (kept
 from 1.4.x). The operator converges those with `fastetcd-ctl auth
@@ -395,7 +395,7 @@ Previous: **`1.4.1`** — Peer TLS is honoured, with its own identity and trust 
 (#23). The `--peer-*` TLS flags were parsed and discarded: the peer port
 served the client identity whenever `--cert-file` was set, and members
 dialled each other in plaintext, so a TLS multi-member cluster could not
-form. Now (`crates/server/src/tls.rs`) the peer port takes its identity
+form. Now (`crates/server/src/server/tls.rs`) the peer port takes its identity
 and CA only from `--peer-*`, members dial each other over mutual TLS
 against `--peer-trusted-ca-file`, `--peer-client-cert-auth` refuses any
 caller without a peer-CA cert (a client-CA cert included), and every
@@ -422,7 +422,7 @@ Previous: **`1.3.0`** — A deployment-distinct, stable `cluster_id` (#17). The
 id in every `ResponseHeader` was `--cluster-id`, undocumented and
 defaulting to `1` for every deployment, so a client pinning it could
 not tell a mis-pointed endpoint from the right one. Now
-(`crates/server/src/cluster_id.rs`) it is chosen on a store's first
+(`crates/server/src/server/cluster_id.rs`) it is chosen on a store's first
 start and persisted in a node-local `node_meta` table (not carried by
 raft snapshots): explicit `--cluster-id` (0 rejected), else FNV-1a-64
 of `--initial-cluster-token` masked to 63 bits and never 0, else `1`
@@ -1024,7 +1024,7 @@ Tracked live in the Claude task system. Snapshot of the order:
       anything else is a startup error, and a runtime dial to a
       mismatched URL fails with an error naming it. Never silent.
     Work items:
-    - [x] `crates/server/src/tls.rs`: server + peer-client TLS builders
+    - [x] `crates/server/src/server/tls.rs`: server + peer-client TLS builders
       and URL-scheme check, in the lib so tests use the same code.
     - [x] raft crate: `GrpcNetworkFactory`/`WriteForwarder` take the
       peer `ClientTlsConfig`; one shared dial helper.

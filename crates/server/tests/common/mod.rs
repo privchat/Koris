@@ -20,13 +20,13 @@ use koris_proto::etcdserverpb::watch_server::WatchServer;
 use koris_raft::kv_log_store::KvLogStore;
 use koris_raft::types::{NodeId, TypeConfig};
 use koris_raft::FastetcdStateMachine;
-use koris_server::cluster::ClusterService;
-use koris_server::kv::KvService;
-use koris_server::maintenance::MaintenanceService;
-use koris_server::auth::{AuthInterceptor, AuthService};
-use koris_server::lease::LeaseService;
-use koris_server::watch::WatchService;
-use koris_server::ServerState;
+use koris::server::cluster::ClusterService;
+use koris::server::kv::KvService;
+use koris::server::maintenance::MaintenanceService;
+use koris::server::auth::{AuthInterceptor, AuthService};
+use koris::server::lease::LeaseService;
+use koris::server::watch::WatchService;
+use koris::server::ServerState;
 use koris_storage::mvcc::MvccStore;
 use koris_storage::redb_engine::RedbEngine;
 
@@ -129,7 +129,7 @@ pub async fn start_test_server_full() -> TestServerHandles {
 /// can drive the NOSPACE alarm (fastetcd#14). `None` means the default
 /// disabled guard, which is what every other test wants.
 pub async fn start_test_server_with_space(
-    space: Option<koris_server::space::SpaceConfig>,
+    space: Option<koris::server::space::SpaceConfig>,
 ) -> TestServerHandles {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("kv.redb");
@@ -161,7 +161,7 @@ pub async fn start_test_server_with_space(
     let mut state = ServerState::new(raft, sm, 7, 1, forwarder)
         .with_committed_index(log.committed_index());
     if let Some(cfg) = space {
-        state = state.with_space(Arc::new(koris_server::space::SpaceGuard::new(
+        state = state.with_space(Arc::new(koris::server::space::SpaceGuard::new(
             dir.path().to_path_buf(),
             cfg,
         )));
@@ -170,7 +170,7 @@ pub async fn start_test_server_with_space(
     let _ = log;
 
     let kv = KvService::new(state.clone());
-    let directory: koris_server::cluster::MemberDirectory =
+    let directory: koris::server::cluster::MemberDirectory =
         std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::BTreeMap::new()));
     ClusterService::seed_self(
         &directory,
@@ -185,8 +185,8 @@ pub async fn start_test_server_with_space(
     let watch = WatchService::new(state.clone());
     let lease = LeaseService::new(state.clone());
     let auth = AuthService::new(state.clone());
-    let lock = koris_server::concurrency::LockService::new(state.clone());
-    let election = koris_server::concurrency::ElectionService::new(state.clone());
+    let lock = koris::server::concurrency::LockService::new(state.clone());
+    let election = koris::server::concurrency::ElectionService::new(state.clone());
     let interceptor = AuthInterceptor::new(state.auth.clone());
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -231,7 +231,7 @@ pub async fn start_test_server_with_space(
 /// tests don't have to sleep for a full second).
 pub async fn start_test_server_full_with_expiry_ticker() -> TestServerHandles {
     let h = start_test_server_full().await;
-    koris_server::lease_expiry::spawn_with_tick(
+    koris::server::lease_expiry::spawn_with_tick(
         h.state.clone(),
         Duration::from_millis(200),
     );

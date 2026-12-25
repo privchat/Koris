@@ -440,7 +440,7 @@ at `0`, since an unbounded history is what fills a bounded volume.
 ### Substituting your own numbers
 
 Every constant in the model is a named value in
-`crates/server/src/sizing.rs` with the reasoning attached —
+`crates/server/src/server/sizing.rs` with the reasoning attached —
 `PER_NODE_BYTES` (10 KiB: a `Node` with up to 50 reported images, its
 `Lease`, its `CSINode`), `PER_POD_BYTES` (8 KiB), `FIXED_CLUSTER_BYTES`
 (32 MiB), `HISTORY_FRACTION_PCT`, `COW_OVERHEAD_PCT`. If you have

@@ -31,9 +31,9 @@ use koris_raft::types::{NodeId, TypeConfig};
 use koris_raft::FastetcdStateMachine;
 use koris_proto::etcdserverpb::lease_client::LeaseClient;
 use koris_proto::etcdserverpb::lease_server::LeaseServer;
-use koris_server::kv::KvService;
-use koris_server::lease::LeaseService;
-use koris_server::ServerState;
+use koris::server::kv::KvService;
+use koris::server::lease::LeaseService;
+use koris::server::ServerState;
 use koris_storage::mvcc::MvccStore;
 use koris_storage::redb_engine::RedbEngine;
 
@@ -189,7 +189,7 @@ async fn start_node_with(id: NodeId, older: bool, timing: Timing) -> Node {
 
     let kv = KvService::new(state.clone());
     let lease = LeaseService::new(state.clone());
-    koris_server::lease_expiry::spawn_with_tick(state.clone(), Duration::from_millis(200));
+    koris::server::lease_expiry::spawn_with_tick(state.clone(), Duration::from_millis(200));
     let client_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = format!("http://{}", client_listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -644,7 +644,7 @@ async fn an_election_timeout_above_the_stall_keeps_the_leader() {
 /// names an older member (a downgrade).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_older_member_is_kept_from_a_batched_log() {
-    use koris_server::batch_guard::{guard_add, guard_voter, older_members};
+    use koris::server::batch_guard::{guard_add, guard_voter, older_members};
     let nodes = cluster(0).await;
     // Concurrent puts through whoever leads (leadership may move on a
     // loaded box; a failed put is just retried) until a member has
@@ -928,7 +928,7 @@ async fn reported_cluster_id(client: &str) -> u64 {
 /// in every member's store, so a restart or a snapshot keeps it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn members_agree_on_the_leaders_cluster_id() {
-    use koris_server::cluster_id::{follow, Source};
+    use koris::server::cluster_id::{follow, Source};
     let nodes = cluster(0).await;
     for n in &nodes {
         n.state.cluster_id.store(100 + n.id, Ordering::Relaxed);
@@ -956,7 +956,7 @@ async fn members_agree_on_the_leaders_cluster_id() {
 /// member keeps its own id, as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_cluster_id_is_proposed_while_a_member_is_older() {
-    use koris_server::cluster_id::{follow, Source};
+    use koris::server::cluster_id::{follow, Source};
     let nodes = cluster(1).await;
     for n in &nodes {
         n.state.cluster_id.store(100 + n.id, Ordering::Relaxed);
@@ -975,7 +975,7 @@ fn move_leader_request(target: NodeId) -> Request<pb::MoveLeaderRequest> {
 
 async fn move_leader(node: &Node, target: NodeId) -> Result<(), Status> {
     use koris_proto::etcdserverpb::maintenance_server::Maintenance as _;
-    koris_server::maintenance::MaintenanceService::new(node.state.clone())
+    koris::server::maintenance::MaintenanceService::new(node.state.clone())
         .move_leader(move_leader_request(target))
         .await
         .map(|_| ())

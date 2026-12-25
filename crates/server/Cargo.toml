@@ -1,6 +1,6 @@
 [package]
 default-run = "koris"
-name = "koris-server"
+name = "koris"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,57 +9,63 @@ authors.workspace = true
 repository.workspace = true
 description = "Koris: msgtrans frontend, OpenRaft and MVCC storage."
 
+[features]
+default = ["server", "client"]
+client = ["dep:msgtrans", "dep:tokio", "dep:clap", "dep:anyhow", "dep:base64"]
+server = ["dep:msgtrans", "dep:async-trait", "dep:tower", "dep:tokio", "dep:tokio-stream", "dep:futures", "dep:tonic", "dep:prost", "dep:clap", "dep:anyhow", "dep:thiserror", "dep:tracing", "dep:tracing-subscriber", "dep:openraft", "dep:koris-proto", "dep:koris-storage", "dep:koris-raft", "dep:sha2", "dep:bcrypt", "dep:bincode", "dep:argon2", "dep:rand", "dep:rustls", "dep:rustls-pemfile", "dep:x509-parser", "dep:prometheus-client", "dep:hyper", "dep:http-body-util", "dep:http-body", "dep:hyper-util", "dep:axum", "dep:base64"]
+
 [[bin]]
+required-features = ["server"]
 name = "koris"
 path = "src/main.rs"
 
 [dependencies]
-msgtrans = { version = "=2.0.0", default-features = false, features = ["tcp-tls"] }
-async-trait = "0.1"
-tower = { version = "0.5", features = ["util"] }
-tokio.workspace = true
-tokio-stream.workspace = true
-futures.workspace = true
-tonic.workspace = true
-prost.workspace = true
-clap.workspace = true
-anyhow.workspace = true
-thiserror.workspace = true
-tracing.workspace = true
-tracing-subscriber.workspace = true
+msgtrans = { version = "=2.0.0", default-features = false, features = ["tcp-tls"], optional = true }
+async-trait = { version = "0.1", optional = true }
+tower = { version = "0.5", features = ["util"], optional = true }
+tokio = { workspace = true, optional = true }
+tokio-stream = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
+tonic = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
+anyhow = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
 serde.workspace = true
 # JSON bodies of the v3 gateway (#28).
 serde_json.workspace = true
-openraft.workspace = true
+openraft = { workspace = true, optional = true }
 
-koris-proto.workspace = true
-koris-storage.workspace = true
-koris-raft.workspace = true
+koris-proto = { workspace = true, optional = true }
+koris-storage = { workspace = true, optional = true }
+koris-raft = { workspace = true, optional = true }
 
-sha2.workspace = true
+sha2 = { workspace = true, optional = true }
 # Verifies the bcrypt password hashes of users migrated from etcd (#60).
-bcrypt = "0.15"
-bincode.workspace = true
-argon2.workspace = true
-rand.workspace = true
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-rustls-pemfile = "2.2"
+bcrypt = { version = "0.15", optional = true }
+bincode = { workspace = true, optional = true }
+argon2 = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
+rustls-pemfile = { version = "2.2", optional = true }
 # The Common Name of a client certificate is its etcd user under
 # `--client-cert-auth` (#20).
-x509-parser = "0.16"
-prometheus-client = "0.22"
-hyper = { version = "1", features = ["server", "http1"] }
-http-body-util = "0.1"
+x509-parser = { version = "0.16", optional = true }
+prometheus-client = { version = "0.22", optional = true }
+hyper = { version = "1", features = ["server", "http1"], optional = true }
+http-body-util = { version = "0.1", optional = true }
 # The client port's gRPC call counters wrap response bodies (#29).
-http-body = "1"
-hyper-util = { version = "0.1", features = ["http1", "server", "tokio"] }
+http-body = { version = "1", optional = true }
+hyper-util = { version = "0.1", features = ["http1", "server", "tokio"], optional = true }
 # Must track the axum version tonic 0.12 embeds internally
 # (tonic::service::Routes converts to/from axum::Router) so the
 # client-port /health route below shares its type.
-axum = "0.7"
+axum = { version = "0.7", optional = true }
 # Keys and values in `persisted-requests` (#195) and the v3 JSON
 # gateway tests (#28).
-base64 = "0.22"
+base64 = { version = "0.22", optional = true }
 
 [dev-dependencies]
 tonic-health = "0.12"
@@ -76,3 +82,4 @@ rcgen = "0.13"
 [[bin]]
 name = "korisctl"
 path = "src/korisctl.rs"
+required-features = ["client"]

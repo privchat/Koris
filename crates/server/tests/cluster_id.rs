@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use koris_server::cluster_id::{id_from_token, resolve, Source};
+use koris::server::cluster_id::{id_from_token, resolve, Source};
 use koris_storage::redb_engine::RedbEngine;
 use koris_storage::{KvStore, WriteBatch, WriteOptions};
 

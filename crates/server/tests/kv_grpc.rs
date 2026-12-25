@@ -16,8 +16,8 @@ use koris_proto::etcdserverpb::kv_server::KvServer;
 use koris_raft::kv_log_store::KvLogStore;
 use koris_raft::types::{NodeId, TypeConfig};
 use koris_raft::FastetcdStateMachine;
-use koris_server::kv::KvService;
-use koris_server::ServerState;
+use koris::server::kv::KvService;
+use koris::server::ServerState;
 use koris_storage::mvcc::MvccStore;
 use koris_storage::redb_engine::RedbEngine;
 

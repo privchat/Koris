@@ -13,9 +13,9 @@ use std::sync::Arc;
 use koris_proto::etcdserverpb as pb;
 use koris_proto::etcdserverpb::maintenance_server::Maintenance;
 use koris_raft::types::NodeId;
-use koris_server::backup;
-use koris_server::maintenance::MaintenanceService;
-use koris_server::recovery::{open_or_recover, OnCorruption, OpenOptions, RecoveryAlarm};
+use koris::server::backup;
+use koris::server::maintenance::MaintenanceService;
+use koris::server::recovery::{open_or_recover, OnCorruption, OpenOptions, RecoveryAlarm};
 use koris_storage::mvcc::{Mutation, MvccStore};
 use koris_storage::redb_engine::RedbEngine;
 use koris_storage::{KvStore, StorageError, WriteBatch, WriteOptions};
@@ -112,7 +112,7 @@ async fn lone_member_then_corruption(d: &Dirs) -> u64 {
     let cluster_id;
     {
         let engine: Arc<dyn KvStore> = Arc::new(RedbEngine::open(&d.data_file).unwrap());
-        cluster_id = koris_server::cluster_id::resolve(&engine, None, true, Some("prod"))
+        cluster_id = koris::server::cluster_id::resolve(&engine, None, true, Some("prod"))
             .await
             .unwrap()
             .0;
@@ -168,7 +168,7 @@ async fn a_lone_member_restores_its_newest_backup_and_raises_the_alarm() {
     }
 
     // The node-local cluster id came back with the store.
-    assert_eq!(koris_server::cluster_id::read(&engine).await.unwrap(), Some(cluster_id));
+    assert_eq!(koris::server::cluster_id::read(&engine).await.unwrap(), Some(cluster_id));
 
     // The alarm is on record, and survives a restart.
     let alarm = RecoveryAlarm::load(&engine).await.unwrap();
@@ -435,7 +435,7 @@ async fn a_backup_restores_every_table_exactly() {
 async fn the_corrupt_alarm_is_visible_and_can_be_disarmed() {
     let h = common::start_test_server_full().await;
     let engine = h.state.sm.mvcc().engine().clone();
-    let record = koris_server::recovery::RecoveryRecord {
+    let record = koris::server::recovery::RecoveryRecord {
         recovered_unix_ms: 1,
         reason: "All roots are corrupted".into(),
         corrupt_file: "/data/fastetcd.redb.corrupt.1".into(),
@@ -472,7 +472,7 @@ async fn the_corrupt_alarm_is_visible_and_can_be_disarmed() {
         .into_inner();
     assert!(status.errors.contains(&"CORRUPT".to_string()), "{:?}", status.errors);
 
-    let metrics = koris_server::metrics::Metrics::new();
+    let metrics = koris::server::metrics::Metrics::new();
     metrics.refresh(&state).await;
     let mut text = String::new();
     prometheus_client::encoding::text::encode(&mut text, &*metrics.registry.lock().await).unwrap();
