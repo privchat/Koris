@@ -251,6 +251,15 @@ pub fn spawn_monitor<F>(status: Arc<StartupStatus>, serve: F)
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    // Preserve the process-scoped entry point for standalone users.
+    let _ = spawn_monitor_until(status, serve, std::future::pending::<()>());
+}
+
+pub(crate) fn spawn_monitor_until(
+    status: Arc<StartupStatus>,
+    serve: impl Future<Output = ()> + Send + 'static,
+    stop: impl Future + Send + 'static,
+) -> Option<std::thread::JoinHandle<()>> {
     let spawned = std::thread::Builder::new().name("fastetcd-starting".into()).spawn(move || {
         if let Some(tid) = this_thread_id() {
             let _ = status.monitor_tid.set(tid);
@@ -273,12 +282,17 @@ where
                     }
                 }
             };
-            tokio::join!(sampler, serve);
+            // Cancellation must interrupt both the sampler sleep and the listener,
+            // including when startup fails before the full router is installed.
+            tokio::select! {
+                _ = stop => {}
+                _ = async { tokio::join!(sampler, serve); } => {}
+            }
         });
     });
-    if let Err(e) = spawned {
+    spawned.inspect_err(|e| {
         tracing::error!(target: "fastetcd::startup", "the startup monitor's thread: {e}");
-    }
+    }).ok()
 }
 
 /// This thread's id (`/proc/thread-self` names `<pid>/task/<tid>`).

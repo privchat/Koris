@@ -243,6 +243,8 @@ async fn the_metrics_listener_answers_while_the_member_starts() {
     assert_eq!(code, 200);
     assert!(body.contains("etcd_server_health_success_total") && !body.contains("fastetcd_starting"), "{body}");
     assert_eq!(get(&base, "/nonsense").await, (404, "not found\n".into()));
+    drop(early);
+    let _rebound = tokio::net::TcpListener::bind(port).await.expect("installed metrics port still held");
 }
 
 /// A start with nothing moving for `STALL` fails `/livez` (a stall below
@@ -262,4 +264,21 @@ fn a_stalled_start_fails_livez() {
     assert_eq!(resp.status().as_u16(), 503);
     let ok = koris_server::startup::StartupReport { since_progress: Duration::from_secs(3), ..r };
     assert_eq!(koris_server::metrics::starting_response(&ok, "/livez").status().as_u16(), 200);
+}
+
+#[tokio::test]
+async fn dropping_early_metrics_releases_listener_before_install() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    for _ in 0..3 {
+        let startup = koris_server::startup::Startup::new();
+        let early = koris_server::metrics::spawn_early_server(port, startup.status());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while tokio::net::TcpStream::connect(port).await.is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("monitor never started");
+        drop(early);
+        let listener = tokio::net::TcpListener::bind(port).await.expect("metrics port still held");
+        drop(listener);
+    }
 }

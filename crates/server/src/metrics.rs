@@ -1031,7 +1031,10 @@ pub fn spawn_server(addr: SocketAddr, metrics: Arc<Metrics>, state: Arc<ServerSt
 /// ok while the start makes progress, `/readyz` and `/health` failing,
 /// `/metrics` the start's phase. After it, the full routes
 /// ([`router`]) answer every request.
+#[must_use = "dropping the metrics owner stops its listener"]
 pub struct EarlyServer {
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    monitor: Option<std::thread::JoinHandle<()>>,
     full: Arc<std::sync::OnceLock<axum::Router>>,
     status: Arc<crate::startup::StartupStatus>,
 }
@@ -1047,8 +1050,7 @@ pub fn spawn_early_server(addr: SocketAddr, status: Arc<crate::startup::StartupS
     // the main runtime, where the full routes ran before.
     let main = tokio::runtime::Handle::current();
     let app = {
-        // The detached monitor may outlive the runtime. Its listener must
-        // not pin ServerState (and redb) after EarlyServer is dropped.
+        // Requests must not keep ServerState and redb alive through the listener.
         let (full, status) = (Arc::downgrade(&full), status.clone());
         axum::Router::new().fallback(move |req: axum::extract::Request| {
             let (full, status, main) = (full.clone(), status.clone(), main.clone());
@@ -1074,7 +1076,8 @@ pub fn spawn_early_server(addr: SocketAddr, status: Arc<crate::startup::StartupS
             }
         })
     };
-    crate::startup::spawn_monitor(status.clone(), async move {
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let monitor = crate::startup::spawn_monitor_until(status.clone(), async move {
         let listener = match TcpListener::bind(addr).await {
             Ok(l) => l,
             Err(e) => {
@@ -1090,8 +1093,23 @@ pub fn spawn_early_server(addr: SocketAddr, status: Arc<crate::startup::StartupS
         if let Err(e) = axum::serve(listener, app).await {
             tracing::error!(target: "fastetcd::metrics", "serve {addr}: {e}");
         }
-    });
-    EarlyServer { full, status }
+    }, stopped);
+    EarlyServer { full, status, stop: Some(stop), monitor }
+}
+
+impl Drop for EarlyServer {
+    fn drop(&mut self) {
+        // The monitor uses its own runtime. Cancel before joining so that even
+        // a pending request awaiting the main runtime cannot block shutdown.
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(monitor) = self.monitor.take() {
+            if monitor.join().is_err() {
+                tracing::error!("metrics monitor panicked during shutdown");
+            }
+        }
+    }
 }
 
 impl EarlyServer {
