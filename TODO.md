@@ -44,6 +44,7 @@ RT-06、08 已在 macOS ARM64 验证回环 TLS、错误 CA 拒绝、鉴权写入
 - [x] K-07 Linux x64 Release 两轮对照合计 137.6 万次写入。[历史窗口](https://github.com/privchat/koris-kotlin/actions/runs/51772249368)及[页缓存](https://github.com/privchat/koris-kotlin/actions/runs/51772466306)验证通过。仅写可复现 RSS 增长，历史保留、页缓存及分配器空闲页均有贡献。两轮静置后 FD 19、活跃 Watch 0。
 - [x] K-07 启动监控资源回收。复现 EarlyServer 释放后重新绑定端口失败，[3f7a00c](https://github.com/privchat/Koris/commit/3f7a00c12ea1004c863d53018b9af87d6e2ee359) 增加安装路由前后端口复用回归。
 - [x] K-07 Linux Memcheck 对比。仅写与 Watch 四种负载的 possibly lost 从 [2,180 B / 8 块](https://github.com/privchat/koris-kotlin/actions/runs/51776531007) 降为 [0](https://github.com/privchat/koris-kotlin/actions/runs/51777889152)，确定与间接丢失均为 0。
+- [x] K-07 [Linux Release 51804468542](https://github.com/privchat/koris-kotlin/actions/runs/51804468542)（Koris 2845f07，SDK 881d710）共 147.2 万次写入，分两轮、各静置 90 秒。历史组每个负载 16 万次，Watch 第二次静置 RSS 不压缩 243.8 MiB，保留 1000 revision 为 54.4 MiB。缓存组每个负载 9.6 万次，压缩后默认 59.6 MiB，40 MiB 联合预算下 50.7 MiB。两次静置 FD 均为 19，活跃 Watch 均为 0。四组 Memcheck 丢失和错误均为 0。仍需按生产速率、键基数与离线窗口验证长期平台值。
 - [ ] K-07 生产容量边界仍待验。按部署的峰值 revision 速率和最长回放要求设置保留窗口，长周期复核压缩后堆、FD、Watch 与重同步次数。
 - [x] 独立 koris-kotlin 已在本地完成拆分。移除 neton-koris，保留通用发现与配置接口。macOS ARM64 通过 SDK 依赖检查、TLS、三节点切主及应用支付验收。Linux x64 和 ARM64 编译通过。
 - [x] SDK Linux 互通和应用支付验收通过。

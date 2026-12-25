@@ -115,7 +115,10 @@ async fn upgrade_backup_keeps_every_write(checkpointed_first: bool) {
     // 3. The "new version" starts: it takes the safety backup first.
     {
         let dir = backups.path().to_str().unwrap();
-        let extra = ["--upgrade-backup", "true", "--upgrade-backup-dir", dir];
+        // Exercise WAL restoration independently of the host volume's 80% warning.
+        // The backup still has to fit in available space. Pressure has its own tests.
+        let extra = ["--upgrade-backup", "true", "--upgrade-backup-dir", dir,
+                     "--space-high-water-percent", "95"];
         let mut member = spawned::spawn_koris(&args(data.path(), &extra)).await;
         serving(&member).await;
         member.child.kill().await.unwrap();
