@@ -195,7 +195,10 @@ impl KeyIndex {
     /// also drop this `KeyIndex` from `mvcc_idx`.
     pub fn compact(&mut self, compact_rev: Revision) -> Vec<Revision> {
         let mut dropped: Vec<Revision> = Vec::new();
-        let mut keep: Vec<Generation> = Vec::with_capacity(self.generations.len());
+        let expired = self.generations.partition_point(|g| {
+            g.tombstone.is_some_and(|rev| rev <= compact_rev)
+        });
+        let mut keep = Vec::with_capacity(self.generations.len() - expired);
 
         for g in std::mem::take(&mut self.generations) {
             match g.tombstone {
@@ -207,29 +210,15 @@ impl KeyIndex {
                     dropped.push(t);
                 }
                 _ => {
-                    // Find the latest put with revision <= compact_rev.
-                    let mut floor_idx: Option<usize> = None;
-                    for (i, r) in g.revs.iter().enumerate() {
-                        if *r <= compact_rev {
-                            floor_idx = Some(i);
-                        } else {
-                            break;
-                        }
-                    }
-                    let mut new_revs: Vec<Revision> = Vec::with_capacity(g.revs.len());
-                    if let Some(fi) = floor_idx {
-                        // Drop revs[..fi], keep revs[fi..].
-                        for (i, r) in g.revs.iter().enumerate() {
-                            if i < fi {
-                                dropped.push(*r);
-                            } else {
-                                new_revs.push(*r);
-                            }
-                        }
+                    // Retain the floor and its suffix. The compacted index lives
+                    // in RAM, so never reserve the old history length for a small tail.
+                    let floor = g.revs.partition_point(|r| *r <= compact_rev).saturating_sub(1);
+                    let new_revs = if floor == 0 {
+                        g.revs
                     } else {
-                        // No revs at or before compact_rev — keep them all.
-                        new_revs.extend_from_slice(&g.revs);
-                    }
+                        dropped.extend_from_slice(&g.revs[..floor]);
+                        g.revs[floor..].to_vec()
+                    };
                     if new_revs.is_empty() && g.tombstone.is_none() {
                         // Live generation with no surviving revs is impossible —
                         // an open generation always has at least one put. Defensive.
@@ -355,6 +344,20 @@ mod tests {
         // Live generation preserved.
         assert_eq!(idx.generations.len(), 1);
         assert_eq!(idx.generations[0].revs, vec![Revision::new(10, 0)]);
+    }
+
+    #[test]
+    fn compact_releases_hot_key_history_capacity() {
+        let mut idx = KeyIndex::new(b"hot".to_vec());
+        for rev in 1..=65_536 {
+            idx.record_put(Revision::new(rev, 0));
+        }
+        let dropped = idx.compact(Revision::new(65_521, 0));
+        let retained = &idx.generations[0].revs;
+        assert_eq!(dropped.len(), 65_520);
+        assert_eq!(retained.len(), 16);
+        assert_eq!(retained[0], Revision::new(65_521, 0));
+        assert_eq!(retained.capacity(), 16);
     }
 
     #[test]
