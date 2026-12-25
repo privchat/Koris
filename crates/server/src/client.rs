@@ -28,7 +28,9 @@ impl Client {
     }
     pub async fn request(&self, input: Command) -> anyhow::Result<Reply> {
         let data = serde_json::to_vec(&input)?;
-        anyhow::ensure!(data.len() <= LIMIT, "request too large");
+        if data.len() > LIMIT {
+            return Ok(Reply::too_large("request"));
+        }
         let reply = self
             .0
             .request_with_options(
@@ -38,7 +40,9 @@ impl Client {
                     .timeout(Duration::from_secs(6)),
             )
             .await?;
-        anyhow::ensure!(reply.len() <= LIMIT, "reply too large");
+        if reply.len() > LIMIT {
+            return Ok(Reply::too_large("response"));
+        }
         Ok(serde_json::from_slice(&reply)?)
     }
     pub async fn disconnect(self) -> anyhow::Result<()> {

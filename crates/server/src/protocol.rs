@@ -25,6 +25,15 @@ pub enum Reply {
     Error(Error),
 }
 
+impl Reply {
+    pub fn too_large(kind: &str) -> Self {
+        Self::Error(Error {
+            code: 8,
+            message: format!("{kind} too large"),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

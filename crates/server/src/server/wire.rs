@@ -35,7 +35,7 @@ impl Handler {
             return error(12, "unsupported version");
         }
         if packet.payload().len() > LIMIT {
-            return error(8, "request too large");
+            return json!(Reply::too_large("request"));
         }
         let Ok(Command { op, body, token }) = serde_json::from_slice(packet.payload()) else {
             return error(3, "invalid request");
@@ -148,7 +148,7 @@ impl Handler {
                 continue;
             };
             if bytes.len() + data.len() > LIMIT {
-                return error(8, "response too large");
+                return json!(Reply::too_large("response"));
             }
             bytes.extend_from_slice(&data);
             if stream && success {
@@ -182,7 +182,7 @@ impl SessionHandler for Handler {
             .unwrap_or_else(|_| error(4, "deadline exceeded"));
         let bytes = result.to_string().into_bytes();
         let bytes = if bytes.len() > LIMIT {
-            error(8, "response too large").to_string().into_bytes()
+            json!(Reply::too_large("response")).to_string().into_bytes()
         } else {
             bytes
         };

@@ -65,7 +65,7 @@ async fn max_request_bytes_refuses_a_larger_write_as_etcd_does() {
         (tonic::Code::InvalidArgument, "etcdserver: request is too large"),
         "{err:?}"
     );
-    // A message past the limit + 512 KiB is refused by gRPC itself.
+    // The encoded command exceeds the shared protocol limit.
     let err = kv.put(put(1 << 20)).await.expect_err("a message over the receive limit");
     assert_eq!(err.code(), tonic::Code::ResourceExhausted, "{err:?}");
     child.kill().await.ok();
