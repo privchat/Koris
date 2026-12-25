@@ -101,3 +101,21 @@ async fn log_level_sets_the_level_and_rust_log_wins() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("unknown log level"));
 }
+
+#[tokio::test]
+async fn standalone_client_roundtrips_binary_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut child, ep, _) = start(dir.path(), &[], &[]).await;
+    let addr = ep.trim_start_matches("http://").parse().unwrap();
+    let client = koris::client::Client::connect(addr, None, None).await.unwrap();
+    let key = b"raw/\x00\xff";
+    assert_eq!(client.get(key).await.unwrap(), None);
+    for bytes in [&b""[..], &b"\x00\xff"[..]] {
+        client.put(key, bytes).await.unwrap();
+        assert_eq!(client.get(key).await.unwrap().as_deref(), Some(bytes));
+    }
+    assert!(client.delete(key).await.unwrap());
+    assert!(!client.delete(key).await.unwrap());
+    client.disconnect().await.unwrap();
+    child.kill().await.unwrap();
+}

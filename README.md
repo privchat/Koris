@@ -94,3 +94,8 @@ async fn status() -> anyhow::Result<Reply> {
 
 Remote addresses require a pinned TLS public key. Reuse one client across
 requests. The Rust client exposes request/reply operations only.
+
+The standalone [koris-client](https://github.com/privchat/koris-client)
+and [koris-protocol](https://github.com/privchat/koris-protocol) repositories
+own the Rust implementations. This workspace pins both by commit and
+re-exports the same types. The internal Raft protobuf crate stays server-only.
