@@ -55,3 +55,11 @@ RT-06、08 已在 macOS ARM64 验证回环 TLS、错误 CA 拒绝、鉴权写入
 - [x] SDK Linux 互通和应用支付验收通过。
 
 - [x] K-07 Rust 三入口独立构建、显式关闭周期压缩、三项缓存联合预算。Linux Release 对照另记于 docs/benchmarks/k07.md。
+
+## 跨语言客户端契约
+
+- [x] 在 README 列出 Rust、Kotlin/Native 与 korisctl 的功能、TLS 要求、键路径示例和共享协议库。
+- [ ] P0 按 UTF-8 JSON 编码后的字节数，用 1 MiB − 1、等于、超过 1 MiB 的请求、响应和推送验证边界。Kotlin 补响应及推送解析前检查，统一错误码 8。
+- [ ] P0 日志默认不输出原始 Command、Reply、密码、token、恢复凭据和 KV 值。保留 Command 无 Debug 的限制，检查 Reply 派生 Debug 和嵌套 JSON 的暴露面。
+- [ ] P1 保留 Rust 原始字节 KV；使用同一组路径向量验证 Rust 与 Kotlin 双向读写、空值、缺失、非法路径与失败写入不重放。服务端私有租约标记不进入公共键构造器。
+- [ ] P1 核对 msgtrans TCP 的 CA 与多 pin 轮换能力，再设计两端信任策略。拒绝错误信任根、错误身份、错误 pin 与远程明文。Rust 高级 Watch 与租约管理按真实消费者需求评审。

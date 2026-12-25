@@ -8,8 +8,20 @@ Koris is a distributed key-value store, service registry, and configuration engi
 
 - **Publish configuration atomically.** Compare the current release, write an immutable set of files, and switch the active release in one transaction. Concurrent publishers can detect conflicts without overwriting each other.
 - **Discover live services.** Attach each registration to a lease. Renew it while the instance is serving, revoke it during shutdown, or let the cluster expire it after a crash. A brief disconnect alone does not remove an instance.
-- **Resume from a known revision.** Read a snapshot at revision R and watch from R + 1. Each request returns a complete change batch. If history has been compacted, refresh the snapshot before resuming.
+- **Resume from a known revision.** Read a snapshot at revision R and watch from R + 1. Choose ordered batches or coalesced refresh hints. If history has been compacted, refresh the snapshot before resuming.
 - **Keep coordination data small.** Use Koris for service topology, routing tables, and configuration. Raft replication, snapshots, and MVCC compaction support recovery and bound the history clients need to retain.
+
+## Clients
+
+| Client | Entry point | Capabilities | Remote TLS |
+| --- | --- | --- | --- |
+| [Rust SDK · koris-client](https://github.com/privchat/koris-client) | `koris_client::Client` or [`koris::client::Client`](#rust-api) | Reusable request/reply connection, binary KV, status and JSON operations. No push Watch API or automatic lease recovery. | SHA-256 SPKI pin, optional server name |
+| [Kotlin/Native SDK · koris-kotlin](https://github.com/privchat/koris-kotlin) | `withKoris`, `withKorisTls` | Namespaced UTF-8 KV, CAS, configuration releases, service discovery, coroutine flows and resumable sessions. Runs on macOS ARM64 and Linux x64/ARM64 without Neton Framework. | PEM trust roots and host verification |
+| [CLI · korisctl](#inspect-a-node) | [Bundled with Koris](crates/server/src/korisctl.rs) | Inspect status, members, leases and TTL, read a key or log in. Uses the Rust SDK. | Same pin policy as the Rust SDK |
+
+[**koris-protocol**](https://github.com/privchat/koris-protocol) supplies the shared Rust message types, operation envelopes and frame limit. It has no network runtime. The server exposes these types as `koris::protocol`.
+
+To share data, use the same key bytes. Kotlin's `withKoris("staging") { it.get("active-policy") }` reads the raw Rust key `b"/koris/v1/data/staging/kv/active-policy"`. An empty UTF-8 value is distinct from a missing key. Leave the session markers under `/koris/v1/sessions/` to the server.
 
 ## Quick start
 
@@ -28,7 +40,7 @@ curl -fsS http://127.0.0.1:2381/readyz
 
 The default loopback ports are 2379 for clients, 2380 for peers, and 2381 for health and metrics. Send SIGTERM for a clean shutdown. Restart with the same data directory and `--initial-cluster-state existing`.
 
-For remote clients, provision users and permissions locally, enable authentication, then configure `--cert-file` and `--key-file`. Clients must trust the certificate chain and verify the server name or IP. Configure peer TLS separately. Keep the monitoring port private.
+For remote clients, provision users and permissions locally, enable authentication, then configure `--cert-file` and `--key-file`. Use the [TLS verification method for your client](#clients). Configure peer TLS separately. Keep the monitoring port private.
 
 ## Ecosystem
 
