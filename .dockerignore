@@ -1,0 +1,13 @@
+.git
+target
+**/target
+default.koris
+*.redb
+*.wal
+*.key
+*.pem
+.env*
+secrets
+credentials
+
+default.retcd

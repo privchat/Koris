@@ -1,0 +1,78 @@
+[package]
+default-run = "koris"
+name = "koris-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Koris: msgtrans frontend, OpenRaft and MVCC storage."
+
+[[bin]]
+name = "koris"
+path = "src/main.rs"
+
+[dependencies]
+msgtrans = { version = "=2.0.0", default-features = false, features = ["tcp-tls"] }
+async-trait = "0.1"
+tower = { version = "0.5", features = ["util"] }
+tokio.workspace = true
+tokio-stream.workspace = true
+futures.workspace = true
+tonic.workspace = true
+prost.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+# JSON bodies of the v3 gateway (#28).
+serde_json.workspace = true
+openraft.workspace = true
+
+koris-proto.workspace = true
+koris-storage.workspace = true
+koris-raft.workspace = true
+
+sha2.workspace = true
+# Verifies the bcrypt password hashes of users migrated from etcd (#60).
+bcrypt = "0.15"
+bincode.workspace = true
+argon2.workspace = true
+rand.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pemfile = "2.2"
+# The Common Name of a client certificate is its etcd user under
+# `--client-cert-auth` (#20).
+x509-parser = "0.16"
+prometheus-client = "0.22"
+hyper = { version = "1", features = ["server", "http1"] }
+http-body-util = "0.1"
+# The client port's gRPC call counters wrap response bodies (#29).
+http-body = "1"
+hyper-util = { version = "0.1", features = ["http1", "server", "tokio"] }
+# Must track the axum version tonic 0.12 embeds internally
+# (tonic::service::Routes converts to/from axum::Router) so the
+# client-port /health route below shares its type.
+axum = "0.7"
+# Keys and values in `persisted-requests` (#195) and the v3 JSON
+# gateway tests (#28).
+base64 = "0.22"
+
+[dev-dependencies]
+tonic-health = "0.12"
+tempfile = "3.13"
+# Third-party etcd v3 client crate — used to validate wire
+# compatibility against an external client that doesn't share any
+# code with fastetcd. If this client's API works against fastetcd,
+# real etcd consumers will too.
+etcd-client = "0.18"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+# Test certificates for the peer TLS tests (#23), generated per run.
+rcgen = "0.13"
+
+[[bin]]
+name = "korisctl"
+path = "src/korisctl.rs"

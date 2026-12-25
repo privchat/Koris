@@ -1,0 +1,32 @@
+[package]
+name = "koris-raft"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "openraft integration for Koris: log storage, state-machine adapter, peer transport."
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+tokio.workspace = true
+async-trait.workspace = true
+openraft.workspace = true
+redb.workspace = true
+serde.workspace = true
+bincode.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tonic.workspace = true
+prost.workspace = true
+
+koris-storage.workspace = true
+koris-proto.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tempfile = "3.13"

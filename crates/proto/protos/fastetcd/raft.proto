@@ -1,0 +1,68 @@
+syntax = "proto3";
+package fastetcd.raft;
+
+// Internal-only RPC service used for openraft peer communication.
+// Not part of the etcd v3 wire protocol; fastetcd peers serve and
+// dial this on the peer-URL endpoint (default port 2380).
+//
+// Payloads are opaque bincode-serialized openraft request/response
+// structs. We deliberately do NOT model the openraft messages in
+// protobuf — they evolve with the openraft crate and bincode tracks
+// that without us having to vendor and regenerate stubs every bump.
+
+service RaftPeer {
+    rpc AppendEntries(RaftPayload) returns (RaftPayload);
+    rpc Vote(RaftPayload) returns (RaftPayload);
+    rpc InstallSnapshot(RaftPayload) returns (RaftPayload);
+
+    // A node that isn't the leader hands a client write off to
+    // whichever node is, over this same peer channel — reusing the
+    // address fastetcd already resolves correctly for AppendEntries
+    // (see network.rs) rather than needing a separate client-URL
+    // exchange between members.
+    rpc ForwardWrite(RaftPayload) returns (RaftPayload);
+
+    // Same hand-off for cluster membership changes. etcd forwards
+    // MemberAdd/MemberRemove to the leader transparently, so etcdctl
+    // and friends work against any endpoint; fastetcd used to surface
+    // openraft's ForwardToLeader error to the caller instead (#7).
+    rpc ForwardMembership(RaftPayload) returns (RaftPayload);
+
+    // Linearizable read served on the leader. A follower can't
+    // establish a read-index by itself, so a default (non-serializable)
+    // Range it receives is forwarded here; the leader confirms
+    // leadership (ReadIndex), waits for its state machine to catch up,
+    // and reads — so the result never lags a completed write (#10).
+    rpc ForwardRead(RaftPayload) returns (RaftPayload);
+
+    // Replicated auth (#32). Before its first auth write a member asks
+    // every other member for its version and auth-table digest (a
+    // member older than this RPC answers Unimplemented, and cannot
+    // decode an auth log entry, so none is proposed); `fastetcd-ctl
+    // auth adopt` asks the chosen member for its tables.
+    rpc AuthSync(RaftPayload) returns (RaftPayload);
+
+    // A leader's read index outside openraft's RaftCore (#75): the
+    // leader asks each voter for the vote term it last saved; a quorum
+    // no newer than the leader's term confirms it was still leader when
+    // the read arrived. Answering at all also tells the leader this
+    // member can decode batched log entries. A member older than this
+    // RPC answers Unimplemented.
+    rpc ConfirmLeader(RaftPayload) returns (RaftPayload);
+
+    // TimeToLive answered by the leader (#92): keep-alives are renewed
+    // in the leader's RAM, so a follower's own lease table does not know
+    // a lease's deadline. A member older than this answers Unimplemented
+    // (and still logs every keep-alive, so the follower's table is right).
+    rpc LeaseTimeToLive(RaftPayload) returns (RaftPayload);
+
+    // MoveLeader (#57): the leader, once the target's log matches its
+    // own, asks every voter to stop refusing votes by its leader lease
+    // (for that leader's vote only), and the target to elect. A member
+    // older than this answers Unimplemented and keeps its lease.
+    rpc TransferLeader(RaftPayload) returns (RaftPayload);
+}
+
+message RaftPayload {
+    bytes data = 1;
+}
