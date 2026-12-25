@@ -34,15 +34,31 @@ async fn start_and_read_log(dir: &std::path::Path) -> (spawned::Spawned, String)
         assert!(tokio::time::Instant::now() < deadline, "fastetcd did not come up:\n{}", member.log_tail());
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    // raft_ready is logged from a task: give it a moment.
+    // A successful request can precede the listening summary, and the
+    // independent raft_ready task can finish on either side of it.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let log = std::fs::read_to_string(&member.log).unwrap_or_default();
-        if log.contains("raft_ready") || tokio::time::Instant::now() > deadline {
+        if startup_logged(&log) || tokio::time::Instant::now() > deadline {
             return (member, log);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+fn startup_logged(log: &str) -> bool {
+    // Ignore an unfinished final record when sampling the live file.
+    let Some((complete, _)) = log.rsplit_once('\n') else { return false };
+    complete.contains("raft_ready") && complete.contains("startup: listening")
+}
+
+#[test]
+fn wait_for_both_complete_records_in_either_order() {
+    assert!(!startup_logged("raft_ready\n"));
+    assert!(!startup_logged("startup: listening\n"));
+    assert!(!startup_logged("raft_ready\nstartup: listening"));
+    assert!(startup_logged("raft_ready\nstartup: listening\n"));
+    assert!(startup_logged("startup: listening\nraft_ready\n"));
 }
 
 fn check_phases(log: &str, tail: &str) {
