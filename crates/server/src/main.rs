@@ -1579,7 +1579,7 @@ async fn main() -> anyhow::Result<()> {
         traffic,
     };
     let encrypted = client_tls.is_some();
-    let (server, owner, admin) = koris::server::wire::server(client_listen, gateway, client_tls, auth_state, args.admin_addr).await?;
+    let (server, owner, admin) = koris::server::wire::server(client_listen, gateway, server_state.cluster_id.clone(), client_tls, auth_state, args.admin_addr).await?;
     let client_handle = {
         let listener = server.clone();
         let mut task = tokio::spawn(async move { listener.serve().await.map_err(anyhow::Error::from) });

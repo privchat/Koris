@@ -12,8 +12,9 @@ use tokio::task::AbortHandle;
 
 #[derive(Default)]
 pub(super) struct Hub {
+    pub peers: Mutex<HashMap<SessionId, Option<String>>>,
     pub server: OnceLock<Weak<TransportServer>>,
-    pub watches: Mutex<HashMap<(SessionId, u64), AbortHandle>>,
+    pub watches: Mutex<HashMap<SessionId, HashMap<u64, tokio::sync::oneshot::Sender<()>>>>,
     active: Mutex<HashMap<SessionId, (Lease, AbortHandle)>>,
     offline: Mutex<HashMap<String, (Lease, Instant)>>,
 }
@@ -134,7 +135,7 @@ impl Handler {
     }
 
     pub(super) fn transport(&self) -> Option<Arc<TransportServer>> {
-        self.2.server.get()?.upgrade()
+        self.hub.server.get()?.upgrade()
     }
     async fn refresh(&self, lease: &Lease) -> bool {
         if let Some(key) = &lease.marker {
@@ -168,7 +169,7 @@ impl Handler {
         token: Option<String>,
     ) -> Value {
         // msgtrans serializes request callbacks for a given session.
-        if self.2.active.lock().unwrap().contains_key(&sid) {
+        if self.hub.active.lock().unwrap().contains_key(&sid) {
             return error(6, "session already bound");
         }
         let mut lease = if op.starts_with("session.portable.") {
@@ -204,7 +205,7 @@ impl Handler {
             };
             // Claim before awaiting. A stale generation must never revoke its successor.
             let claimed = {
-                let mut offline = self.2.offline.lock().unwrap();
+                let mut offline = self.hub.offline.lock().unwrap();
                 if !offline.get(id).is_some_and(|(l, until)| {
                     *until > Instant::now()
                         && l.token == token
@@ -233,9 +234,11 @@ impl Handler {
                 let Some(server) = handler.transport() else {
                     break;
                 };
-                let options = RequestOptions::default().biz_type(crate::protocol::SESSION_PROBE).timeout(period);
-                let check = server.request_with_options(sid, b"ping".as_slice().into(), options);
-                if !matches!(tokio::time::timeout(period,check).await,Ok(Ok(v)) if v.as_ref()==b"pong")
+                let options = RequestOptions::default()
+                    .biz_type(crate::protocol::SESSION_PROBE)
+                    .timeout(period);
+                let check = server.request_with_options(sid, Vec::new().into(), options);
+                if !matches!(tokio::time::timeout(period,check).await,Ok(Ok(v)) if v.as_ref()==[0,0])
                     || !handler.refresh(&live).await
                 {
                     let _ = server.close_session(sid).await;
@@ -243,7 +246,7 @@ impl Handler {
                 }
             }
         });
-        self.2
+        self.hub
             .active
             .lock()
             .unwrap()
@@ -263,38 +266,31 @@ impl Handler {
             .unwrap_or_else(|| body["ID"].to_string());
         let reply = self.call("lease.revoke", body, token).await;
         if reply.get("result").is_some() {
-            let mut active = self.2.active.lock().unwrap();
+            let mut active = self.hub.active.lock().unwrap();
             if active.get(&sid).is_some_and(|(l, _)| l.id == id) {
                 if let Some((_, job)) = active.remove(&sid) {
                     job.abort()
                 }
             }
-            self.2.offline.lock().unwrap().remove(&id);
+            self.hub.offline.lock().unwrap().remove(&id);
         }
         reply
     }
 
     pub(super) async fn detach(&self, sid: SessionId) {
-        self.2.watches.lock().unwrap().retain(|(s, _), h| {
-            if *s == sid {
-                h.abort();
-                false
-            } else {
-                true
-            }
-        });
-        let binding = self.2.active.lock().unwrap().remove(&sid);
+        self.hub.watches.lock().unwrap().remove(&sid);
+        let binding = self.hub.active.lock().unwrap().remove(&sid);
         if let Some((lease, job)) = binding {
             job.abort();
             let until = Instant::now() + Duration::from_secs(lease.grace);
             // Renew once, never schedule a delayed revoke. Expiry belongs to Raft.
             if self.refresh(&lease).await && lease.marker.is_none() {
-                let mut offline = self.2.offline.lock().unwrap();
+                let mut offline = self.hub.offline.lock().unwrap();
                 offline.retain(|_, (_, end)| *end > Instant::now());
                 if offline.len() < 1024 {
                     let id = lease.id.clone();
                     offline.insert(id.clone(), (lease, until));
-                    let state = Arc::downgrade(&self.2);
+                    let state = Arc::downgrade(&self.hub);
                     tokio::spawn(async move {
                         tokio::time::sleep_until(until.into()).await;
                         if let Some(state) = state.upgrade() {

@@ -15,11 +15,11 @@ Koris is a distributed key-value store, service registry, and configuration engi
 
 | Client | Entry point | Capabilities | Remote TLS |
 | --- | --- | --- | --- |
-| [Rust SDK · koris-client](https://github.com/privchat/koris-client) | `koris_client::Client` or [`koris::client::Client`](#rust-api) | Reusable request/reply connection, binary KV, status and JSON operations. No push Watch API or automatic lease recovery. | SHA-256 SPKI pin, optional server name |
-| [Kotlin/Native SDK · koris-kotlin](https://github.com/privchat/koris-kotlin) | `withKoris`, `withKorisTls` | Namespaced UTF-8 KV, CAS, configuration releases, service discovery, coroutine flows and resumable sessions. Runs on macOS ARM64 and Linux x64/ARM64 without Neton Framework. | PEM trust roots and host verification |
-| [CLI · korisctl](#inspect-a-node) | [Bundled with Koris](crates/server/src/korisctl.rs) | Inspect status, members, leases and TTL, read a key or log in. Uses the Rust SDK. | Same pin policy as the Rust SDK |
+| [Rust SDK · koris-client](https://github.com/privchat/koris-client) | `koris_client::Client` or [`koris::client::Client`](#rust-api) | Binary KV and CAS, paged snapshots, subscriptions, configuration cache, TTL registrations, session grants and explicit handoff. | SPKI pins or PEM roots and host verification |
+| [Kotlin/Native SDK · koris-kotlin](https://github.com/privchat/koris-kotlin) | `withKoris`, `withKorisTls` | Namespaced UTF-8 KV, CAS, paged snapshots, configuration releases and cache, service discovery, coroutine flows and resumable sessions. Runs on macOS ARM64 and Linux x64/ARM64 without Neton Framework. | PEM trust roots and host verification |
+| [CLI · korisctl](#inspect-a-node) | [Bundled with Koris](crates/server/src/korisctl.rs) | Inspect status, members, leases and TTL, read a key or log in. Uses the Rust SDK. | Same trust policies as the Rust SDK |
 
-[**koris-protocol**](https://github.com/privchat/koris-protocol) supplies the shared Rust message types, operation envelopes and frame limit. It has no network runtime. The server exposes these types as `koris::protocol`.
+[**koris-protocol**](https://github.com/privchat/koris-protocol) supplies the shared Rust message types, operation and field IDs and frame limit. It has no network runtime. The server exposes these types as `koris::protocol`.
 
 To share data, use the same key bytes. Kotlin's `withKoris("staging") { it.get("active-policy") }` reads the raw Rust key `b"/koris/v1/data/staging/kv/active-policy"`. An empty UTF-8 value is distinct from a missing key. Leave the session markers under `/koris/v1/sessions/` to the server.
 
@@ -62,7 +62,7 @@ target/debug/korisctl members
 target/debug/korisctl leases
 ```
 
-Set `KORIS_TOKEN` for authenticated requests. The `login USER` command reads `KORIS_PASSWORD` and prints a sensitive token. Keep it out of logs. For remote access, supply `--addr IP:PORT` and `--pin` with the base64 SHA-256 digest of the server's public key (SPKI).
+Set `KORIS_TOKEN` for authenticated requests. The `login USER` command reads `KORIS_PASSWORD` and prints a sensitive token. Keep it out of logs. For remote access, supply `--addr IP:PORT` and `--pin` with the base64 SHA-256 digest of the server's public key (SPKI). Alternatively use `--ca roots.pem --server-name koris.example`.
 
 On a node with authentication enabled, add `--admin-addr 127.0.0.1:2382` to enable a separate read-only HTTP listener. Send a root bearer token to GET `/v1/status`, `/v1/members` or `/v1/leases`. Keep this listener on loopback. Health and metrics remain separate. Internal Raft peer communication still uses tonic and Protobuf. See the [roadmap](TODO.md).
 
@@ -84,6 +84,10 @@ For a planned handoff or recovery after leader loss, opt into `session.portable.
 
 Koris uses a lease-bound key under `/koris/v1/sessions/{namespace}/` and a compare-and-swap transaction to select one winner. Restrict writes to trusted registration clients. Each portable renewal also reads the key. Ordinary sessions avoid this cost. Recreate watches after moving and reconcile application state if a reply is lost. A registration lease does not fence business writes.
 
+Koris Binary 1 requires a coordinated server and SDK upgrade. The first request
+negotiates the application version. No JSON fallback is available on the
+msgtrans port. See the [contract](SPEC.md) and [local measurements](docs/benchmarks/kp09.md).
+
 ## Rust API
 
 The Cargo package and server binary are both named `koris`. The default build
@@ -104,10 +108,8 @@ async fn status() -> anyhow::Result<Reply> {
 }
 ```
 
-Remote addresses require a pinned TLS public key. Reuse one client across
-requests. The Rust client exposes request/reply operations only.
+Remote addresses require TLS. Choose a pin or pass a CA bundle and peer name to `Client::connect_with`. Reuse one connection for requests, pushes and probes.
 
 The standalone [koris-client](https://github.com/privchat/koris-client)
 and [koris-protocol](https://github.com/privchat/koris-protocol) repositories
-own the Rust implementations. This workspace pins both by commit and
-re-exports the same types. The internal Raft protobuf crate stays server-only.
+own the Rust implementations. This workspace re-exports the same types. The internal Raft protobuf crate stays server-only.

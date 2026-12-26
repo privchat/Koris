@@ -1,9 +1,5 @@
-//! fastetcd#28: etcd's v3 JSON gateway on the client port.
-//!
-//! The port is built as main.rs builds it: tonic routes → axum, the
-//! gateway merged beside them, the gRPC call counters layered over it,
-//! served by tonic with HTTP/1.1 on. Requests are plain HTTP/JSON
-//! (reqwest), as a console or `curl` sends them.
+//! Validate service behavior independently of the binary transport.
+#[path = "../common/mod.rs"]
 
 mod common;
 use common::start_test_server_full;
@@ -60,7 +56,7 @@ async fn start() -> Env {
     let app: axum::Router = routes
         .routes()
         .into_axum_router()
-        .merge(koris::server::gateway::router(gw))
+        .merge(super::reference::router(gw))
         .layer(axum::middleware::from_fn_with_state(
             state.traffic.clone(),
             koris::server::traffic::grpc_middleware,

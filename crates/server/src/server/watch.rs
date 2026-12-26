@@ -116,86 +116,7 @@ impl Watch for WatchService {
         &self,
         request: Request<Streaming<pb::WatchRequest>>,
     ) -> Result<Response<Self::WatchStream>, Status> {
-        let state = self.state.clone();
-        // Who opened the stream, for authorizing each create (#33).
-        let user = request.extensions().get::<UserIdentity>().cloned();
-        let mut inbound = request.into_inner();
-
-        // Outbound channel feeds the gRPC response stream.
-        let (tx, rx) = mpsc::channel::<Result<pb::WatchResponse, Status>>(64);
-        let stream_state = Arc::new(Mutex::new(WatchStreamState::new()));
-        // An install of a raft snapshot moves this, and emits no batch (#216).
-        let installs = state.sm.mvcc().installs();
-        let event_rx = state.sm.mvcc().subscribe();
-        // Read after subscribing: every batch above this revision is
-        // guaranteed to reach `event_rx` (commits broadcast under the
-        // same lock that publishes `current_rev`).
-        let subscribed_at = state.sm.mvcc().current_revision().await;
-
-        // Spawn the event-forwarder task. It runs for as long as the
-        // client holds the stream, so it holds the stream's place in
-        // the open-stream gauge (#29).
-        {
-            let state = state.clone();
-            let stream_state = stream_state.clone();
-            let tx = tx.clone();
-            let open = GaugeHold::new(&state.traffic.watch_streams, 1);
-            tokio::spawn(async move {
-                forward_events(state, stream_state.clone(), tx, event_rx, installs, subscribed_at).await;
-                // The client is gone (or the store closed): its
-                // watchers are too.
-                stream_state.lock().await.watchers.clear();
-                drop(open);
-            });
-        }
-
-        // Spawn the progress-notify ticker. Sends a `ProgressNotify`
-        // response on each tick if any watcher has `progress_notify`.
-        {
-            let state = state.clone();
-            let stream_state = stream_state.clone();
-            let tx = tx.clone();
-            let interval = self.progress_notify_interval;
-            tokio::spawn(progress_notify_ticker(state, stream_state, tx, interval));
-        }
-
-        // Inbound handler runs in this task.
-        let state = state.clone();
-        let stream_state = stream_state.clone();
-        let tx_in = tx.clone();
-        tokio::spawn(async move {
-            while let Some(req) = inbound.next().await {
-                let Ok(req) = req else { break };
-                let Some(union) = req.request_union else { continue };
-                match union {
-                    pb::watch_request::RequestUnion::CreateRequest(create) => {
-                        if let Err(reason) = authorize_create(&state, user.as_ref(), &create).await
-                        {
-                            if send_denied(&state, &tx_in, reason).await.is_err() {
-                                break;
-                            }
-                            continue;
-                        }
-                        if let Err(_e) =
-                            handle_create(&state, &stream_state, &tx_in, create).await
-                        {
-                            break;
-                        }
-                    }
-                    pb::watch_request::RequestUnion::CancelRequest(cancel) => {
-                        handle_cancel(&state, &stream_state, &tx_in, cancel.watch_id).await;
-                    }
-                    pb::watch_request::RequestUnion::ProgressRequest(_) => {
-                        handle_progress(&state, &stream_state, &tx_in).await;
-                    }
-                }
-            }
-            // Connection ended; drop the stream_state so the forwarder
-            // exits when the watcher set is empty.
-        });
-
-        let stream: Self::WatchStream = Box::pin(ReceiverStream::new(rx));
-        Ok(Response::new(stream))
+        self.serve_stream(request).await
     }
 }
 
@@ -995,5 +916,93 @@ mod tests {
         assert_eq!(sizes, vec![1, 1, 2]);
         assert_eq!(parts.iter().map(|p| p.fragment).collect::<Vec<_>>(), vec![true, true, false]);
         assert_eq!(parts.into_iter().flat_map(|p| p.events).collect::<Vec<_>>(), events);
+    }
+}
+
+impl WatchService {
+    pub(super) async fn serve_stream<S>(
+        &self, request: Request<S>,
+    ) -> Result<Response<<Self as Watch>::WatchStream>, Status>
+    where S: Stream<Item=Result<pb::WatchRequest, Status>> + Send + Unpin + 'static {
+        let state = self.state.clone();
+        // Who opened the stream, for authorizing each create (#33).
+        let user = request.extensions().get::<UserIdentity>().cloned();
+        let mut inbound = request.into_inner();
+
+        // Outbound channel feeds the gRPC response stream.
+        let (tx, rx) = mpsc::channel::<Result<pb::WatchResponse, Status>>(64);
+        let stream_state = Arc::new(Mutex::new(WatchStreamState::new()));
+        // An install of a raft snapshot moves this, and emits no batch (#216).
+        let installs = state.sm.mvcc().installs();
+        let event_rx = state.sm.mvcc().subscribe();
+        // Read after subscribing: every batch above this revision is
+        // guaranteed to reach `event_rx` (commits broadcast under the
+        // same lock that publishes `current_rev`).
+        let subscribed_at = state.sm.mvcc().current_revision().await;
+
+        // Spawn the event-forwarder task. It runs for as long as the
+        // client holds the stream, so it holds the stream's place in
+        // the open-stream gauge (#29).
+        {
+            let state = state.clone();
+            let stream_state = stream_state.clone();
+            let tx = tx.clone();
+            let open = GaugeHold::new(&state.traffic.watch_streams, 1);
+            tokio::spawn(async move {
+                forward_events(state, stream_state.clone(), tx, event_rx, installs, subscribed_at).await;
+                // The client is gone (or the store closed): its
+                // watchers are too.
+                stream_state.lock().await.watchers.clear();
+                drop(open);
+            });
+        }
+
+        // Spawn the progress-notify ticker. Sends a `ProgressNotify`
+        // response on each tick if any watcher has `progress_notify`.
+        {
+            let state = state.clone();
+            let stream_state = stream_state.clone();
+            let tx = tx.clone();
+            let interval = self.progress_notify_interval;
+            tokio::spawn(progress_notify_ticker(state, stream_state, tx, interval));
+        }
+
+        // Inbound handler runs in this task.
+        let state = state.clone();
+        let stream_state = stream_state.clone();
+        let tx_in = tx.clone();
+        tokio::spawn(async move {
+            while let Some(req) = inbound.next().await {
+                let Ok(req) = req else { break };
+                let Some(union) = req.request_union else { continue };
+                match union {
+                    pb::watch_request::RequestUnion::CreateRequest(create) => {
+                        if let Err(reason) = authorize_create(&state, user.as_ref(), &create).await
+                        {
+                            if send_denied(&state, &tx_in, reason).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        if let Err(_e) =
+                            handle_create(&state, &stream_state, &tx_in, create).await
+                        {
+                            break;
+                        }
+                    }
+                    pb::watch_request::RequestUnion::CancelRequest(cancel) => {
+                        handle_cancel(&state, &stream_state, &tx_in, cancel.watch_id).await;
+                    }
+                    pb::watch_request::RequestUnion::ProgressRequest(_) => {
+                        handle_progress(&state, &stream_state, &tx_in).await;
+                    }
+                }
+            }
+            // Connection ended; drop the stream_state so the forwarder
+            // exits when the watcher set is empty.
+        });
+
+        let stream: <Self as Watch>::WatchStream = Box::pin(ReceiverStream::new(rx));
+        Ok(Response::new(stream))
     }
 }

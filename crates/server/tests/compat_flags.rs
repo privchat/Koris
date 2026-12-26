@@ -76,7 +76,7 @@ async fn without_max_request_bytes_a_large_write_still_works() {
     let dir = tempfile::tempdir().unwrap();
     let (mut child, ep, _) = start(dir.path(), &[], &[]).await;
     let mut kv = KvClient::connect(ep).await.unwrap();
-    kv.put(put(512 << 10)).await.expect("512 KiB under the JSON wire cap");
+    kv.put(put(512 << 10)).await.expect("512 KiB under the binary wire cap");
     child.kill().await.ok();
 }
 

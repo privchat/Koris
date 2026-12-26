@@ -20,9 +20,9 @@ name = "koris"
 path = "src/main.rs"
 
 [dependencies]
-koris-protocol = { git = "https://github.com/privchat/koris-protocol.git", rev = "3a15bc2681e0e33f908d65765f7f42801c73242f" }
-koris-client = { git = "https://github.com/privchat/koris-client.git", rev = "38b352bd86f5fed418e5c158eb886a584d15191a", optional = true }
-msgtrans = { version = "=2.0.0", default-features = false, features = ["tcp-tls"], optional = true }
+koris-protocol = { git = "https://github.com/privchat/koris-protocol.git", rev = "9c4ce3bec01098330c7ca7981bcf4e089207705d" }
+koris-client = { git = "https://github.com/privchat/koris-client.git", rev = "014257140cb32d2f58ffaa175d0045b88fe032cb", optional = true }
+msgtrans = { git = "https://github.com/zoujiaqing/msgtrans.git", rev = "f2225e7aa3ac6f87e004d9917e4283da990d3d47", default-features = false, features = ["tcp-tls"], optional = true }
 async-trait = { version = "0.1", optional = true }
 tower = { version = "0.5", features = ["util"], optional = true }
 tokio = { workspace = true, optional = true }

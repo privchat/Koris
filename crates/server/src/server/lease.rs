@@ -169,6 +169,91 @@ impl Lease for LeaseService {
         &self,
         request: Request<Streaming<pb::LeaseKeepAliveRequest>>,
     ) -> Result<Response<Self::LeaseKeepAliveStream>, Status> {
+        self.serve_stream(request).await
+    }
+
+    async fn lease_time_to_live(
+        &self,
+        request: Request<pb::LeaseTimeToLiveRequest>,
+    ) -> Result<Response<pb::LeaseTimeToLiveResponse>, Status> {
+        let user = request.extensions().get::<UserIdentity>().cloned();
+        let req = request.into_inner();
+        // Listing the keys needs read on each of them; the TTL alone
+        // needs only a login (etcd: checked "only if Keys is true").
+        if req.keys {
+            authorize_lease(&self.state, user.as_ref(), RequiredPerm::Read, req.id).await?;
+        }
+        let ttl = time_to_live(&self.state, req.id, req.keys).await?;
+
+        let revision = self.state.sm.mvcc().current_revision().await;
+        let header = response_header(&self.state, revision).await;
+        let resp = match ttl {
+            Some(t) => pb::LeaseTimeToLiveResponse {
+                header: Some(header),
+                id: t.id,
+                ttl: t.remaining_ttl_secs,
+                granted_ttl: t.granted_ttl_secs,
+                keys: t.keys,
+            },
+            None => pb::LeaseTimeToLiveResponse {
+                header: Some(header),
+                id: req.id,
+                ttl: -1, // etcd's convention for "lease not found"
+                granted_ttl: 0,
+                keys: Vec::new(),
+            },
+        };
+        Ok(Response::new(resp))
+    }
+
+    async fn lease_leases(
+        &self,
+        request: Request<pb::LeaseLeasesRequest>,
+    ) -> Result<Response<pb::LeaseLeasesResponse>, Status> {
+        // Read on every key of every lease (etcd `checkLeaseLeases`).
+        if self.state.auth.is_enabled() {
+            let user = request.extensions().get::<UserIdentity>().cloned();
+            let keys = self
+                .state
+                .sm
+                .mvcc()
+                .all_lease_attached_keys()
+                .await
+                .map_err(|e| Status::internal(format!("lease keys: {e}")))?;
+            authorize_keys(
+                self.state.sm.mvcc().engine(),
+                &self.state.auth,
+                user.as_ref(),
+                RequiredPerm::Read,
+                &keys,
+            )
+            .await?;
+        }
+        let ids = self
+            .state
+            .sm
+            .mvcc()
+            .lease_list()
+            .await
+            .map_err(|e| Status::internal(format!("lease_list: {e}")))?;
+        let revision = self.state.sm.mvcc().current_revision().await;
+        let header = response_header(&self.state, revision).await;
+        let leases = ids
+            .into_iter()
+            .map(|id| pb::LeaseStatus { id })
+            .collect();
+        Ok(Response::new(pb::LeaseLeasesResponse {
+            header: Some(header),
+            leases,
+        }))
+    }
+}
+
+impl LeaseService {
+    pub(super) async fn serve_stream<S>(
+        &self, request: Request<S>,
+    ) -> Result<Response<<Self as Lease>::LeaseKeepAliveStream>, Status>
+    where S: Stream<Item=Result<pb::LeaseKeepAliveRequest, Status>> + Send + Unpin + 'static {
         let state = self.state.clone();
         let user = request.extensions().get::<UserIdentity>().cloned();
         let mut inbound = request.into_inner();
@@ -246,83 +331,7 @@ impl Lease for LeaseService {
             }
         });
 
-        let stream: Self::LeaseKeepAliveStream = Box::pin(ReceiverStream::new(rx));
+        let stream: <Self as Lease>::LeaseKeepAliveStream = Box::pin(ReceiverStream::new(rx));
         Ok(Response::new(stream))
-    }
-
-    async fn lease_time_to_live(
-        &self,
-        request: Request<pb::LeaseTimeToLiveRequest>,
-    ) -> Result<Response<pb::LeaseTimeToLiveResponse>, Status> {
-        let user = request.extensions().get::<UserIdentity>().cloned();
-        let req = request.into_inner();
-        // Listing the keys needs read on each of them; the TTL alone
-        // needs only a login (etcd: checked "only if Keys is true").
-        if req.keys {
-            authorize_lease(&self.state, user.as_ref(), RequiredPerm::Read, req.id).await?;
-        }
-        let ttl = time_to_live(&self.state, req.id, req.keys).await?;
-
-        let revision = self.state.sm.mvcc().current_revision().await;
-        let header = response_header(&self.state, revision).await;
-        let resp = match ttl {
-            Some(t) => pb::LeaseTimeToLiveResponse {
-                header: Some(header),
-                id: t.id,
-                ttl: t.remaining_ttl_secs,
-                granted_ttl: t.granted_ttl_secs,
-                keys: t.keys,
-            },
-            None => pb::LeaseTimeToLiveResponse {
-                header: Some(header),
-                id: req.id,
-                ttl: -1, // etcd's convention for "lease not found"
-                granted_ttl: 0,
-                keys: Vec::new(),
-            },
-        };
-        Ok(Response::new(resp))
-    }
-
-    async fn lease_leases(
-        &self,
-        request: Request<pb::LeaseLeasesRequest>,
-    ) -> Result<Response<pb::LeaseLeasesResponse>, Status> {
-        // Read on every key of every lease (etcd `checkLeaseLeases`).
-        if self.state.auth.is_enabled() {
-            let user = request.extensions().get::<UserIdentity>().cloned();
-            let keys = self
-                .state
-                .sm
-                .mvcc()
-                .all_lease_attached_keys()
-                .await
-                .map_err(|e| Status::internal(format!("lease keys: {e}")))?;
-            authorize_keys(
-                self.state.sm.mvcc().engine(),
-                &self.state.auth,
-                user.as_ref(),
-                RequiredPerm::Read,
-                &keys,
-            )
-            .await?;
-        }
-        let ids = self
-            .state
-            .sm
-            .mvcc()
-            .lease_list()
-            .await
-            .map_err(|e| Status::internal(format!("lease_list: {e}")))?;
-        let revision = self.state.sm.mvcc().current_revision().await;
-        let header = response_header(&self.state, revision).await;
-        let leases = ids
-            .into_iter()
-            .map(|id| pb::LeaseStatus { id })
-            .collect();
-        Ok(Response::new(pb::LeaseLeasesResponse {
-            header: Some(header),
-            leases,
-        }))
     }
 }

@@ -1,10 +1,10 @@
-# Koris v1 · Neton 1.2.0 控制面
+# Koris Binary 1 · 分布式协调与配置服务
 
-Koris 是独立服务。继承 fastetcd 的 OpenRaft、MVCC、持久化、租约和内部节点通信。保留原存储格式与版权。客户端入口只用 msgtrans 2 的 TCP Request/Response，内部调用同一组已鉴权的服务方法，禁止回环代理、旁路写存储或双写。明文仅允许回环，远程要求 TLS 和已启用的鉴权，不得静默降级。
+Koris 是独立服务。继承 fastetcd 的 OpenRaft、MVCC、持久化、租约和内部节点通信。保留原存储格式与版权。客户端入口只用 msgtrans 2 的 TCP 双向 Request/Response 与 OneWay 推送，内部调用同一组已鉴权的服务方法，禁止回环代理、旁路写存储或双写。明文仅允许回环，远程要求 TLS 和已启用的鉴权，不得静默降级。
 
 ## 协议
 
-bizType 1 表示 v1。关联与分帧由 msgtrans 负责。UTF-8 JSON 请求含 op、body 和可选 token。body 复用已有消息字段，bytes 用标准 Base64，64 位整数输出十进制字符串。响应互斥含 result 或 error（code 数值、message 文本）。未知版本或操作、非法输入显式失败。请求、响应和等待时间均有上限，超时写入结果未知，调用端不得自动重试。
+客户端使用 [Koris Binary 1](https://github.com/privchat/koris-protocol/blob/main/SPEC.md)。msgtrans 管理关联 ID、方向、超时、压缩及分帧。biz_type 是操作码。首帧 Hello 选择协议版本和能力。Bind 校验并绑定连接凭据，断线后重新绑定。认证交换使用 Authenticate。所有业务请求复用原权限检查，Watch 转发前复核。写超时结果未知，不得自动重放。
 
 - kv.range、kv.put、kv.deleterange、kv.txn、kv.compaction 共享 MVCC 修订号。默认线性读，事务比较失败返回 succeeded=false。
 - lease.grant、lease.keepalive、lease.timetolive、lease.revoke、lease.leases 使用真实租约 ID。断连不撤销，心跳不续租，过期由集群裁定。
@@ -14,15 +14,13 @@ bizType 1 表示 v1。关联与分帧由 msgtrans 负责。UTF-8 JSON 请求含 
 
 独立 koris-kotlin 通过 msgtrans-kotlin 连接，不把协议依赖放进 core。按环境隔离键前缀，实例使用租约键。配置在同一事务中创建不可变版本并切换 current。Neton 应用侧复用 ExternalConfigSource、ConfigRef 和 ServiceAddressSource。控制面故障须与权威空集合区分，坏配置保留最后有效版本。业务不依赖 koris revision 或传输类型。
 
-## v1 字段与上限
+## 二进制字段与上限
 
-消息例子（bizType=1，request ID 由 msgtrans 生成）
+示例：KvPut 的 biz_type 为 0x11，向 demo/key 写入 value（不绑定租约）的 20 字节载荷如下。
 
-    {"op":"kv.range","body":{"key":"YQ=="}}
-    {"result":{"header":{"revision":"12"},"kvs":[{"key":"YQ==","value":"Yg==","mod_revision":"12"}]}}
-    {"error":{"code":12,"message":"unsupported operation"}}
+    00 00 08 64 65 6d 6f 2f 6b 65 79 00 00 00 05 76 61 6c 75 65
 
-外层只接受 op、body、token。body 为对象，字段沿用 crates/proto 中的 protobuf JSON 映射，默认值可省略。token 只用于服务鉴权，不在失败消息中回显。业务请求及最终响应各限 1 MiB，按编码后字节数计算。连接最多 128，收发保留缓冲各限 2 MiB。请求处理时限 4 秒，Native 端请求上限 6 秒。忽略 OneWay，不派发写操作。
+认证凭据不出现在业务帧和诊断日志中。业务请求及最终响应各限 1 MiB，按编码后字节数计算。连接最多 128，收发保留缓冲各限 2 MiB。请求处理时限 4 秒，Native 端请求上限 6 秒。忽略 OneWay，不派发写操作。
 
 | code | 处理方式 |
 | --- | --- |
@@ -37,11 +35,9 @@ bizType 1 表示 v1。关联与分帧由 msgtrans 负责。UTF-8 JSON 请求含 
 
 ### Watch 与配置
 
-    {"op":"watch","body":{"create_request":{"key":"YQ==","start_revision":"13"}}}
-
 一次请求只接收一个 create_request。禁止 fragment 和 progress_notify。跳过 created 确认，返回首个事件批次或 canceled。压缩后读取权威快照，重新以快照版本加一订阅。Neton 的 changes 仅发送刷新提示，每轮重读 current 所在快照，并从 R+1 等待。提示允许合并，不能当作可靠事件消费。新客户端使用下文 K-02 的主动订阅。
 
-配置键为 /neton/{namespace}/config/{service}/current 和 releases/{id}（同级）。一次 txn 校验 current 值和新 ID 不存在，同时写入完整 JSON 文件组和新指针。首次发布比较 current 的 version=0。回滚生成新 ID。服务键为 /neton/{namespace}/services/{service}/{instance}，值为 IP 字面量，服务端口由调用端统一配置。前缀只做命名隔离，权限隔离要求单独配置 RBAC。注册附带租约，withRegistration 每约 TTL/3 续期，续期失败取消工作，退出尝试撤销。网络故障时最终以租约过期为准。
+配置键为 /koris/v1/data/{namespace}/config/{service}/current 和 releases/{id}（同级）。一次 txn 校验 current 值和新 ID 不存在，同时写入完整 JSON 文件组和新指针。首次发布比较 current 的 version=0。回滚生成新 ID。服务键为 /koris/v1/data/{namespace}/services/{service}/{instance}，值为 IP 字面量，服务端口由调用端统一配置。前缀只做命名隔离，权限隔离要求单独配置 RBAC。注册附带租约，withRegistration 每约 TTL/3 续期，续期失败取消工作，退出尝试撤销。网络故障时最终以租约过期为准。
 
 ### 就绪与停机
 
@@ -53,22 +49,22 @@ koris 启动先开放独立的监控端口，/readyz 保持未就绪。msgtrans 
 
 ## 名称与兼容边界
 
-Koris 由 koris、koris-raft、koris-storage、koris-proto 和 koris-migrate 组成。Rust 端维护本协议和行为，独立 koris-kotlin 在 CI 中固定完整服务端提交。包名调整不改变 bizType 1、持久化格式及已有节点的 peer RPC 名称。新旧客户端互通通过真实请求与重启验收。
+Koris 由 koris、koris-raft、koris-storage、koris-proto 和 koris-migrate 组成。Rust 端维护本协议和行为，独立 koris-kotlin 在 CI 中固定完整服务端提交。切换客户端协议不改变持久化格式及节点间 RPC。客户端与服务端必须一起升级，不保留旧 JSON 回退。
 
 ## K-01～04 · v1 增量契约
 
-- K-01 每连接最多一个可选会话租约。session.grant(grace_seconds=3..120) 返回 ID、TTL 和仅交给持有人的 resume 随机凭据。服务端每 TTL/3 使用 msgtrans 反向请求（bizType 3，收到 ping 回复 pong），成功后走原租约续期路径。断线停止探测，尽力最后续期一次，以集群 TTL 到期为准。session.resume(ID,resume) 只允许原接入进程、相同鉴权令牌和未过期的离线记录，成功轮换凭据。进程重启、失去凭据、无法续期均需按注册状态重新建立。普通 lease.grant 不变。
-- K-02 watch.subscribe(id,key,start_revision,coalesce_ms) 订阅单个 Base64 键。id 为连接内唯一正整数，起点为正整数，最多 16 项。bizType 2 单向消息附带 id。窗口 0 逐批传递原始结果，1..1000 ms 合并为刷新提示，提示不代表完整历史。压缩、取消、溢出需按快照重同步。watch.cancel(id) 和断线释放资源。
+- K-01 每连接最多一个可选会话租约。session.grant(grace_seconds=3..120) 返回 ID、TTL 和仅交给持有人的 resume 随机凭据。服务端每 TTL/3 使用 msgtrans 反向请求（biz_type 0x42，空请求回复两个零字节），成功后走原租约续期路径。断线停止探测，尽力最后续期一次，以集群 TTL 到期为准。session.resume(ID,resume) 只允许原接入进程、相同鉴权令牌和未过期的离线记录，成功轮换凭据。进程重启、失去凭据、无法续期均需按注册状态重新建立。普通 lease.grant 不变。
+- K-02 watch.subscribe(id,key,start_revision,coalesce_ms) 订阅单个二进制键。id 为连接内唯一正整数，起点为正整数，最多 16 项。biz_type 0x22 单向消息附带 id。窗口 0 逐批传递原始结果，1..1000 ms 合并为刷新提示，提示不代表完整历史。压缩、取消、溢出需按快照重同步。watch.cancel(id) 和断线释放资源。
 - K-03 在一个连接上复用请求、推送和探测。订阅任务独立于请求处理，发送限时，慢消费者不能无限积压。配置读取采用快照 R 后从 R+1 订阅。旧 watch 保留一次等待语义。
 - K-04 korisctl 复用 msgtrans 请求和现有 ACL。管理端口默认关闭，仅支持显式回环地址和已启用的鉴权，传入 root 的 Bearer 令牌，限定为只读诊断操作，不公开内部路由。
 
 ### 连接与恢复
 
-客户端先建立接收通道再发送订阅，防止历史回放早于应答。以连接和 id 匹配推送，连接销毁时终止未完成的订阅。示例请求为 `{"op":"watch.subscribe","body":{"id":1,"key":"YQ==","start_revision":12,"coalesce_ms":25}}`。合并提示示例为 `{"id":1,"result":{"refresh":true,"batches":3}}`。完整批次使用 result.events。推送前重新检查键权限，超出 1 MiB 返回错误 8，发送超时 2 秒关闭连接。取消不撤回在途消息，客户端应使用新 id。
+客户端先建立接收通道再发送订阅，防止历史回放早于应答。以连接和 id 匹配推送，连接销毁时终止未完成的订阅。合并提示仅有订阅 ID、类型和批次数，客户端重新读取权威快照。推送前重新检查键权限，超出 1 MiB 返回错误 8，发送超时 2 秒关闭连接。取消不撤回在途消息，客户端应使用新 id。
 
 会话探测间隔为 TTL 的三分之一。认领凭据不得进入日志，离线表最多 1024 项。重复绑定返回 6，凭据失效返回 9。认领只恢复续期，订阅须重新建立。显式 revoke 可提前结束租约。控制面不可用时最后一次续期可能失败，宽限期不保证足额。绑定仅管理续期，普通租约 ACL 仍然适用，不能用作业务写入的排他锁。
 
-korisctl 使用 status、members、leases、ttl ID、get KEY 和 login USER。远程连接必须配置 --pin。独立 --admin-addr 只开放 GET /v1/status、/v1/members、/v1/leases，禁止透传任意操作。详细用法见 README.md。
+korisctl 使用 status、members、leases、ttl ID、get KEY 和 login USER。远程连接必须选择 --pin 或 --ca 配合 --server-name。独立 --admin-addr 只开放 GET /v1/status、/v1/members、/v1/leases，禁止透传任意操作。详细用法见 README.md。
 
 ## K-06 可迁移会话与 K-07 稳定性
 
@@ -78,7 +74,7 @@ korisctl 使用 status、members、leases、ttl ID、get KEY 和 login USER。�
 
 ### K-06 线协议与失效边界
 
-- bizType 1 新操作不改变旧操作的语义。grant 的 body 提供 namespace 和 grace_seconds（3 至 120）。resume 另带字符串 ID 和上一代 resume。成功响应沿用 ID、TTL、resume。老服务端不认识新操作时直接失败，不回退为本机会话。
+- 可迁移会话使用 0x43 和 0x44。grant 的 body 提供 namespace 和 grace_seconds（3 至 120）。resume 另带字符串 ID 和上一代 resume。成功响应沿用 ID、TTL、resume。老服务端不认识新操作时直接失败，不回退为本机会话。
 - 绑定键内容为带域分隔的 SHA-256 摘要，输入包含键名、ID、TTL、令牌和随机凭据。令牌与凭据明文不写入这个键。首次写入比较 VERSION=0，认领比较 VALUE 与 LEASE，原子替换后才续期。撤销或租约过期时由 KV 层连同服务键一起清理。凭据或代际不匹配返回 9。
 - 接管只转移续期责任。旧会话下次探测读取权威绑定键，摘要不符则停止，旧连接未完成的续期可能再延长一次 TTL。不要从旧端撤销已移交的租约。普通 KV、显式续期与撤销仍按原 ACL 授权。该模型要求同一命名空间的注册者互信。声明失败或回复丢失时核对键与 TTL，禁止无条件重放。
 - 新主必须在剩余 TTL 内可用且认可原令牌。令牌过期、跨集群恢复、失去内存句柄时按实例状态重新注册。能力只覆盖单个租约，不提供自动选主寻址或跨故障的业务锁。
@@ -103,8 +99,8 @@ korisctl 使用 status、members、leases、ttl ID、get KEY 和 login USER。�
 ## Rust 模块与 K-07 资源策略
 
 Cargo 包、库、服务二进制统一为 `koris`。默认启用 server 和 client，可分别关闭。
-`koris::protocol` 仅依赖 serde 与 serde_json，定义 v1 Command、Reply、Error、1 MiB 载荷上限和消息类型 1/2/3（请求、Watch、会话探测）。
-`koris::client::Client` 复用连接，供 korisctl 和真实进程测试调用。远端须指定 SPKI pin。
+`koris::protocol` 定义操作编号、字段编号、编解码、错误分类和 1 MiB 限额。SDK 内部的兼容对象不决定字节布局。
+`koris::client::Client` 复用连接，供 korisctl 和真实进程测试调用。远端须选择 SPKI pin 或 CA 和目标名称。
 `koris::server` 独占 Raft、存储及内部 protobuf。CI 单独编译三种组合，检查客户端依赖树。
 
 周期压缩只由 leader 提议。省略 retention 且 expected-nodes 为正时保留 max(10000, 100 × 节点数) 个 revision，否则默认关闭。显式 0 关闭周期压缩，正值直接指定窗口。默认每 15 秒检查，间隔必须为正。停机时取消并等待该任务。磁盘紧急回收独立生效。部署窗口按峰值 revision/s × 最大离线秒数留余量，越过压缩水位必须重拉快照。
@@ -127,9 +123,9 @@ Rust 模块直接导出独立仓库 koris-client 和 koris-protocol，固定 Git
 
 ## Rust 客户端能力与分阶段交付
 
-> Draft · 2026-12-25 · 对象为独立仓库 `koris-client`。本节规划客户端能力，沿用 v1、K-01～04 与 K-06 线协议。下列类型及方法为建议接口名，尚未承诺为已发布 API。
+> 面向独立仓库 `koris-client`。KP 系列采用 Koris Binary 1。P1、P2 的完整目录治理、分批灰度及业务验收仍属于后续规划。
 
-[当前 Rust 客户端](../koris-client/src/lib.rs)（38b352b）已有复用连接、远端 SPKI pin、可选服务名、令牌、请求应答、基础二进制 KV 和通用 JSON 调用。服务端支持推送订阅和会话租约，现有 Rust 通用调用不能单独完成推送分发、反向探测、自动恢复或持久快照管理。保留既有调用兼容性，新增后台任务仅在显式启用后启动。
+[Rust 客户端](https://github.com/privchat/koris-client/blob/main/src/lib.rs) 支持连接复用、双向探测、推送订阅、固定版本读取、持久快照、配置监听和命名空间注册。低级订阅发生中断后调用方必须重建快照，高级 ConfigWatcher 负责重连与重读。
 
 ### P0 连接、订阅和配置读取
 
@@ -154,7 +150,7 @@ Rust 模块直接导出独立仓库 koris-client 和 koris-protocol，固定 Git
 
 ### P1 会话与服务发现
 
-1. `SessionLease` 处理 bizType 3 反向探测与 K-01 普通会话，显式 TTL 租约另行续期。普通会话断线仅向原接入进程尝试恢复。失败后先查询注册归属和剩余租期，再决定是否重新注册。连接存活不等于租约有效。
+1. `SessionLease` 处理 biz_type 0x42 反向探测与 K-01 普通会话，显式 TTL 租约另行续期。普通会话断线仅向原接入进程尝试恢复。失败后先查询注册归属和剩余租期，再决定是否重新注册。连接存活不等于租约有效。
 2. `PortableSession` 显式选择 K-06，移交成功后轮换内存凭据、停止旧代次续期并重建 Watch。超时先核对租约和注册结果，禁止盲目重放移交或撤销。提供明确的失效和关闭通知。
 3. `ServiceDiscovery` 提供注册、读取、变更通知与按代次注销。实例身份、启动代次、端点、服务版本和状态可独立核对。临时注册绑定租约，持久发布意图独立保存。通过单键目录版本提示或有界重读发现集合变化，租约自然到期也须被发现。旧进程不得删除新代次。服务就绪、摘流和业务所有权由调用方判断。
 
@@ -172,3 +168,13 @@ Rust 模块直接导出独立仓库 koris-client 和 koris-protocol，固定 Git
 | P2 | 并发发布仅一次切换、半份内容不可见、超时结果回读、分批灰度和回滚、多区断联后目录重读及旧版本拒绝 | K2 发布工具升级，K4、K5 全球目录适配 |
 
 按 P0 → P1 → P2 交付，分别记录服务端、协议和 Rust 客户端提交、操作系统、拓扑、故障注入点、恢复耗时及资源回收。复用 K-07 的长稳判定方法，检查任务数、队列、FD、Watch 与租约回收。Kotlin 验收数据不能替代 Rust 实测。PrivChat 端的 K0 始终独立，业务验收见 [GATE_MSG_ROUTING_SPEC §8](../privchat-docs/spec/02-server/GATE_MSG_ROUTING_SPEC.md#8-koris-可选控制面与全球协调)。
+
+## KP-01～10 二进制迁移
+
+[跨仓契约](https://github.com/privchat/koris-protocol/blob/main/SPEC.md) 取代客户端 JSON 线协议。原 v1 实测记录仅作对照。
+
+客户端入口只接收 msgtrans 帧。服务端在 Hello 后记录会话，Bind 绑定凭据，业务调用及 Watch 投递时检查权限。KvPut 的常用形式直接借用消息体的键和值。复杂操作按字段号解码到内存模型，直接调用既有服务。历史 HTTP 网关位于 tests/fixtures，仅编入库测试。管理 HTTP、Raft 内部通道和存储格式独立演进。
+
+Rust 支持显式 TTL 注册与续约、普通和可移交会话、命名空间 KV 及 CAS、条件发布和订阅。TTL 句柄撤销自身租约，不能按实例名称直接删除其他注册。可移交会话在成功交接后换发凭据。配置监听在鉴权拒绝时清空视图，重新授权后由调用方创建新监听。
+
+服务端和 Rust SDK 按 Git 完整提交号引用上游，使用 cargo build --locked 构建。先构建服务端与 CLI，再在客户端设置 KORIS_BIN 指向服务端绝对路径并运行 cargo test --locked -- --include-ignored。Kotlin 侧提供真实跨语言脚本，参见其 README。

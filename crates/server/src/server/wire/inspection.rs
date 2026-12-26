@@ -2,7 +2,7 @@ use super::*;
 use axum::{
     http::{HeaderMap, StatusCode},
     routing::get,
-    Json,
+    Json, Router,
 };
 
 impl Handler {

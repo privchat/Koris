@@ -59,7 +59,20 @@ RT-06、08 已在 macOS ARM64 验证回环 TLS、错误 CA 拒绝、鉴权写入
 ## 跨语言客户端契约
 
 - [x] 在 README 列出 Rust、Kotlin/Native 与 korisctl 的功能、TLS 要求、键路径示例和共享协议库。
-- [ ] P0 按 UTF-8 JSON 编码后的字节数，用 1 MiB − 1、等于、超过 1 MiB 的请求、响应和推送验证边界。Kotlin 补响应及推送解析前检查，统一错误码 8。
-- [ ] P0 日志默认不输出原始 Command、Reply、密码、token、恢复凭据和 KV 值。保留 Command 无 Debug 的限制，检查 Reply 派生 Debug 和嵌套 JSON 的暴露面。
+- [x] P0 按二进制编码后的字节数，用 1 MiB − 1、等于、超过 1 MiB 的请求、响应和推送验证边界。Kotlin 补响应及推送解析前检查，统一错误码 8。
+- [x] P0 日志默认不输出原始 Command、Reply、密码、token、恢复凭据和 KV 值。保留 Command 无 Debug 的限制，检查 Reply 派生 Debug 和嵌套 JSON 的暴露面。
 - [ ] P1 保留 Rust 原始字节 KV；使用同一组路径向量验证 Rust 与 Kotlin 双向读写、空值、缺失、非法路径与失败写入不重放。服务端私有租约标记不进入公共键构造器。
-- [ ] P1 核对 msgtrans TCP 的 CA 与多 pin 轮换能力，再设计两端信任策略。拒绝错误信任根、错误身份、错误 pin 与远程明文。Rust 高级 Watch 与租约管理按真实消费者需求评审。
+- [x] P1 核对 msgtrans TCP 的 CA 与多 pin 轮换能力。Kotlin 使用 CA，Rust 可显式选择 CA 或 pin。拒绝错误信任根、错误身份、错误 pin 与远程明文。Rust 高级 Watch 与租约管理按真实消费者需求评审。
+
+## KP-01～10 二进制迁移
+
+[跨仓契约](https://github.com/privchat/koris-protocol/blob/main/TODO.md) 取代客户端 JSON 线协议。原 v1 实测记录仅作对照。
+
+- [x] KP-01～07 共用黄金向量、直接分派、会话认证、CLI 和双端 SDK 迁移。旧 JSON 客户端请求被拒绝。
+- [x] KP-08、10 真实单节点及三节点恢复，跨语言读写、撤权、分页、缓存冲突与授权重置。
+- [x] KP-09 [macOS Release 对照](docs/benchmarks/kp09.md)。保留写入波动与尾延迟异常。
+- [x] Linux ARM64 Release 非回环 TLS 和三节点互通，21 组长稳与 4 组 Memcheck 通过。[逐轮数据](docs/benchmarks/kp09-linux-arm64.csv)。
+- [x] Cargo.lock 固定 msgtrans、koris-protocol、koris-client，独立检出可构建。
+- [ ] 复查写入与小包 P99.9，记录隔离环境的逐轮样本。
+- [x] KP-08 最终 macOS ARM64 Release 15 分钟 Watch 回归，4 客户端、31700 批，租约归零，静置后 19 FD。见 KP-09 记录。
+- [x] 最终本地回归。Koris 工作区 575 通过、0 失败、2 项默认忽略。quick_repair_child 由父测试驱动，two_phase_commit_cost 单独运行 Release 通过。msgtrans 240、OpenRaft 192、koris-protocol 4、koris-client 5、Kotlin/Native 5 项均通过。跨语言脚本完成 12 个检查标记，包含表和向量校验。

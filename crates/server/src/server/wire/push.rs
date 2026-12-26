@@ -11,16 +11,13 @@ struct Subscription {
     coalesce_ms: u64,
 }
 
-// Gateway emits exactly one newline-terminated JSON object per Body frame.
-async fn next(body: &mut Body) -> Value {
-    if let Some(Ok(frame)) = body.frame().await {
-        if let Some(bytes) = frame.data_ref().filter(|b| b.len() <= LIMIT) {
-            if let Ok(v) = serde_json::from_slice(bytes) {
-                return v;
-            }
-        }
+async fn next(events: &mut direct::Events) -> Value {
+    use tokio_stream::StreamExt;
+    match events.next().await {
+        Some(Ok(e)) => json!({"result":e}),
+        Some(Err(e)) => direct::failure(e),
+        None => error(14, "watch ended; resnapshot"),
     }
-    error(14, "watch ended; resnapshot")
 }
 fn terminal(v: &Value) -> bool {
     v.get("error").is_some() || v["result"]["canceled"] == true
@@ -30,8 +27,8 @@ impl Handler {
         let Some(id) = body["id"].as_u64() else {
             return error(3, "invalid watch id");
         };
-        if let Some(h) = self.2.watches.lock().unwrap().remove(&(sid, id)) {
-            h.abort()
+        if let Some(jobs) = self.hub.watches.lock().unwrap().get_mut(&sid) {
+            jobs.remove(&id);
         }
         json!({"result":{"id":id}})
     }
@@ -53,29 +50,40 @@ impl Handler {
         {
             return error(3, "invalid watch parameters");
         }
+        // Reserve before the first await. Removing the sender also cancels
+        // subscriptions whose first event is still in flight.
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
         {
-            let mut jobs = self.2.watches.lock().unwrap();
-            jobs.retain(|_, j| !j.is_finished());
-            if jobs.contains_key(&(sid, id)) {
+            let peers = self.hub.peers.lock().unwrap();
+            if !peers.contains_key(&sid) {
+                return error(9, "connection closed");
+            }
+            let mut sessions = self.hub.watches.lock().unwrap();
+            let jobs = sessions.entry(sid).or_default();
+            jobs.retain(|_, j| !j.is_closed());
+            if jobs.contains_key(&id) {
                 return error(6, "duplicate watch");
             }
-            if jobs.keys().filter(|(s, _)| *s == sid).count() >= 16 {
+            if jobs.len() >= 16 {
                 return error(8, "watch limit");
             }
+            jobs.insert(id, stop);
         }
         let request = json!({"create_request":{"key":sub.key,"start_revision":sub.start_revision.to_string()}});
-        let response = match self.route("watch", request, token.clone()).await {
-            Ok(r) if r.status().is_success() => r,
-            Ok(_) => return error(7, "watch rejected"),
-            Err(v) => return v,
+        let mut stream = match self.events(request, token.as_deref()).await {
+            Ok(s) => s,
+            Err(e) => return direct::failure(e),
         };
-        let mut stream = response.into_body();
-        let first = next(&mut stream).await;
+        let first = tokio::select! {
+            biased;
+            _ = &mut stopped => return error(1, "subscription canceled"),
+            first = next(&mut stream) => first,
+        };
         if first["result"]["created"] != true && !terminal(&first) {
             return error(13, "invalid watch acknowledgement");
         }
         let handler = self.clone();
-        let task = tokio::spawn(async move {
+        let forward = async move {
             let mut pending = terminal(&first).then_some(first);
             loop {
                 let mut event = match pending.take() {
@@ -110,18 +118,18 @@ impl Handler {
                 {
                     event = error(7, "watch authorization lost")
                 }
-                event["id"] = json!(id);
-                let mut bytes = event.to_string().into_bytes();
-                if bytes.len() > LIMIT {
+                let bytes = crate::protocol::push(id, &event).unwrap_or_else(|_| {
                     event = error(8, "batch too large; resnapshot");
-                    event["id"] = json!(id);
-                    bytes = event.to_string().into_bytes();
-                }
+                    crate::protocol::push(id, &event).expect("bounded failure")
+                });
                 let Some(server) = handler.transport() else {
                     break;
                 };
-                let send =
-                    server.send_with_options(sid, bytes.into(), SendOptions::new().biz_type(crate::protocol::WATCH_PUSH));
+                let send = server.send_with_options(
+                    sid,
+                    bytes.into(),
+                    SendOptions::new().biz_type(crate::protocol::WATCH_PUSH),
+                );
                 if !matches!(
                     tokio::time::timeout(Duration::from_secs(2), send).await,
                     Ok(Ok(_))
@@ -133,12 +141,14 @@ impl Handler {
                     break;
                 }
             }
+        };
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = stopped => {},
+                _ = forward => {},
+            }
         });
-        self.2
-            .watches
-            .lock()
-            .unwrap()
-            .insert((sid, id), task.abort_handle());
         json!({"result":{"id":id}})
     }
 }

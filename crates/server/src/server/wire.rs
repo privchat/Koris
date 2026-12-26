@@ -1,6 +1,9 @@
-//! koris v1. The router is an in-process dispatcher. Only a separate, opt-in inspection listener exposes HTTP.
-use axum::{body::Body, http::Request, Router};
-use http_body_util::BodyExt;
+//! Koris Binary 1 over msgtrans. No HTTP dispatch on the data path.
+use crate::{
+    protocol::{self, BizType, Error, Reply},
+    server::gateway::Gateway,
+};
+mod direct;
 use msgtrans::{
     Packet, Responder, SessionHandler, SessionId, SessionSender, TcpServerConfig, TransportServer,
     TransportServerBuilder,
@@ -8,19 +11,18 @@ use msgtrans::{
 
 use serde_json::{json, Value};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
-use tower::ServiceExt;
-
-use crate::protocol::{Command, Error, Reply, LIMIT, REQUEST};
 mod inspection;
 mod push;
 mod sessions;
 
 #[derive(Clone)]
-struct Handler(
-    std::sync::Weak<Router>,
-    Option<crate::server::auth::AuthState>,
-    Arc<sessions::Hub>,
-);
+struct Handler {
+    services: std::sync::Weak<Gateway>,
+    remote: bool,
+    hub: Arc<sessions::Hub>,
+    cluster_id: Arc<std::sync::atomic::AtomicU64>,
+    auth: crate::server::auth::AuthState,
+}
 
 fn error(code: i32, message: &str) -> Value {
     json!(Reply::Error(Error {
@@ -31,197 +33,164 @@ fn error(code: i32, message: &str) -> Value {
 
 impl Handler {
     async fn dispatch(&self, sid: SessionId, packet: Packet) -> Value {
-        if packet.biz_type() != REQUEST {
-            return error(12, "unsupported version");
-        }
-        if packet.payload().len() > LIMIT {
-            return json!(Reply::too_large("request"));
-        }
-        let Ok(Command { op, body, token }) = serde_json::from_slice(packet.payload()) else {
-            return error(3, "invalid request");
+        let Ok(kind) = BizType::try_from(packet.biz_type()) else {
+            return error(12, "unknown operation");
         };
-        if !body.is_object() {
-            return error(3, "invalid body");
+        if matches!(
+            kind,
+            BizType::WatchPush | BizType::SessionProbe | BizType::Hello
+        ) {
+            return error(3, "wrong direction");
         }
-        if let Some(auth) = &self.1 {
-            if !auth.is_enabled() || op == "auth.disable" {
+        if packet.payload().len() > protocol::LIMIT {
+            return error(8, "request too large");
+        }
+        let compact = kind == BizType::KvPut && packet.payload().first() != Some(&2);
+        let body = if compact {
+            Value::Null
+        } else {
+            match protocol::read_request(kind, packet.payload()) {
+                Ok(v) => v,
+                Err(_) => return error(3, "invalid frame"),
+            }
+        };
+        let token = {
+            let mut peers = self.hub.peers.lock().unwrap();
+            let Some(identity) = peers.get_mut(&sid) else {
+                return error(9, "hello required");
+            };
+            if kind == BizType::Bind {
+                let Some(t) = body["token"].as_str() else {
+                    return error(3, "missing token");
+                };
+                if identity.is_some() || self.auth.user_for_token(t).is_none() {
+                    return error(16, "invalid credentials");
+                }
+                *identity = Some(t.to_owned());
+                return json!({"result":{}});
+            }
+            identity.clone()
+        };
+        let op = kind.name();
+        if token
+            .as_ref()
+            .is_some_and(|t| self.auth.user_for_token(t).is_none())
+        {
+            return error(16, "expired credentials");
+        }
+        if self.remote {
+            if !self.auth.is_enabled() || kind == BizType::Disable {
                 return error(7, "remote access requires authentication");
             }
         }
-        match op.as_str() {
-            "session.grant"
-            | "session.resume"
-            | "session.portable.grant"
-            | "session.portable.resume" => self.attach(sid, &op, body, token).await,
-            "lease.revoke" => self.revoke_bound(sid, body, token).await,
-            "watch.subscribe" => self.subscribe(sid, body, token).await,
-            "watch.cancel" => self.cancel_watch(sid, &body),
-            _ => self.call(&op, body, token).await,
+        if compact {
+            let Ok(put) = protocol::read_put(packet.payload()) else {
+                return error(3, "invalid put");
+            };
+            return self
+                .put_direct(put, token.as_deref())
+                .await
+                .unwrap_or_else(direct::failure);
         }
-    }
-
-    async fn route(
-        &self,
-        op: &str,
-        body: Value,
-        token: Option<String>,
-    ) -> Result<axum::response::Response, Value> {
-        let mut req = Request::post(format!("/v3/{}", op.replace('.', "/")));
-        if let Some(token) = token {
-            req = req.header("authorization", token)
+        match kind {
+            BizType::SessionGrant
+            | BizType::SessionResume
+            | BizType::PortableGrant
+            | BizType::PortableResume => self.attach(sid, op, body, token).await,
+            BizType::LeaseRevoke => self.revoke_bound(sid, body, token).await,
+            BizType::WatchSubscribe => self.subscribe(sid, body, token).await,
+            BizType::WatchCancel => self.cancel_watch(sid, &body),
+            _ => self
+                .invoke(kind, body, token.as_deref())
+                .await
+                .unwrap_or_else(direct::failure),
         }
-        let req = req
-            .body(Body::from(body.to_string()))
-            .map_err(|_| error(3, "invalid metadata"))?;
-        let router = self.0.upgrade().ok_or_else(|| error(14, "draining"))?;
-        Ok(router.as_ref().clone().oneshot(req).await.unwrap())
     }
 
     async fn call(&self, op: &str, body: Value, token: Option<String>) -> Value {
-        if self.1.as_ref().is_some_and(|auth| !auth.is_enabled()) {
+        if self.remote && !self.auth.is_enabled() {
             return error(7, "authentication required");
         }
-        let stream = matches!(op, "watch" | "lease.keepalive");
-        match op {
-            "kv.range"
-            | "kv.put"
-            | "kv.deleterange"
-            | "kv.txn"
-            | "kv.compaction"
-            | "lease.grant"
-            | "lease.revoke"
-            | "lease.timetolive"
-            | "lease.leases"
-            | "cluster.member.add"
-            | "cluster.member.remove"
-            | "cluster.member.update"
-            | "cluster.member.list"
-            | "cluster.member.promote"
-            | "maintenance.alarm"
-            | "maintenance.status"
-            | "maintenance.defragment"
-            | "maintenance.hash"
-            | "maintenance.hashkv"
-            | "maintenance.transfer-leadership"
-            | "maintenance.downgrade"
-            | "auth.enable"
-            | "auth.disable"
-            | "auth.status"
-            | "auth.authenticate"
-            | "auth.user.add"
-            | "auth.user.get"
-            | "auth.user.list"
-            | "auth.user.delete"
-            | "auth.user.changepw"
-            | "auth.user.grant"
-            | "auth.user.revoke"
-            | "auth.role.add"
-            | "auth.role.get"
-            | "auth.role.list"
-            | "auth.role.delete"
-            | "auth.role.grant"
-            | "auth.role.revoke"
-            | "watch"
-            | "lease.keepalive" => {}
-            _ => return error(12, "unsupported operation"),
-        }
-        if op == "watch"
-            && (body.as_object().unwrap().len() != 1
-                || !body["create_request"].is_object()
-                || body["create_request"]["fragment"] == true
-                || body["create_request"]["progress_notify"] == true)
-        {
-            return error(3, "expected create_request");
-        }
-        let response = match self.route(op, body, token).await {
-            Ok(r) => r,
-            Err(e) => return e,
+        let Ok(kind) = BizType::named(op) else {
+            return error(12, "unsupported operation");
         };
-        let success = response.status().is_success();
-        let mut body = response.into_body();
-        let mut bytes = Vec::new();
-        while let Some(frame) = body.frame().await {
-            let Ok(frame) = frame else {
-                return error(13, "response failed");
-            };
-            let Ok(data) = frame.into_data() else {
-                continue;
-            };
-            if bytes.len() + data.len() > LIMIT {
-                return json!(Reply::too_large("response"));
-            }
-            bytes.extend_from_slice(&data);
-            if stream && success {
-                while let Some(end) = bytes.iter().position(|b| *b == b'\n') {
-                    let Ok(line) = serde_json::from_slice::<Value>(&bytes[..end]) else {
-                        return error(13, "invalid stream");
-                    };
-                    bytes.drain(..=end);
-                    if line["result"]["created"] != true || line["result"]["canceled"] == true {
-                        return line;
-                    }
-                }
-            }
-        }
-        match serde_json::from_slice::<Value>(&bytes) {
-            Ok(v) if success => json!(Reply::Result(v)),
-            Ok(v) => json!({"error":v}),
-            Err(_) => error(13, "incomplete response"),
-        }
+        self.invoke(kind, body, token.as_deref())
+            .await
+            .unwrap_or_else(direct::failure)
     }
 }
 #[async_trait::async_trait]
 impl SessionHandler for Handler {
     async fn on_message(&self, _: SessionId, _: Packet, _: SessionSender) {}
     async fn on_disconnected(&self, sid: SessionId, _: msgtrans::CloseReason) {
+        self.hub.peers.lock().unwrap().remove(&sid);
         self.detach(sid).await;
     }
     async fn on_request(&self, sid: SessionId, packet: Packet, r: Responder) {
+        if packet.biz_type() == BizType::Hello as u8 {
+            if let Ok(hello) = protocol::negotiate(
+                packet.payload(),
+                self.cluster_id.load(std::sync::atomic::Ordering::Relaxed),
+            ) {
+                let fresh = {
+                    let mut peers = self.hub.peers.lock().unwrap();
+                    if let std::collections::hash_map::Entry::Vacant(v) = peers.entry(sid) {
+                        v.insert(None);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if fresh {
+                    let _ = r.respond(hello).await;
+                    return;
+                }
+            }
+        }
         let result = tokio::time::timeout(Duration::from_secs(4), self.dispatch(sid, packet))
             .await
             .unwrap_or_else(|_| error(4, "deadline exceeded"));
-        let bytes = result.to_string().into_bytes();
-        let bytes = if bytes.len() > LIMIT {
-            json!(Reply::too_large("response")).to_string().into_bytes()
-        } else {
-            bytes
-        };
+        let bytes = protocol::response(&result)
+            .unwrap_or_else(|_| protocol::response(&error(8, "response too large")).unwrap());
         let _ = r.respond(bytes).await;
     }
 }
 pub async fn server(
     addr: SocketAddr,
-    gw: crate::server::gateway::Gateway,
+    gw: Gateway,
+    cluster_id: Arc<std::sync::atomic::AtomicU64>,
     tls: Option<(String, String)>,
     auth: crate::server::auth::AuthState,
     admin: Option<SocketAddr>,
 ) -> anyhow::Result<(
     Arc<TransportServer>,
-    Arc<Router>,
+    Arc<Gateway>,
     Option<tokio::task::JoinHandle<()>>,
 )> {
     // Only the owner keeps the dispatcher alive. Transport tasks must never
     // pin the database beyond shutdown.
-    let router = Arc::new(crate::server::gateway::router(gw));
+    let router = Arc::new(gw);
     let remote = !addr.ip().is_loopback();
     anyhow::ensure!(!remote || tls.is_some(), "remote TLS required");
     let mut config = TcpServerConfig::new(&addr.to_string())?;
     if let Some((cert, key)) = tls {
         config = config.cert_pem(cert).key_pem(key);
     }
-    let handler = Handler(
-        Arc::downgrade(&router),
-        remote.then_some(auth.clone()),
-        Arc::default(),
-    );
+    let handler = Handler {
+        services: Arc::downgrade(&router),
+        remote,
+        hub: Arc::default(),
+        cluster_id,
+        auth: auth.clone(),
+    };
     let server = TransportServerBuilder::new()
-        .limits(msgtrans::ServerLimits::new().buffer_bytes(2 * LIMIT))
+        .limits(msgtrans::ServerLimits::new().buffer_bytes(2 * protocol::LIMIT))
         .max_connections(128)
         .protocol(config)
         .build(Arc::new(handler.clone()))
         .await?;
     let server = Arc::new(server);
-    handler.2.server.set(Arc::downgrade(&server)).unwrap();
+    handler.hub.server.set(Arc::downgrade(&server)).unwrap();
     let task = match admin {
         Some(addr) => Some(handler.inspect(addr, auth).await?),
         None => None,
