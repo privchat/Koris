@@ -25,9 +25,13 @@ pub fn record_to_kv(rec: &KvRecord) -> mvccpb::KeyValue {
 
 /// Build a `Mutation::Put` from a `PutRequest` proto.
 pub fn put_request_to_mutation(req: &pb::PutRequest) -> Mutation {
+    into_put_mutation(req.clone())
+}
+
+pub(super) fn into_put_mutation(req: pb::PutRequest) -> Mutation {
     Mutation::Put {
-        key: req.key.clone(),
-        value: req.value.clone(),
+        key: req.key,
+        value: req.value,
         lease: req.lease,
         ignore_value: req.ignore_value,
         ignore_lease: req.ignore_lease,
@@ -139,4 +143,27 @@ pub fn txn_nests(req: &pb::TxnRequest) -> bool {
         .iter()
         .chain(&req.failure)
         .any(|op| matches!(op.request, Some(pb::request_op::Request::RequestTxn(_))))
+}
+
+#[cfg(test)]
+mod put_tests {
+    use super::*;
+
+    #[test]
+    fn standalone_put_transfers_both_buffers() {
+        let request = pb::PutRequest {
+            key: b"key".to_vec(),
+            value: vec![42; 256],
+            lease: 17,
+            prev_kv: true,
+            ..Default::default()
+        };
+        let pointers = (request.key.as_ptr(), request.value.as_ptr());
+        let Mutation::Put { key, value, lease, prev_kv, .. } = into_put_mutation(request) else {
+            panic!("expected a put");
+        };
+        assert_eq!((key.as_ptr(), value.as_ptr()), pointers);
+        assert_eq!(lease, 17);
+        assert!(prev_kv);
+    }
 }

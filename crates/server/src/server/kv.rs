@@ -192,7 +192,7 @@ impl Kv for KvService {
         // enough room to compact, snapshot and defragment its way out.
         // Reads and deletes are deliberately still served (fastetcd#14).
         self.state.space.check_write()?;
-        let mutation = conv::put_request_to_mutation(&req);
+        let mutation = conv::into_put_mutation(req);
         let resp = self
             .propose(FastetcdLogEntry::Apply {
                 mutations: vec![mutation],

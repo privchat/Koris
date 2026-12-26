@@ -439,6 +439,7 @@ pub struct Wal {
     offset: u64,
     /// Current value of each sticky kind, written at each new segment.
     sticky: BTreeMap<u8, (u64, Vec<u8>)>,
+    scratch: Vec<u8>,
     reader: Arc<WalReader>,
     /// The next segment, being zero-filled in the background.
     spare: Option<std::thread::JoinHandle<io::Result<File>>>,
@@ -472,6 +473,7 @@ impl Wal {
                 file,
                 offset: 0,
                 sticky: BTreeMap::new(),
+                scratch: Vec::new(),
                 reader,
                 spare: spawn_spare(dir, opts.segment_bytes),
                 preallocated_only: true,
@@ -561,6 +563,7 @@ impl Wal {
             file,
             offset: end_of_last,
             sticky: replay.meta.clone(),
+            scratch: Vec::new(),
             reader,
             spare: spawn_spare(dir, opts.segment_bytes),
             preallocated_only: false,
@@ -617,7 +620,7 @@ impl Wal {
             self.roll()?;
         }
         let mut locs = Vec::with_capacity(records.len());
-        let mut buf: Vec<u8> = Vec::new();
+        let mut buf = std::mem::take(&mut self.scratch);
         for &(kind, index, payload) in records {
             if !(KIND_ENTRY..=KIND_COMMITTED).contains(&kind) || payload.len() as u64 > MAX_PAYLOAD as u64 {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad WAL record"));
@@ -646,6 +649,11 @@ impl Wal {
         if !buf.is_empty() {
             self.file.write_all_at(&buf, self.offset)?;
             self.offset += buf.len() as u64;
+        }
+        // Reuse small encoding buffers after warmup. Never pin a large batch.
+        if buf.capacity() <= 64 * 1024 {
+            buf.clear();
+            self.scratch = buf;
         }
         Ok(locs)
     }
@@ -717,6 +725,20 @@ mod tests {
     fn crc32c_known_value() {
         // RFC 3720 test vector: 32 bytes of zeros.
         assert_eq!(crc32c(&[&[0u8; 32]]), 0x8A91_36AA);
+    }
+
+    #[test]
+    fn append_reuses_small_buffer_but_releases_large_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut wal, _) = Wal::open(dir.path(), opts()).unwrap();
+        wal.append(&[(KIND_ENTRY, 1, &[1; 256])]).unwrap();
+        let ptr = wal.scratch.as_ptr();
+        assert!(wal.scratch.capacity() >= 256);
+        wal.append(&[(KIND_ENTRY, 2, &[2; 256])]).unwrap();
+        assert_eq!(ptr, wal.scratch.as_ptr());
+        assert!(wal.scratch.is_empty());
+        wal.append(&[(KIND_ENTRY, 3, &vec![3; 65536])]).unwrap();
+        assert_eq!(wal.scratch.capacity(), 0);
     }
 
     #[test]

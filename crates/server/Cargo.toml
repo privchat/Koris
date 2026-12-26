@@ -85,3 +85,7 @@ rcgen = "0.13"
 name = "korisctl"
 path = "src/korisctl.rs"
 required-features = ["client"]
+
+[[example]]
+name = "put_cost"
+required-features = ["client"]

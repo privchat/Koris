@@ -323,7 +323,7 @@ impl State {
         self.forget(gone);
     }
 
-    fn place(&mut self, placed: Vec<(u64, Arc<Vec<u8>>, Loc)>) {
+    fn place(&mut self, placed: impl Iterator<Item = (u64, Arc<Vec<u8>>, Loc)>) {
         for (index, bytes, loc) in placed {
             if let Some(slot) = self.entries.get_mut(&index) {
                 if slot.bytes.as_ref().is_some_and(|b| Arc::ptr_eq(b, &bytes)) {
@@ -368,26 +368,29 @@ fn writer(
     // Once a write fails, every later one fails too: a gap in the log
     // must never be followed by an entry.
     let mut failed: Option<(io::ErrorKind, String)> = None;
+    let mut cmds = Vec::new();
+    let mut placed = Vec::new();
     while let Ok(first) = rx.recv() {
-        let mut cmds = vec![first];
+        cmds.push(first);
         while cmds.len() < 4096 {
             match rx.try_recv() {
                 Ok(c) => cmds.push(c),
                 Err(_) => break,
             }
         }
-        let mut placed = Vec::new();
         let mut sync = false;
         let (mut entries, mut proposals) = (0u64, 0u64);
         let mut drop_upto: Option<u64> = None;
         if failed.is_none() {
             for cmd in &cmds {
-                let recs: Vec<(u8, u64, &[u8])> = cmd
-                    .records
-                    .iter()
-                    .map(|(k, i, p)| (*k, *i, p.as_slice()))
-                    .collect();
-                match wal.append(&recs) {
+                let appended = match cmd.records.as_slice() {
+                    [(kind, index, payload)] => wal.append(&[(*kind, *index, payload.as_slice())]),
+                    records => {
+                        let recs: Vec<_> = records.iter().map(|(k, i, p)| (*k, *i, p.as_slice())).collect();
+                        wal.append(&recs)
+                    }
+                };
+                match appended {
                     Ok(locs) => {
                         for ((kind, index, payload), loc) in cmd.records.iter().zip(locs) {
                             stats
@@ -465,12 +468,17 @@ fn writer(
             }
             if !placed.is_empty() {
                 let mut st = state.lock().unwrap();
-                st.place(placed);
+                st.place(placed.drain(..));
                 stats.cached_bytes.store(st.cached_bytes as u64, Ordering::Relaxed);
             }
         }
+        // Do not retain payloads after a failed append or a burst.
+        placed.clear();
+        if placed.capacity() > 4096 {
+            placed = Vec::new();
+        }
         stats.segments.store(wal.segment_count() as u64, Ordering::Relaxed);
-        for cmd in cmds {
+        for cmd in cmds.drain(..) {
             if let Some(done) = cmd.done {
                 done(match &failed {
                     None => Ok(()),
