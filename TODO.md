@@ -74,6 +74,8 @@ RT-06、08 已在 macOS ARM64 验证回环 TLS、错误 CA 拒绝、鉴权写入
 - [x] Linux ARM64 Release 非回环 TLS 和三节点互通，21 组长稳与 4 组 Memcheck 通过。[逐轮数据](docs/benchmarks/kp09-linux-arm64.csv)。
 - [x] Cargo.lock 固定 msgtrans、koris-protocol、koris-client，独立检出可构建。
 - [x] KP-09 普通 Put 移交键值缓冲，WAL 复用小缓冲并限制大批次留存。完成两组 [256 B Release 交错对照](docs/benchmarks/kp-write.md)，撤回 Raft 调度实验。
-- [ ] KP-09 尾延迟未收口。在独占 Linux 机器按同一请求关联排队、WAL 同步、应用和应答时间，多轮交错验证 P99.9。不得以平均吞吐代替尾延迟验收。
 - [x] KP-08 最终 macOS ARM64 Release 15 分钟 Watch 回归，4 客户端、31700 批，租约归零，静置后 19 FD。见 KP-09 记录。
 - [x] 最终本地回归。Koris 工作区 575 通过、0 失败、2 项默认忽略。quick_repair_child 由父测试驱动，two_phase_commit_cost 单独运行 Release 通过。msgtrans 240、OpenRaft 192、koris-protocol 4、koris-client 5、Kotlin/Native 5 项均通过。跨语言脚本完成 12 个检查标记，包含表和向量校验。
+
+- [x] KP-09 Linux ARM64 虚拟机逐请求诊断与独立刷盘对照，见[实测](docs/benchmarks/kp-write.md)。最慢 10 条中同步占 95.5%，两种系统调整均已撤销。
+- [ ] KP-09 在独占 Linux 物理机和本地 NVMe SSD 上验证同步长尾，保留原有刷盘与一致性条件。虚拟机结果不作为物理机验收。
