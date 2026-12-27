@@ -40,6 +40,8 @@ curl -fsS http://127.0.0.1:2381/readyz
 
 The default loopback ports are 2379 for clients, 2380 for peers, and 2381 for health and metrics. Send SIGTERM for a clean shutdown. Restart with the same data directory and `--initial-cluster-state existing`.
 
+For planned rolling maintenance, start members with `--handoff-on-term`. Distribute both trust sets, remove one member from client routing, then send SIGTERM. Check the surviving majority and confirm a fresh write and read before restarting that member with the new certificate. Verify the rejoined member before continuing. Rotate followers first. The leader attempts a bounded transfer to a voting peer. Allow up to ten extra seconds before the normal session shutdown and durable flush. A clean exit alone does not confirm transfer. Never replay an ambiguous write automatically.
+
 For remote clients, provision users and permissions locally, enable authentication, then configure `--cert-file` and `--key-file`. Use the [TLS verification method for your client](#clients). Configure peer TLS separately. Keep the monitoring port private.
 
 ## Ecosystem

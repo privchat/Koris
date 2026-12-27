@@ -17,6 +17,7 @@ mod sessions;
 
 #[derive(Clone)]
 struct Handler {
+    admission: Option<Arc<tokio::sync::Semaphore>>,
     services: std::sync::Weak<Gateway>,
     remote: bool,
     hub: Arc<sessions::Hub>,
@@ -128,6 +129,15 @@ impl SessionHandler for Handler {
         self.detach(sid).await;
     }
     async fn on_request(&self, sid: SessionId, packet: Packet, r: Responder) {
+        // Hold through the reply. Subscription lifetime is managed by session shutdown.
+        let _permit = match self.admission.as_ref().map(|gate| gate.try_acquire()) {
+            Some(Ok(permit)) => Some(permit),
+            Some(Err(_)) => {
+                let _ = r.respond(protocol::response(&error(14, "member draining")).unwrap()).await;
+                return;
+            }
+            None => None,
+        };
         if packet.biz_type() == BizType::Hello as u8 {
             if let Ok(hello) = protocol::negotiate(
                 packet.payload(),
@@ -195,6 +205,7 @@ pub async fn server_with_watch_budget(
         config = config.cert_pem(cert).key_pem(key);
     }
     let handler = Handler {
+        admission: router.traffic.admission.get().cloned(),
         services: Arc::downgrade(&router),
         remote,
         hub: Arc::default(),

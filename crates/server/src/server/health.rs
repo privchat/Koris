@@ -228,6 +228,9 @@ pub async fn livez_handler(State(state): State<Arc<ServerState>>, RawQuery(raw):
 
 /// `GET /readyz`.
 pub async fn readyz_handler(State(state): State<Arc<ServerState>>, RawQuery(raw): RawQuery) -> Response {
+    if state.traffic.admission.get().is_some_and(|gate| gate.is_closed() || gate.available_permits() == 0) {
+        return text(StatusCode::SERVICE_UNAVAILABLE, "member draining\n".into());
+    }
     checks_response(&state, "/readyz", READYZ.to_vec(), raw).await
 }
 

@@ -288,6 +288,10 @@ struct Args {
     #[arg(long, default_value_t=2048, value_parser=clap::value_parser!(u32).range(1..=2048))]
     watch_budget: u32,
 
+    /// On SIGTERM, drain client calls and attempt a bounded Raft leadership transfer.
+    #[arg(long)]
+    handoff_on_term: bool,
+
     /// Peak revision advances per second, paired with --replay-window-secs.
     #[arg(long, requires="replay_window_secs", conflicts_with="auto_compaction_retention",
           value_parser=clap::value_parser!(i64).range(1..))]
@@ -1530,6 +1534,9 @@ async fn main() -> anyhow::Result<()> {
     let auth_state = server_state.auth.clone();
     // Every gRPC call on the client port is counted for /metrics (#29).
     let traffic = server_state.traffic.clone();
+    if args.handoff_on_term {
+        traffic.admission.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(ADMISSION as usize)));
+    }
     let peer_read_index = server_state.read_index.clone();
     let peer_proposer = server_state.proposer.clone();
     let peer_lessor = server_state.lessor.clone();
@@ -1652,6 +1659,9 @@ async fn main() -> anyhow::Result<()> {
         }
         _ = sigterm.recv() => {
             tracing::info!("SIGTERM received, shutting down");
+            if let Some(gate) = server_state.traffic.admission.get() {
+                drain_and_handoff(&server_state, gate).await;
+            }
             Ok(())
         }
     };
@@ -1673,6 +1683,48 @@ async fn main() -> anyhow::Result<()> {
     }
     stop_cleanly(&shutdown_raft, shutdown_applied, &peer_mvcc).await;
     outcome
+}
+
+// Request permits are accounting only, independent of the watch budget.
+const ADMISSION: u32 = 1 << 28;
+
+async fn drain_requests(gate: &tokio::sync::Semaphore, budget: std::time::Duration) -> bool {
+    // FIFO acquisition of every permit immediately fences subsequent try_acquire calls.
+    // Keep the queued waiter alive until close, even when its deadline wins.
+    let waiter = gate.acquire_many(ADMISSION);
+    tokio::pin!(waiter);
+    let drained = tokio::time::timeout(budget, &mut waiter).await;
+    gate.close();
+    matches!(drained, Ok(Ok(_)))
+}
+
+async fn drain_and_handoff(state: &ServerState, gate: &tokio::sync::Semaphore) {
+    use std::time::Duration;
+    if !drain_requests(gate, Duration::from_secs(5)).await {
+        tracing::warn!("request drain timed out; proceeding to session shutdown");
+        return;
+    }
+    tracing::info!("client requests drained");
+    let metrics = state.raft.metrics().borrow().clone();
+    let membership = metrics.membership_config.membership();
+    if metrics.current_leader != Some(metrics.id) || membership.get_joint_config().len() != 1 {
+        return;
+    }
+    // Only a voter with an acknowledged log can take over. The existing transfer
+    // primitive holds proposals and rechecks catch-up and the elected target.
+    let Some(progress) = metrics.replication.as_ref() else { return };
+    let target = membership.voter_ids().filter(|id| *id != metrics.id)
+        .filter_map(|id| Some((progress.get(&id)?.as_ref()?.index, id)))
+        .max();
+    let Some((_, target)) = target else { return };
+    let transfer = koris_raft::leader_transfer::move_leader(
+        &state.raft, &state.forwarder, state.proposer.as_ref(), target, Duration::from_secs(4),
+    );
+    match tokio::time::timeout(Duration::from_secs(5), transfer).await {
+        Ok(Ok(())) => tracing::info!(target, "planned leader handoff confirmed"),
+        Ok(Err(e)) => tracing::warn!(?e, target, "planned leader handoff failed"),
+        Err(_) => tracing::warn!(target, "planned leader handoff deadline exceeded"),
+    }
 }
 
 /// Stop so that the next start has nothing to repair or replay (#161):
@@ -1747,6 +1799,32 @@ fn replication_timeout(given: Option<u64>, heartbeat_ms: u64, election_ms: u64) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn drain_fences_new_calls_and_waits_for_a_reply() {
+        let gate = tokio::sync::Semaphore::new(ADMISSION as usize);
+        let reply = gate.try_acquire().unwrap();
+        let drain = drain_requests(&gate, std::time::Duration::from_secs(2));
+        tokio::pin!(drain);
+        tokio::select! {
+            biased;
+            _ = &mut drain => panic!("still serving a request"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert!(gate.try_acquire().is_err());
+        drop(reply);
+        assert!(drain.await);
+        assert!(gate.is_closed());
+    }
+
+    #[tokio::test]
+    async fn drain_deadline_never_reopens_admission() {
+        let gate = tokio::sync::Semaphore::new(ADMISSION as usize);
+        let reply = gate.try_acquire().unwrap();
+        assert!(!drain_requests(&gate, std::time::Duration::ZERO).await);
+        drop(reply);
+        assert!(gate.try_acquire().is_err());
+    }
 
     fn parse(args: &[&str]) -> Result<Args, clap::Error> {
         Args::try_parse_from(std::iter::once("fastetcd").chain(args.iter().copied()))

@@ -61,6 +61,8 @@ pub struct GrpcHandledLabels {
 /// Live traffic handles. Cloning a handle shares it.
 #[derive(Default)]
 pub struct Traffic {
+    /// Installed before binding only for planned handoff. Never owns the database.
+    pub admission: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>>,
     pub watch_streams: Gauge,
     pub watchers: Gauge,
     pub slow_watchers: Gauge,
