@@ -50,7 +50,8 @@ RT-06、08 已在 macOS ARM64 验证回环 TLS、错误 CA 拒绝、鉴权写入
 - [x] K-07B 热键历史容量回归，65,536 个版本压至 16 后数组容量为 16。页缓存、WAL 单变量对照已完成。
 - [x] K-07B 单节点刷盘时间戳无界增长已修复（736fc10）。六组各消除 6 MiB；[常规 Release](https://github.com/privchat/koris-kotlin/actions/runs/51841097562) 与 [分配栈诊断](https://github.com/privchat/koris-kotlin/actions/runs/51841097423)均通过。
 - [x] K-07D 静置 Watch 清零，FD 19～20，独占实例无残留租约，旧会话过期，四类 Memcheck 通过。
-- [ ] K-07 生产容量边界仍待验。按部署的峰值 revision 速率和最长回放要求设置保留窗口，长周期复核压缩后堆、FD、Watch 与重同步次数。
+- [x] P0-1 峰值与窗口联算、全局 Watch 准入及超额恢复，Linux ARM64 Release 9 组各 8 轮通过。
+- [ ] K-07 实际部署容量仍待验。按部署的峰值 revision 速率和最长回放要求设置保留窗口，长周期复核压缩后堆、FD、Watch 与重同步次数。
 - [x] 独立 koris-kotlin 已在本地完成拆分。移除 neton-koris，保留通用发现与配置接口。macOS ARM64 通过 SDK 依赖检查、TLS、三节点切主及应用支付验收。Linux x64 和 ARM64 编译通过。
 - [x] SDK Linux 互通和应用支付验收通过。
 
@@ -61,7 +62,7 @@ RT-06、08 已在 macOS ARM64 验证回环 TLS、错误 CA 拒绝、鉴权写入
 - [x] 在 README 列出 Rust、Kotlin/Native 与 korisctl 的功能、TLS 要求、键路径示例和共享协议库。
 - [x] P0 按二进制编码后的字节数，用 1 MiB − 1、等于、超过 1 MiB 的请求、响应和推送验证边界。Kotlin 补响应及推送解析前检查，统一错误码 8。
 - [x] P0 日志默认不输出原始 Command、Reply、密码、token、恢复凭据和 KV 值。保留 Command 无 Debug 的限制，检查 Reply 派生 Debug 和嵌套 JSON 的暴露面。
-- [ ] P1 保留 Rust 原始字节 KV；使用同一组路径向量验证 Rust 与 Kotlin 双向读写、空值、缺失、非法路径与失败写入不重放。服务端私有租约标记不进入公共键构造器。
+- [x] P0-2 保留 Rust 原始字节 KV；使用同一组路径向量验证 Rust 与 Kotlin 双向读写、空值、缺失、非法路径与失败写入不重放。服务端私有租约标记不进入公共键构造器。
 - [x] P1 核对 msgtrans TCP 的 CA 与多 pin 轮换能力。Kotlin 使用 CA，Rust 可显式选择 CA 或 pin。拒绝错误信任根、错误身份、错误 pin 与远程明文。Rust 高级 Watch 与租约管理按真实消费者需求评审。
 
 ## KP-01～10 二进制迁移
@@ -79,3 +80,6 @@ RT-06、08 已在 macOS ARM64 验证回环 TLS、错误 CA 拒绝、鉴权写入
 
 - [x] KP-09 Linux ARM64 虚拟机逐请求诊断与独立刷盘对照，见[实测](docs/benchmarks/kp-write.md)。最慢 10 条中同步占 95.5%，两种系统调整均已撤销。
 - [ ] KP-09 在独占 Linux 物理机和本地 NVMe SSD 上验证同步长尾，保留原有刷盘与一致性条件。虚拟机结果不作为物理机验收。
+
+- [x] P0-1 / P0-2 [验收记录](docs/benchmarks/p01.md)，macOS 全量 578 通过、2 默认忽略。
+- [ ] TLS 轮换规范已落地，双根过渡、撤旧、回滚及多 pin 真实轮换待验。

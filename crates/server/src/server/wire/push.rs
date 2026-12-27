@@ -52,6 +52,7 @@ impl Handler {
         }
         // Reserve before the first await. Removing the sender also cancels
         // subscriptions whose first event is still in flight.
+        let slot;
         let (stop, mut stopped) = tokio::sync::oneshot::channel();
         {
             let peers = self.hub.peers.lock().unwrap();
@@ -67,6 +68,10 @@ impl Handler {
             if jobs.len() >= 16 {
                 return error(8, "watch limit");
             }
+            slot = match self.watch_slots.clone().try_acquire_owned() {
+                Ok(slot) => slot,
+                Err(_) => return error(8, "server watch budget exhausted"),
+            };
             jobs.insert(id, stop);
         }
         let request = json!({"create_request":{"key":sub.key,"start_revision":sub.start_revision.to_string()}});
@@ -143,6 +148,7 @@ impl Handler {
             }
         };
         tokio::spawn(async move {
+            let _slot = slot;
             tokio::select! {
                 biased;
                 _ = stopped => {},

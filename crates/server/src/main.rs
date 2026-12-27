@@ -284,6 +284,20 @@ struct Args {
     #[arg(long, value_parser=clap::value_parser!(i64).range(0..))]
     auto_compaction_retention: Option<i64>,
 
+    /// Concurrent push subscriptions per server, including pending acknowledgements.
+    #[arg(long, default_value_t=2048, value_parser=clap::value_parser!(u32).range(1..=2048))]
+    watch_budget: u32,
+
+    /// Peak revision advances per second, paired with --replay-window-secs.
+    #[arg(long, requires="replay_window_secs", conflicts_with="auto_compaction_retention",
+          value_parser=clap::value_parser!(i64).range(1..))]
+    peak_revisions_per_sec: Option<i64>,
+
+    /// Target offline replay duration at the declared peak. Not a time guarantee.
+    #[arg(long, requires="peak_revisions_per_sec", conflicts_with="auto_compaction_retention",
+          value_parser=clap::value_parser!(i64).range(1..))]
+    replay_window_secs: Option<i64>,
+
     /// Seconds between leader compaction checks.
     #[arg(long, default_value_t = 15, value_parser=clap::value_parser!(u64).range(1..))]
     auto_compaction_interval_secs: u64,
@@ -835,7 +849,7 @@ async fn main() -> anyhow::Result<()> {
     let mut startup = koris::server::startup::Startup::new();
     let args = Args::parse();
     let (page_budget, value, wal) = args.cache_targets(koris::server::ram_cache::usable_memory_bytes());
-    let derived_compaction = args.retention();
+    let derived_compaction = args.retention()?;
 
     anyhow::ensure!(args.admin_addr.is_none_or(|a| a.ip().is_loopback()), "admin requires loopback");
     let addr: std::net::SocketAddr = args.listen_client_urls.parse()?;
@@ -1579,7 +1593,7 @@ async fn main() -> anyhow::Result<()> {
         traffic,
     };
     let encrypted = client_tls.is_some();
-    let (server, owner, admin) = koris::server::wire::server(client_listen, gateway, server_state.cluster_id.clone(), client_tls, auth_state, args.admin_addr).await?;
+    let (server, owner, admin) = koris::server::wire::server_with_watch_budget(client_listen, gateway, server_state.cluster_id.clone(), client_tls, auth_state, args.admin_addr, args.watch_budget).await?;
     let client_handle = {
         let listener = server.clone();
         let mut task = tokio::spawn(async move { listener.serve().await.map_err(anyhow::Error::from) });
@@ -1739,12 +1753,26 @@ mod tests {
     }
 
     #[test]
+    fn replay_budget_requires_a_complete_unambiguous_pair() {
+        assert!(parse(&["--watch-budget", "0"]).is_err());
+        assert!(parse(&["--watch-budget", "2049"]).is_err());
+        let rate = "--peak-revisions-per-sec";
+        let window = "--replay-window-secs";
+        assert_eq!(parse(&[rate,"250",window,"60"]).unwrap().retention().unwrap(), 15000);
+        assert!(parse(&[rate,"250"]).is_err());
+        assert!(parse(&[window,"60"]).is_err());
+        assert!(parse(&[rate,"0",window,"60"]).is_err());
+        assert!(parse(&[rate,"1",window,"2","--auto-compaction-retention","0"]).is_err());
+        assert!(parse(&[rate,"9223372036854775807",window,"2"]).unwrap().retention().is_err());
+    }
+
+    #[test]
     fn history_and_budget_policy() {
         let base = parse(&[]).unwrap();
-        assert_eq!(base.retention(), 0);
+        assert_eq!(base.retention().unwrap(), 0);
         assert_eq!(base.cache_targets(Some(100_000_000)), (15_000_000, 5_000_000, 5_000_000));
-        assert_eq!(parse(&["--expected-nodes","200"]).unwrap().retention(), 20000);
-        assert_eq!(parse(&["--expected-nodes","2","--auto-compaction-retention","0"]).unwrap().retention(), 0);
+        assert_eq!(parse(&["--expected-nodes","200"]).unwrap().retention().unwrap(), 20000);
+        assert_eq!(parse(&["--expected-nodes","2","--auto-compaction-retention","0"]).unwrap().retention().unwrap(), 0);
         assert!(parse(&["--auto-compaction-interval-secs","0"]).is_err());
         assert!(parse(&["--cache-budget-bytes","10000001","--value-cache-bytes","0"]).is_err());
         assert_eq!(parse(&["--cache-budget-bytes","10000001"]).unwrap().cache_targets(None), (6000001,2000000,2000000));
@@ -1866,11 +1894,14 @@ mod tests {
 }
 
 impl Args {
-    fn retention(&self) -> i64 {
-        self.auto_compaction_retention.unwrap_or_else(|| match self.expected_nodes {
+    fn retention(&self) -> anyhow::Result<i64> {
+        if let (Some(rate), Some(seconds)) = (self.peak_revisions_per_sec, self.replay_window_secs) {
+            return rate.checked_mul(seconds).ok_or_else(|| anyhow::anyhow!("replay revision budget overflow"));
+        }
+        Ok(self.auto_compaction_retention.unwrap_or_else(|| match self.expected_nodes {
             0 => 0,
             n => i64::try_from(n).unwrap_or(i64::MAX).saturating_mul(100).max(10_000),
-        })
+        }))
     }
 
     fn cache_targets(&self, usable: Option<u64>) -> (u64, u64, u64) {

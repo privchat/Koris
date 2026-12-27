@@ -20,6 +20,7 @@ struct Handler {
     services: std::sync::Weak<Gateway>,
     remote: bool,
     hub: Arc<sessions::Hub>,
+    watch_slots: Arc<tokio::sync::Semaphore>,
     cluster_id: Arc<std::sync::atomic::AtomicU64>,
     auth: crate::server::auth::AuthState,
 }
@@ -167,6 +168,23 @@ pub async fn server(
     Arc<Gateway>,
     Option<tokio::task::JoinHandle<()>>,
 )> {
+    server_with_watch_budget(addr, gw, cluster_id, tls, auth, admin, 2048).await
+}
+
+pub async fn server_with_watch_budget(
+    addr: SocketAddr,
+    gw: Gateway,
+    cluster_id: Arc<std::sync::atomic::AtomicU64>,
+    tls: Option<(String, String)>,
+    auth: crate::server::auth::AuthState,
+    admin: Option<SocketAddr>,
+    watch_budget: u32,
+) -> anyhow::Result<(
+    Arc<TransportServer>,
+    Arc<Gateway>,
+    Option<tokio::task::JoinHandle<()>>,
+)> {
+    anyhow::ensure!((1..=2048).contains(&watch_budget), "invalid watch budget");
     // Only the owner keeps the dispatcher alive. Transport tasks must never
     // pin the database beyond shutdown.
     let router = Arc::new(gw);
@@ -180,6 +198,7 @@ pub async fn server(
         services: Arc::downgrade(&router),
         remote,
         hub: Arc::default(),
+        watch_slots: Arc::new(tokio::sync::Semaphore::new(watch_budget as usize)),
         cluster_id,
         auth: auth.clone(),
     };
