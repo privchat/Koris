@@ -1535,7 +1535,7 @@ async fn main() -> anyhow::Result<()> {
     // Every gRPC call on the client port is counted for /metrics (#29).
     let traffic = server_state.traffic.clone();
     if args.handoff_on_term {
-        traffic.admission.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(ADMISSION as usize)));
+        traffic.admission.get_or_init(|| Arc::new(koris::server::wire::Admission::new(ADMISSION as usize)));
     }
     let peer_read_index = server_state.read_index.clone();
     let peer_proposer = server_state.proposer.clone();
@@ -1660,7 +1660,13 @@ async fn main() -> anyhow::Result<()> {
         _ = sigterm.recv() => {
             tracing::info!("SIGTERM received, shutting down");
             if let Some(gate) = server_state.traffic.admission.get() {
-                drain_and_handoff(&server_state, gate).await;
+                gate.announce(&server).await;
+                let drained = drain_requests(&gate.gate, std::time::Duration::from_secs(5)).await;
+                if drained {
+                    handoff(&server_state).await;
+                } else {
+                    tracing::warn!("request drain timed out; proceeding to session shutdown");
+                }
             }
             Ok(())
         }
@@ -1698,12 +1704,8 @@ async fn drain_requests(gate: &tokio::sync::Semaphore, budget: std::time::Durati
     matches!(drained, Ok(Ok(_)))
 }
 
-async fn drain_and_handoff(state: &ServerState, gate: &tokio::sync::Semaphore) {
+async fn handoff(state: &ServerState) {
     use std::time::Duration;
-    if !drain_requests(gate, Duration::from_secs(5)).await {
-        tracing::warn!("request drain timed out; proceeding to session shutdown");
-        return;
-    }
     tracing::info!("client requests drained");
     let metrics = state.raft.metrics().borrow().clone();
     let membership = metrics.membership_config.membership();

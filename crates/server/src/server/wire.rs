@@ -15,9 +15,58 @@ mod inspection;
 mod push;
 mod sessions;
 
+/// A subscription lasts for one negotiated connection. No per-client worker.
+pub struct Admission {
+    pub gate: tokio::sync::Semaphore,
+    listeners: std::sync::Mutex<Option<std::collections::HashSet<SessionId>>>,
+}
+
+impl Admission {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            gate: tokio::sync::Semaphore::new(limit),
+            listeners: std::sync::Mutex::new(Some(Default::default())),
+        }
+    }
+
+    pub fn draining(&self) -> bool {
+        self.listeners.lock().unwrap().is_none() || self.gate.is_closed()
+    }
+
+    fn subscribe(&self, sid: SessionId) -> bool {
+        let mut slot = self.listeners.lock().unwrap();
+        let Some(listeners) = slot.as_mut() else { return false };
+        listeners.insert(sid);
+        true
+    }
+
+    pub async fn announce(&self, server: &TransportServer) {
+        use futures::StreamExt;
+        // Atomically withdraw readiness and freeze enrolment before fan-out.
+        let Some(listeners) = self.listeners.lock().unwrap().take() else { return };
+        if listeners.is_empty() {
+            return;
+        }
+        let notice = protocol::response(&json!({"result":{"errors":["DRAINING"]}})).unwrap();
+        let delivery = futures::stream::iter(listeners).for_each_concurrent(32, |sid| {
+            let send = server.send_with_options(
+                sid, notice.clone().into(), msgtrans::SendOptions::new().biz_type(BizType::Status as u8),
+            );
+            async move {
+                let _ = tokio::time::timeout(Duration::from_millis(50), send).await;
+            }
+        });
+        if tokio::time::timeout(Duration::from_millis(250), delivery).await.is_err() {
+            tracing::warn!("maintenance notification budget exhausted");
+        }
+        // Let already admitted clients switch routes before fencing calls.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[derive(Clone)]
 struct Handler {
-    admission: Option<Arc<tokio::sync::Semaphore>>,
+    admission: Option<Arc<Admission>>,
     services: std::sync::Weak<Gateway>,
     remote: bool,
     hub: Arc<sessions::Hub>,
@@ -85,6 +134,25 @@ impl Handler {
                 return error(7, "remote access requires authentication");
             }
         }
+        if kind == BizType::Status && body.get("progress_notify").is_some() {
+            if body != json!({"progress_notify": true}) {
+                return error(3, "invalid maintenance subscription");
+            }
+            let Some(admission) = &self.admission else {
+                return error(12, "maintenance notifications disabled");
+            };
+            let mut reply = match self.invoke(kind, json!({}), token.as_deref()).await {
+                Ok(reply) => reply,
+                Err(status) => return direct::failure(status),
+            };
+            // Serialize with disconnect cleanup. Shutdown waits for this reply's permit.
+            let peers = self.hub.peers.lock().unwrap();
+            if !peers.contains_key(&sid) || !admission.subscribe(sid) {
+                return error(14, "member unavailable");
+            }
+            reply["result"]["progress_notify"] = json!(true);
+            return reply;
+        }
         if compact {
             let Ok(put) = protocol::read_put(packet.payload()) else {
                 return error(3, "invalid put");
@@ -126,13 +194,19 @@ impl SessionHandler for Handler {
     async fn on_message(&self, _: SessionId, _: Packet, _: SessionSender) {}
     async fn on_disconnected(&self, sid: SessionId, _: msgtrans::CloseReason) {
         self.hub.peers.lock().unwrap().remove(&sid);
+        if let Some(admission) = &self.admission {
+            if let Some(listeners) = admission.listeners.lock().unwrap().as_mut() {
+                listeners.remove(&sid);
+            }
+        }
         self.detach(sid).await;
     }
     async fn on_request(&self, sid: SessionId, packet: Packet, r: Responder) {
         // Hold through the reply. Subscription lifetime is managed by session shutdown.
-        let _permit = match self.admission.as_ref().map(|gate| gate.try_acquire()) {
-            Some(Ok(permit)) => Some(permit),
-            Some(Err(_)) => {
+        let _permit = match self.admission.as_ref().map(|gate| gate.gate.try_acquire()) {
+            Some(Ok(permit)) if packet.biz_type() != BizType::Hello as u8
+                || !self.admission.as_ref().is_some_and(|a| a.draining()) => Some(permit),
+            Some(_) => {
                 let _ = r.respond(protocol::response(&error(14, "member draining")).unwrap()).await;
                 return;
             }
