@@ -1,5 +1,5 @@
 //! fastetcd#30 end to end: a learner that joins after the log has been
-//! purged is caught up by a real chunked `InstallSnapshot` over the gRPC
+//! purged is caught up by a real chunked `InstallSnapshot` over the msgtrans
 //! peer transport, sent from the leader's snapshot file and received
 //! into a file on the learner.
 
@@ -13,16 +13,15 @@ use tempfile::TempDir;
 use tokio::sync::RwLock;
 use tokio::time::{sleep, Instant};
 
+use koris::server::kv::KvService;
+use koris::server::ServerState;
 use koris_proto::etcdserverpb as pb;
 use koris_proto::etcdserverpb::kv_client::KvClient;
 use koris_proto::etcdserverpb::kv_server::KvServer;
-use koris_proto::koris_raft::raft_peer_server::RaftPeerServer;
-use koris_raft::wal_log_store::{wal_dir, WalLogOptions, WalLogStore};
-use koris_raft::network::{GrpcNetworkFactory, PeerEndpoints, RaftPeerService};
+use koris_raft::network::{PeerEndpoints, PeerNetworkFactory, RaftPeerService};
 use koris_raft::types::{NodeId, TypeConfig};
+use koris_raft::wal_log_store::{wal_dir, WalLogOptions, WalLogStore};
 use koris_raft::FastetcdStateMachine;
-use koris::server::kv::KvService;
-use koris::server::ServerState;
 use koris_storage::mvcc::MvccStore;
 use koris_storage::redb_engine::RedbEngine;
 
@@ -44,7 +43,9 @@ async fn start_node(id: NodeId) -> Node {
     let engine: Arc<dyn koris_storage::KvStore> =
         Arc::new(RedbEngine::open(dir.path().join("data.redb")).unwrap());
     let mvcc = MvccStore::open(engine.clone()).await.unwrap();
-    let sm = FastetcdStateMachine::open(mvcc.clone(), &snap_dir).await.unwrap();
+    let sm = FastetcdStateMachine::open(mvcc.clone(), &snap_dir)
+        .await
+        .unwrap();
     // The raft log in a WAL, as the server runs it (#85).
     let log = WalLogStore::open(&wal_dir(dir.path()), engine, WalLogOptions::default())
         .await
@@ -74,28 +75,28 @@ async fn start_node(id: NodeId) -> Node {
     );
 
     let peers: PeerEndpoints = Arc::new(RwLock::new(HashMap::new()));
-    let raft = Raft::<TypeConfig>::new(id, config, GrpcNetworkFactory::new(peers.clone()), log, sm.clone())
-        .await
-        .unwrap();
-
-    let forwarder = koris_raft::WriteForwarder::new(peers.clone());
-    let state = Arc::new(ServerState::new(
-        raft.clone(),
-        sm,
-        7,
+    let raft = Raft::<TypeConfig>::new(
         id,
-        forwarder,
-    ));
+        config,
+        PeerNetworkFactory::with_config(peers.clone(), koris_raft::PeerConfig::local(id)),
+        log,
+        sm.clone(),
+    )
+    .await
+    .unwrap();
+
+    let forwarder =
+        koris_raft::WriteForwarder::with_config(peers.clone(), koris_raft::PeerConfig::local(id));
+    let state = Arc::new(ServerState::new(raft.clone(), sm, 7, id, forwarder));
     let peer_service = RaftPeerService::new(raft.clone(), state.sm.mvcc().clone());
     let kv = KvService::new(state);
 
     let peer_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let peer_url = format!("http://{}", peer_listener.local_addr().unwrap());
+    let rpc_addr = peer_listener.local_addr().unwrap();
+    drop(peer_listener);
     tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .add_service(RaftPeerServer::new(peer_service)
-                .max_decoding_message_size(koris_raft::network::PEER_MAX_DECODE_BYTES))
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(peer_listener))
+        koris_raft::serve_peer(rpc_addr, koris_raft::PeerConfig::local(id), peer_service)
             .await
             .unwrap();
     });
@@ -104,7 +105,9 @@ async fn start_node(id: NodeId) -> Node {
     tokio::spawn(async move {
         tonic::transport::Server::builder()
             .add_service(KvServer::new(kv))
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(client_listener))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
+                client_listener,
+            ))
             .await
             .unwrap();
     });
@@ -154,20 +157,34 @@ async fn a_late_learner_is_caught_up_by_a_file_backed_snapshot() {
     let mut members = std::collections::BTreeMap::new();
     members.insert(1, openraft::BasicNode::new(leader.peer_url.clone()));
     leader.raft.initialize(members).await.unwrap();
-    wait_for("leader", || leader.raft.metrics().borrow().current_leader == Some(1)).await;
+    wait_for("leader", || {
+        leader.raft.metrics().borrow().current_leader == Some(1)
+    })
+    .await;
 
     // A lease with a key on it, granted before the snapshot: it must
     // reach the learner with the snapshot (fastetcd#41).
     let now = 1_700_000_000;
     leader
         .raft
-        .client_write(koris_raft::FastetcdLogEntry::LeaseGrant { id: 4242, ttl_secs: 600, now_unix: now })
+        .client_write(koris_raft::FastetcdLogEntry::LeaseGrant {
+            id: 4242,
+            ttl_secs: 600,
+            now_unix: now,
+        })
         .await
         .unwrap();
-    let mut kv = KvClient::connect(leader.client_endpoint.clone()).await.unwrap();
-    kv.put(pb::PutRequest { key: b"leased".to_vec(), value: b"l".to_vec(), lease: 4242, ..Default::default() })
+    let mut kv = KvClient::connect(leader.client_endpoint.clone())
         .await
         .unwrap();
+    kv.put(pb::PutRequest {
+        key: b"leased".to_vec(),
+        value: b"l".to_vec(),
+        lease: 4242,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
     for i in 0..KEYS {
         kv.put(pb::PutRequest {
             key: format!("key/{i:05}").into_bytes(),
@@ -188,8 +205,16 @@ async fn a_late_learner_is_caught_up_by_a_file_backed_snapshot() {
     let leader_snapshot = leader.raft.metrics().borrow().snapshot.unwrap();
 
     let learner = start_node(2).await;
-    leader.peers.write().await.insert(2, learner.peer_url.clone());
-    learner.peers.write().await.insert(1, leader.peer_url.clone());
+    leader
+        .peers
+        .write()
+        .await
+        .insert(2, learner.peer_url.clone());
+    learner
+        .peers
+        .write()
+        .await
+        .insert(1, leader.peer_url.clone());
     leader
         .raft
         .add_learner(2, openraft::BasicNode::new(learner.peer_url.clone()), true)
@@ -212,7 +237,9 @@ async fn a_late_learner_is_caught_up_by_a_file_backed_snapshot() {
     .await;
 
     // Every key is there.
-    let mut learner_kv = KvClient::connect(learner.client_endpoint.clone()).await.unwrap();
+    let mut learner_kv = KvClient::connect(learner.client_endpoint.clone())
+        .await
+        .unwrap();
     let all = learner_kv
         .range(pb::RangeRequest {
             key: b"key/".to_vec(),
@@ -231,7 +258,10 @@ async fn a_late_learner_is_caught_up_by_a_file_backed_snapshot() {
         .await
         .unwrap()
         .expect("the lease reached the learner with the snapshot");
-    assert_eq!((ttl.remaining_ttl_secs, ttl.keys), (600, vec![b"leased".to_vec()]));
+    assert_eq!(
+        (ttl.remaining_ttl_secs, ttl.keys),
+        (600, vec![b"leased".to_vec()])
+    );
 
     // The learner kept the received file as its retained snapshot and
     // left no temp file behind.

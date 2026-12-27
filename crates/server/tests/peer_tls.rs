@@ -14,27 +14,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use openraft::{Config, Raft};
-use rcgen::{
-    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-};
+use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair};
 use tempfile::TempDir;
 use tokio::sync::RwLock;
 use tokio::time::sleep;
-use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
+use koris::server::kv::KvService;
+use koris::server::tls::TlsFiles;
+use koris::server::ServerState;
 use koris_proto::etcdserverpb as pb;
 use koris_proto::etcdserverpb::kv_client::KvClient;
 use koris_proto::etcdserverpb::kv_server::KvServer;
-use koris_proto::koris_raft as raftpb;
-use koris_proto::koris_raft::raft_peer_client::RaftPeerClient;
-use koris_proto::koris_raft::raft_peer_server::RaftPeerServer;
 use koris_raft::kv_log_store::KvLogStore;
-use koris_raft::network::{GrpcNetworkFactory, RaftPeerService};
+use koris_raft::network::{PeerNetworkFactory, RaftPeerService};
 use koris_raft::types::{NodeId, TypeConfig};
 use koris_raft::FastetcdStateMachine;
-use koris::server::kv::KvService;
-use koris::server::tls::{Port, TlsFiles};
-use koris::server::ServerState;
 use koris_storage::mvcc::MvccStore;
 use koris_storage::redb_engine::RedbEngine;
 
@@ -91,6 +85,7 @@ fn peer_files(dir: &Path, peer_ca: &Ca, id: NodeId) -> TlsFiles {
 
 struct Node {
     _dir: TempDir,
+    members: koris_raft::PeerEndpoints,
     client_endpoint: String,
     raft: Raft<TypeConfig>,
 }
@@ -105,7 +100,9 @@ async fn start_node(
     let engine: Arc<dyn koris_storage::KvStore> =
         Arc::new(RedbEngine::open(dir.path().join("data.redb")).unwrap());
     let mvcc = MvccStore::open(engine.clone()).await.unwrap();
-    let sm = FastetcdStateMachine::open(mvcc, dir.path().join("snapshots")).await.unwrap();
+    let sm = FastetcdStateMachine::open(mvcc, dir.path().join("snapshots"))
+        .await
+        .unwrap();
     let log = KvLogStore::new(engine);
     let config = Arc::new(
         Config {
@@ -124,36 +121,21 @@ async fn start_node(
     let mut peers = members.clone();
     peers.remove(&id);
     let peers = Arc::new(RwLock::new(peers.into_iter().collect()));
-    let dial_tls = tls.peer_client_config().unwrap();
-    assert!(dial_tls.is_some());
-    let factory = GrpcNetworkFactory::with_tls(peers.clone(), dial_tls.clone());
-    let raft = Raft::<TypeConfig>::new(id, config, factory, log, sm.clone()).await.unwrap();
-    let forwarder = koris_raft::WriteForwarder::with_tls(peers, dial_tls);
-    let state = Arc::new(ServerState::new(
-        raft.clone(),
-        sm,
-        7,
-        id,
-        forwarder,
-    ));
+    let mut dial_tls = tls.peer_config(id, "test").unwrap();
+    dial_tls.members = Some(peers.clone());
+    assert!(dial_tls.tls.is_some());
+    let factory = PeerNetworkFactory::with_config(peers.clone(), dial_tls.clone());
+    let raft = Raft::<TypeConfig>::new(id, config, factory, log, sm.clone())
+        .await
+        .unwrap();
+    let forwarder = koris_raft::WriteForwarder::with_config(peers.clone(), dial_tls.clone());
+    let state = Arc::new(ServerState::new(raft.clone(), sm, 7, id, forwarder));
     let peer_service = RaftPeerService::new(raft.clone(), state.sm.mvcc().clone());
     let kv = KvService::new(state);
 
-    let server_tls = tls.server_config(Port::Peer).unwrap().expect("peer TLS is on");
-    listener.set_nonblocking(true).unwrap();
-    let incoming = tokio_stream::wrappers::TcpListenerStream::new(
-        tokio::net::TcpListener::from_std(listener).unwrap(),
-    );
-    tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .tls_config(server_tls)
-            .unwrap()
-            .add_service(RaftPeerServer::new(peer_service)
-                .max_decoding_message_size(koris_raft::network::PEER_MAX_DECODE_BYTES))
-            .serve_with_incoming(incoming)
-            .await
-            .unwrap();
-    });
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    tokio::spawn(koris_raft::serve_peer(addr, dial_tls, peer_service));
 
     // The client port stays plaintext: only the peer port is under test.
     let client = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -169,6 +151,7 @@ async fn start_node(
 
     Node {
         _dir: dir,
+        members: peers,
         client_endpoint: format!("http://{client_addr}"),
         raft,
     }
@@ -190,7 +173,12 @@ async fn tls_cluster() -> Cluster {
     let peer_urls: BTreeMap<NodeId, String> = listeners
         .iter()
         .enumerate()
-        .map(|(i, l)| (i as NodeId + 1, format!("https://{}", l.local_addr().unwrap())))
+        .map(|(i, l)| {
+            (
+                i as NodeId + 1,
+                format!("https://{}", l.local_addr().unwrap()),
+            )
+        })
         .collect();
     let mut nodes = Vec::new();
     for (i, l) in listeners.into_iter().enumerate() {
@@ -209,7 +197,10 @@ async fn tls_cluster() -> Cluster {
 async fn wait_for_leader(nodes: &[Node]) -> NodeId {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
-        assert!(tokio::time::Instant::now() < deadline, "no leader over peer TLS in 15s");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no leader over peer TLS in 15s"
+        );
         let leaders: Vec<_> = nodes
             .iter()
             .map(|n| n.raft.metrics().borrow().current_leader)
@@ -241,7 +232,9 @@ async fn members_form_a_cluster_and_replicate_over_peer_mtls() {
         .iter()
         .find(|n| n.raft.metrics().borrow().id != leader)
         .unwrap();
-    let mut kv = KvClient::connect(follower.client_endpoint.clone()).await.unwrap();
+    let mut kv = KvClient::connect(follower.client_endpoint.clone())
+        .await
+        .unwrap();
     kv.put(pb::PutRequest {
         key: b"k".to_vec(),
         value: b"over-tls".to_vec(),
@@ -276,74 +269,124 @@ async fn members_form_a_cluster_and_replicate_over_peer_mtls() {
     }
 }
 
-/// Call `Vote` with an empty payload on a peer port. A caller the TLS
-/// layer lets through reaches the service, which rejects the payload
-/// with `InvalidArgument`; a caller refused at the handshake never gets
-/// that far.
-async fn vote_code(url: &str, tls: ClientTlsConfig) -> Result<tonic::Code, String> {
-    let chan = match Endpoint::from_shared(url.to_string())
-        .unwrap()
-        .tls_config(tls)
-        .unwrap()
-        .connect()
-        .await
-    {
-        Ok(c) => c,
-        Err(e) => return Err(format!("connect: {e}")),
-    };
-    let r = RaftPeerClient::new(chan)
-        .vote(raftpb::RaftPayload { data: vec![] })
-        .await;
-    Ok(match r {
-        Ok(_) => tonic::Code::Ok,
-        Err(s) => s.code(),
-    })
+/// Complete TLS, the peer handshake and an authorized round trip.
+async fn probe(url: &str, target: u64, cfg: &koris_raft::PeerConfig) -> anyhow::Result<()> {
+    koris_raft::peer::PeerClient::dial(url, target, cfg, Default::default())
+        .await?
+        .ping()
+        .await?;
+    Ok(())
 }
 
 #[tokio::test]
-async fn the_peer_port_accepts_only_certificates_from_the_peer_ca() {
+async fn peer_requires_mutual_tls_and_exact_identity() {
     let c = tls_cluster().await;
     let url = &c.peer_urls[&1];
-    let peer_ca_cert = Certificate::from_pem(c.peer_ca.cert.pem());
-
-    // Control: a peer-CA certificate gets through to the service.
-    let (cert, key) = leaf(&c.peer_ca, "another-member");
-    let ok = vote_code(
-        url,
-        ClientTlsConfig::new()
-            .ca_certificate(peer_ca_cert.clone())
-            .identity(Identity::from_pem(cert, key)),
-    )
-    .await;
-    assert_eq!(ok, Ok(tonic::Code::InvalidArgument), "a peer-CA cert must be accepted");
-
-    // No client certificate.
-    let none = vote_code(url, ClientTlsConfig::new().ca_certificate(peer_ca_cert.clone())).await;
-    assert_ne!(none, Ok(tonic::Code::InvalidArgument), "a certless caller got through");
-
-    // A certificate from the client CA: trusted on the client port, not
-    // on the raft port.
-    let client_ca = ca("fastetcd client CA");
-    let (cert, key) = leaf(&client_ca, "kube-apiserver");
-    let other = vote_code(
-        url,
-        ClientTlsConfig::new()
-            .ca_certificate(peer_ca_cert)
-            .identity(Identity::from_pem(cert, key)),
-    )
-    .await;
-    assert_ne!(other, Ok(tonic::Code::InvalidArgument), "a client-CA cert got through");
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = peer_files(dir.path(), &c.peer_ca, 2)
+        .peer_config(2, "test")
+        .unwrap();
+    probe(url, 1, &cfg).await.unwrap();
+    let unknown = peer_files(dir.path(), &c.peer_ca, 99)
+        .peer_config(99, "test")
+        .unwrap();
+    assert!(probe(url, 1, &unknown).await.is_err());
+    let mut missing = peer_files(dir.path(), &c.peer_ca, 2);
+    assert!(missing.peer_config(3, "test").is_err());
+    assert!(missing.peer_config(2, "").is_err());
+    missing.client_cert_auth = false;
+    assert!(missing.peer_config(2, "test").is_err());
+    assert!(probe(url, 3, &cfg).await.is_err());
+    let mut bad = cfg.clone();
+    bad.node = 3;
+    assert!(probe(url, 1, &bad).await.is_err());
+    bad = cfg.clone();
+    bad.cluster = [1; 32];
+    assert!(probe(url, 1, &bad).await.is_err());
+    let foreign = ca("untrusted");
+    let (cert, key) = leaf(&foreign, "member-2");
+    bad = cfg.clone();
+    bad.tls = Some(Arc::new(koris_raft::peer::Credentials {
+        cert,
+        key,
+        ca: c.peer_ca.cert.pem(),
+    }));
+    assert!(probe(url, 1, &bad).await.is_err());
+    let tcp = msgtrans::TcpClientConfig::new(url.trim_start_matches("https://"))
+        .unwrap()
+        .ca_cert_pem(c.peer_ca.cert.pem());
+    let mut client = msgtrans::TransportClientBuilder::new()
+        .protocol(tcp)
+        .build()
+        .await
+        .unwrap();
+    if client.connect().await.is_ok() {
+        assert!(client
+            .request_with_options(
+                vec![0; 52].into(),
+                msgtrans::RequestOptions::default()
+                    .biz_type(1)
+                    .timeout(std::time::Duration::from_secs(2))
+            )
+            .await
+            .is_err());
+    }
+    let _ = client.shutdown().await;
+}
+#[tokio::test]
+async fn scheme_mismatch_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = peer_files(dir.path(), &ca("CA"), 2)
+        .peer_config(2, "test")
+        .unwrap();
+    for (url, c) in [
+        ("http://127.0.0.1:1", cfg),
+        ("https://127.0.0.1:1", Default::default()),
+    ] {
+        let e = probe(url, 1, &c).await.unwrap_err().to_string();
+        assert!(e.contains(url) && e.contains("scheme"), "{e}");
+    }
 }
 
 #[tokio::test]
-async fn a_peer_url_whose_scheme_disagrees_with_peer_tls_is_refused_by_name() {
-    let certs = tempfile::tempdir().unwrap();
-    let tls = peer_files(certs.path(), &ca("peer CA"), 1)
-        .peer_client_config()
+async fn removing_a_member_revokes_an_already_authenticated_session() {
+    let cluster = tls_cluster().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = peer_files(dir.path(), &cluster.peer_ca, 2)
+        .peer_config(2, "test")
         .unwrap();
-    let e = koris_raft::dial_peer("http://127.0.0.1:1", &tls).await.unwrap_err();
-    assert!(e.to_string().contains("http://127.0.0.1:1"), "{e}");
-    assert!(e.to_string().contains("peer TLS is on"), "{e}");
-    let e = koris_raft::dial_peer("https://127.0.0.1:1", &None).await.unwrap_err();
-    assert!(e.to_string().contains("peer TLS is off"), "{e}");
+    let peer =
+        koris_raft::peer::PeerClient::dial(&cluster.peer_urls[&1], 1, &cfg, Default::default())
+            .await
+            .unwrap();
+    peer.ping().await.unwrap();
+    cluster.nodes[0].members.write().await.remove(&2);
+    assert_eq!(
+        peer.ping().await.unwrap_err().code(),
+        koris_raft::peer::Code::InvalidArgument
+    );
+}
+
+#[tokio::test]
+async fn reject_vote_from_a_different_member_on_an_authenticated_session() {
+    use std::time::Duration;
+    let cluster = tls_cluster().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = peer_files(dir.path(), &cluster.peer_ca, 2)
+        .peer_config(2, "test")
+        .unwrap();
+    let peer =
+        koris_raft::peer::PeerClient::dial(&cluster.peer_urls[&1], 1, &cfg, Default::default())
+            .await
+            .unwrap();
+    let req = openraft::raft::VoteRequest::<NodeId> {
+        vote: openraft::Vote::new(9, 3),
+        last_log_id: None,
+    };
+    let err = peer
+        .vote(bincode::serialize(&req).unwrap(), Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), koris_raft::peer::Code::InvalidArgument);
+    assert!(err.message().contains("sender"));
 }

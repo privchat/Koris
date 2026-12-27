@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use koris_raft::network::{unreachable_backoff, GrpcNetworkFactory};
+use koris_raft::network::{unreachable_backoff, PeerNetworkFactory};
 use koris_raft::types::TypeConfig;
 use openraft::error::RPCError;
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
@@ -26,7 +26,7 @@ fn closed_port() -> u16 {
 
 #[tokio::test]
 async fn a_member_nothing_listens_for_is_unreachable() {
-    let mut factory = GrpcNetworkFactory::new(Arc::new(RwLock::new(HashMap::new())));
+    let mut factory = PeerNetworkFactory::new(Arc::new(RwLock::new(HashMap::new())));
     let url = format!("http://127.0.0.1:{}", closed_port());
     let mut net = factory.new_client(3, &openraft::BasicNode::new(&url)).await;
     let option = RPCOption::new(Duration::from_secs(2));

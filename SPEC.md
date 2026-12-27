@@ -45,7 +45,7 @@ koris 启动先开放独立的监控端口，/readyz 保持未就绪。msgtrans 
 
 ## RT-06～08 独立接入
 
-删除旧客户端 gRPC 入口和健康服务，监控仅在独立端口。OpenRaft 内部 peer 暂保留 tonic。非回环监听要求 msgtrans tcp-tls 完整 PEM 证书链、私钥和已启用的鉴权。Native 客户端用指定信任根校验 DNS 或 IP，失败禁止回退明文。非回环禁止关闭鉴权。三节点使用独立进程、端口、持久化目录和同一初始成员表，验证提交、主节点终止、重选与恢复追平。Linux CI 构建服务端并运行相同 Kotlin/Native 契约，区分主机执行与交叉编译。
+删除旧客户端 gRPC 入口和健康服务，监控仅在独立端口。OpenRaft 内部 peer 仅走 msgtrans Peer Binary 1。非回环监听要求 msgtrans tcp-tls 完整 PEM 证书链、私钥和已启用的鉴权。Native 客户端用指定信任根校验 DNS 或 IP，失败禁止回退明文。非回环禁止关闭鉴权。三节点使用独立进程、端口、持久化目录和同一初始成员表，验证提交、主节点终止、重选与恢复追平。Linux CI 构建服务端并运行相同 Kotlin/Native 契约，区分主机执行与交叉编译。
 
 ## 名称与兼容边界
 
@@ -273,3 +273,44 @@ Kotlin/Native 在已有连接上调用 `monitorMaintenance()`。按连接记录 
 | 暂停两台跟随节点 | 原 Leader 2.465、2.473、2.667 s 内退出 | 2.489 s 内退出 |
 
 各轮已确认写入全部核对通过，未自动重放未知写入。两种窗口每个协程的循环等待分别为 20 ms 和 100 ms。实测只覆盖本机不同进程，不推断生产可用率。共同的 initial-cluster-token 让三个全新目录在首次连接前即具有相同集群标识，客户端仍拒绝混用不同身份。
+
+## RP-01～12 节点协议与内部依赖治理
+
+目标为独立的 msgtrans TCP Peer 监听器，生产不保留 Raft gRPC 入口。公开客户端 Koris Binary 1、WAL、快照、MVCC 及多数派提交规则保持不变。先完成节点通信，业务层内部类型单独迁移。
+
+| 编号 | 契约与验收 |
+|---|---|
+| RP-01 | msgtrans TCP 支持证书链、私钥和强制客户证书验证。双向 TLS 校验 CA、目标名称及节点身份，拒绝错误身份、过期证书、无证书与明文降级。 |
+| RP-02 | Peer Binary 1 使用独立操作表，Hello 核对协议、节点、集群。请求响应由 msgtrans 关联，保留有界 bincode 载荷。拒绝未知编号、错误方向、截断、超限与尾随数据。 |
+| RP-03 | msgtrans 实现 OpenRaft 网络工厂、投票、日志追加、快照分块。按节点复用连接和超时预算，控制流量不能被快照饿死。 |
+| RP-04 | Peer 服务及转发覆盖 ForwardWrite、ForwardRead、ForwardMembership、AuthSync、ConfirmLeader、LeaseTimeToLive、TransferLeader。保留授权、读屏障、角色变化和未知写结果，不自动重放。 |
+| RP-05 | 真实三节点验证选举、落后追赶、快照、慢节点、失去多数、认证、维护移交、地址变动、重启和恢复。 |
+| RP-06 | 删除旧 Raft gRPC 监听、拨号、桩和测试替身。禁止混用旧节点，统一停写、追平、备份、整组停机、升级、确认多数派再恢复业务。回退须整组执行且保留已提交日志。 |
+| RP-07 | KV、Txn、Lease、Cluster、Auth、Lock、Election 和 Maintenance 逐组改用普通 Rust 类型，保留权限、默认值及错误码。 |
+| RP-08 | 按真实二进制尺寸分片 Watch，保留重同步、背压、错误与鉴权语义，解耦统计和 tonic。 |
+| RP-09 | 独立 etcd 原始快照导入工具，保留租约、权限、KV 和样本验证。 |
+| RP-10 | 以真实客户端与领域测试替代剩余 gRPC 测试夹具，保留行为覆盖。 |
+| RP-11 | 主工作区 normal、build、dev 依赖及锁文件清除 prost、tonic、pbjson、etcd-client 和代码生成器；无 protoc 构建。 |
+| RP-12 | 完整工作区及跨 SDK 回归，Linux Release 真实长稳。比较吞吐、尾延迟、复制滞后、RSS 与恢复；独占物理机 NVMe 另验。 |
+
+### Peer Binary 1
+
+端口 2380 与客户端端口隔离。沿用成员表中 URL 的地址和 TLS 标志，http 仅允许回环，https 要求 mTLS。端口只解析 msgtrans TCP Request，直接用 biz_type 分发，message_id 和超时由 msgtrans 管理。无额外关联 ID、JSON、HTTP 或 gRPC 回退。单条载荷上限 16 MiB，响应的状态字节计算在内。成功状态为 0，1～4 依次表示参数错误、内部错误、不可用和未实现。失败正文仅供诊断，最多 4096 字节，不能用于决定重放。
+
+| biz_type | 请求 | 约束 |
+|---|---|---|
+| 1 | Hello | 首包，固定 52 字节。4 字节 4b 52 50 01，发送和目标成员 ID 各 8 字节大端无符号整数，最后 32 字节为集群 token 的 SHA-256。成功应答对调成员 ID。 |
+| 2 | Ping | 空请求和空结果，仅在 Hello 后可用。 |
+| 16、17、18 | Vote、AppendEntries、InstallSnapshot | 发送者必须和 vote.leader_id.node_id 一致。沿用 OpenRaft 分块和调用预算。 |
+| 32、33、34 | ForwardWrite、ForwardRead、ForwardMembership | 转发到目标成员执行。读取必须同时返回结果和 revision。 |
+| 35、36、37、38 | AuthSync、ConfirmLeader、LeaseTimeToLive、TransferLeader | 沿用既有授权、任期、租约和移交检查。移交请求必须来自 leader_vote 对应节点。 |
+
+除 Hello 和 Ping 外，直接编码 network.rs 中对应的强类型请求或结果，采用 bincode 1 固定宽度小端编码。解码限制长度并拒绝尾随数据。未知操作、缺少 Hello、重复协商、协议或身份不匹配不得执行。单向消息使会话失去授权。Hello 仅绑定当前连接，重连须重新验证。读屏障、投票落盘、WAL 同步、快照格式和多数派提交条件不变。
+
+节点独立配置 peer CA、完整证书链及私钥。证书须同时支持服务端和客户端用途，唯一 CN 为 member- 后跟十进制成员 ID，SAN 覆盖实际拨号主机。每次启动必须提供相同的非空 initial-cluster-token。token 摘要用于防止误连，不能代替认证。回环明文模式可省略，摘要使用空字符串。生产节点检查本地身份、对端信任链和证书身份，拨号侧另验 SAN。接收端依据动态成员路由表核对 TLS 会话的请求，成员移除后旧会话不得继续执行业务。
+
+普通复制和快照使用独立的按需连接，转发按目标及地址复用。失联后丢弃故障连接，新请求重新拨号。不可达走 OpenRaft 退避，已发写请求丢失应答时结果未知，上层应按业务键核对。迁移必须全组协调，升级前停止新写入、确认日志追平并备份各成员，整组停机升级。选出 Leader 并验证多数派、revision 和读写后恢复服务。禁止混跑。回退必须保留新提交，禁止单节点覆盖恢复。
+
+Linux 验收使用 tools/peer-soak.py、Release 服务端以及 koris-kotlin 的 tools/koris-interop.py 和同架构 test.kexe。三进程独立数据目录与临时 CA，默认运行 1800 秒、8 个并发客户端。逐节点记录 revision、applied、snapshot、purge、RSS、FD、Watch。停止负载后要求 revision 一致、Watch 清零、FD 不高于基线加 2，各成员可干净退出。单机 K-07 的六组对照单独执行，虚拟机结果不代替独占 NVMe 验收。
+
+[RP-01～06 回归与 Linux Release 验收记录](docs/benchmarks/rp-peer.md)

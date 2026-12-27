@@ -15,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
-use tonic::transport::{Certificate, ClientTlsConfig, Identity, ServerTlsConfig};
+use tonic::transport::{Certificate, Identity, ServerTlsConfig};
 
 /// One port's TLS files, and the flag names to use in errors about them.
 #[derive(Debug, Clone, Default)]
@@ -63,10 +63,7 @@ impl TlsFiles {
     fn identity(&self, port: Port) -> anyhow::Result<Option<Identity>> {
         let (cert_flag, key_flag) = (port.flag("cert-file"), port.flag("key-file"));
         match (&self.cert_file, &self.key_file) {
-            (Some(c), Some(k)) => Ok(Some(Identity::from_pem(
-                read(c, &cert_flag)?,
-                read(k, &key_flag)?,
-            ))),
+            (Some(c), Some(k)) => Ok(Some(Identity::from_pem(read(c, &cert_flag)?, read(k, &key_flag)?))),
             (None, None) => Ok(None),
             _ => anyhow::bail!("{cert_flag} and {key_flag} must both be set or both unset"),
         }
@@ -119,6 +116,7 @@ impl TlsFiles {
 
     /// The server side of this port, or `None` for plaintext.
     pub fn server_config(&self, port: Port) -> anyhow::Result<Option<ServerTlsConfig>> {
+        anyhow::ensure!(port == Port::Client, "Raft peers use msgtrans peer_config");
         ensure_provider();
         self.validate(port)?;
         let Some(identity) = self.identity(port)? else {
@@ -139,16 +137,33 @@ impl TlsFiles {
         Ok(Some(cfg))
     }
 
-    /// How this member dials the other members' peer ports, or `None`
-    /// for plaintext. Only meaningful for [`Port::Peer`].
-    pub fn peer_client_config(&self) -> anyhow::Result<Option<ClientTlsConfig>> {
-        ensure_provider();
+    pub fn peer_config(&self, node: u64, token: &str) -> anyhow::Result<koris_raft::PeerConfig> {
+        use sha2::Digest;
         self.validate(Port::Peer)?;
-        let Some(identity) = self.identity(Port::Peer)? else {
-            return Ok(None);
+        anyhow::ensure!(node != 0, "peer node ID must be nonzero");
+        let mut config = koris_raft::PeerConfig {
+            node,
+            cluster: sha2::Sha256::digest(token.as_bytes()).into(),
+            members: None,
+            tls: None,
         };
-        let ca = self.ca(Port::Peer)?.expect("validated above");
-        Ok(Some(ClientTlsConfig::new().ca_certificate(ca).identity(identity)))
+        if self.enabled() {
+            anyhow::ensure!(self.client_cert_auth, "peer TLS requires --peer-client-cert-auth");
+            anyhow::ensure!(!token.trim().is_empty(), "peer TLS requires --initial-cluster-token");
+            let cert = std::fs::read_to_string(self.cert_file.as_ref().unwrap())?;
+            let key = std::fs::read_to_string(self.key_file.as_ref().unwrap())?;
+            let ca = std::fs::read_to_string(self.trusted_ca_file.as_ref().unwrap())?;
+            let leaf = rustls_pemfile::certs(&mut cert.as_bytes())
+                .next()
+                .transpose()?
+                .ok_or_else(|| anyhow::anyhow!("missing peer certificate"))?;
+            anyhow::ensure!(
+                koris_raft::peer::member(&leaf) == Some(node),
+                "peer certificate must have CN member-{node}"
+            );
+            config.tls = Some(std::sync::Arc::new(koris_raft::peer::Credentials { cert, key, ca }));
+        }
+        Ok(config)
     }
 }
 
@@ -203,10 +218,8 @@ mod tests {
 
     #[test]
     fn cert_and_key_come_together_and_errors_name_the_port() {
-        assert!(err(&files(true, false, true, false), Port::Peer)
-            .contains("--peer-cert-file and --peer-key-file"));
-        assert!(err(&files(false, true, false, false), Port::Client)
-            .contains("--cert-file and --key-file"));
+        assert!(err(&files(true, false, true, false), Port::Peer).contains("--peer-cert-file and --peer-key-file"));
+        assert!(err(&files(false, true, false, false), Port::Client).contains("--cert-file and --key-file"));
     }
 
     #[test]

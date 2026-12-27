@@ -44,11 +44,6 @@ pub mod v3electionpb {
     include!(concat!(env!("OUT_DIR"), "/v3electionpb.serde.rs"));
 }
 
-/// fastetcd-internal Raft peer RPC. Not part of the etcd v3 wire
-/// protocol — used between fastetcd nodes for openraft messages.
-pub mod koris_raft {
-    tonic::include_proto!("fastetcd.raft");
-}
 
 pub mod fastetcd_admin {
     tonic::include_proto!("fastetcd.admin");

@@ -92,3 +92,20 @@ RT-06、08 已在 macOS ARM64 验证回环 TLS、错误 CA 拒绝、鉴权写入
 - [x] 复用 Status 和 msgtrans OneWay，覆盖计划通知、Kotlin 路由摘除、连接代次隔离、重复成员与跨集群拒绝。
 - [x] 四协程连续读写、突然断连、确认结果逐键复查、暂停两名投票节点时的有界降级与恢复后读写。见 SPEC 实测记录。
 - [ ] 复验跨主机部署、通知链路拥塞及 Watch 与租约独立恢复。SDK 不自动迁移已有会话或重放业务写入。
+
+## Raft Peer 迁移
+
+[RP-01～06 验收记录](docs/benchmarks/rp-peer.md) · 两轮工作区分别通过 582、584 项，均 0 失败、2 项默认忽略。最终依赖另验节点专项 43 项、跨 SDK 与 Linux 三节点。
+
+- [x] RP-01  msgtrans TCP 支持证书链、私钥和强制客户证书验证。双向 TLS 校验 CA、目标名称及节点身份，拒绝错误身份、过期证书、无证书与明文降级。
+- [x] RP-02  Peer Binary 1 使用独立操作表，Hello 核对协议、节点、集群。请求响应由 msgtrans 关联，保留有界 bincode 载荷。拒绝未知编号、错误方向、截断、超限与尾随数据。
+- [x] RP-03  msgtrans 实现 OpenRaft 网络工厂、投票、日志追加、快照分块。按节点复用连接和超时预算，控制流量不能被快照饿死。
+- [x] RP-04  Peer 服务及转发覆盖 ForwardWrite、ForwardRead、ForwardMembership、AuthSync、ConfirmLeader、LeaseTimeToLive、TransferLeader。保留授权、读屏障、角色变化和未知写结果，不自动重放。
+- [x] RP-05  真实三节点验证选举、落后追赶、快照、慢节点、失去多数、认证、维护移交、地址变动、重启和恢复。
+- [x] RP-06  删除旧 Raft gRPC 监听、拨号、桩和测试替身。禁止混用旧节点，统一停写、追平、备份、整组停机、升级、确认多数派再恢复业务。回退须整组执行且保留已提交日志。
+- [ ] RP-07  KV、Txn、Lease、Cluster、Auth、Lock、Election 和 Maintenance 逐组改用普通 Rust 类型，保留权限、默认值及错误码。
+- [ ] RP-08  按真实二进制尺寸分片 Watch，保留重同步、背压、错误与鉴权语义，解耦统计和 tonic。
+- [ ] RP-09  独立 etcd 原始快照导入工具，保留租约、权限、KV 和样本验证。
+- [ ] RP-10  以真实客户端与领域测试替代剩余 gRPC 测试夹具，保留行为覆盖。
+- [ ] RP-11  主工作区 normal、build、dev 依赖及锁文件清除 prost、tonic、pbjson、etcd-client 和代码生成器；无 protoc 构建。
+- [ ] RP-12  完整工作区及跨 SDK 回归，Linux Release 真实长稳。比较吞吐、尾延迟、复制滞后、RSS 与恢复；独占物理机 NVMe 另验。

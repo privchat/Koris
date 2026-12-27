@@ -15,7 +15,6 @@ fn main() -> std::io::Result<()> {
         // etcd's Lock and Election services (fastetcd#64).
         proto_root.join("etcd/server/v3lockpb/v3lock.proto"),
         proto_root.join("etcd/server/v3electionpb/v3election.proto"),
-        proto_root.join("fastetcd/raft.proto"),
         proto_root.join("fastetcd/admin.proto"),
     ];
 

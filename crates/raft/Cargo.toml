@@ -21,11 +21,11 @@ bincode.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
-tonic.workspace = true
-prost.workspace = true
+msgtrans.workspace = true
+x509-parser = "0.16"
+http = "1"
 
 koris-storage.workspace = true
-koris-proto.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

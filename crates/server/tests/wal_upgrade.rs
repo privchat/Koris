@@ -20,7 +20,7 @@ use native_client::KvClient;
 use koris_proto::etcdserverpb::{PutRequest, RangeRequest};
 use koris_raft::kv_log_store::KvLogStore;
 use koris_raft::types::{FastetcdLogEntry, TypeConfig};
-use koris_raft::{empty_peers, FastetcdStateMachine, GrpcNetworkFactory};
+use koris_raft::{empty_peers, FastetcdStateMachine, PeerNetworkFactory};
 use koris_storage::mvcc::{Mutation, MvccStore};
 use koris_storage::redb_engine::RedbEngine;
 use koris_storage::KvStore;
@@ -43,7 +43,7 @@ async fn legacy_node(dir: &Path) {
         .validate()
         .unwrap(),
     );
-    let raft = Raft::<TypeConfig>::new(1, config, GrpcNetworkFactory::new(empty_peers()), log, sm)
+    let raft = Raft::<TypeConfig>::new(1, config, PeerNetworkFactory::new(empty_peers()), log, sm)
         .await
         .unwrap();
     raft.initialize(BTreeMap::from([(1u64, BasicNode::new("http://127.0.0.1:1"))]))

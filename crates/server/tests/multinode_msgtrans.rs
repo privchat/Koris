@@ -1,4 +1,4 @@
-//! Three-node integration test exercising the real gRPC peer
+//! Three-node integration test exercising the real msgtrans peer
 //! transport. Each node runs in-process on its own ephemeral ports,
 //! and they discover each other via `--initial-cluster`-style
 //! configuration.
@@ -12,6 +12,12 @@ use tempfile::TempDir;
 use tokio::sync::RwLock;
 use tokio::time::sleep;
 
+use koris::server::cluster::ClusterService;
+use koris::server::kv::KvService;
+use koris::server::lease::LeaseService;
+use koris::server::maintenance::MaintenanceService;
+use koris::server::watch::WatchService;
+use koris::server::ServerState;
 use koris_proto::etcdserverpb as pb;
 use koris_proto::etcdserverpb::cluster_server::ClusterServer;
 use koris_proto::etcdserverpb::kv_client::KvClient;
@@ -19,17 +25,10 @@ use koris_proto::etcdserverpb::kv_server::KvServer;
 use koris_proto::etcdserverpb::lease_server::LeaseServer;
 use koris_proto::etcdserverpb::maintenance_server::MaintenanceServer;
 use koris_proto::etcdserverpb::watch_server::WatchServer;
-use koris_proto::koris_raft::raft_peer_server::RaftPeerServer;
-use koris_raft::wal_log_store::{wal_dir, WalLogOptions, WalLogStore};
-use koris_raft::network::{GrpcNetworkFactory, RaftPeerService};
+use koris_raft::network::{PeerNetworkFactory, RaftPeerService};
 use koris_raft::types::{NodeId, TypeConfig};
+use koris_raft::wal_log_store::{wal_dir, WalLogOptions, WalLogStore};
 use koris_raft::FastetcdStateMachine;
-use koris::server::cluster::ClusterService;
-use koris::server::kv::KvService;
-use koris::server::lease::LeaseService;
-use koris::server::maintenance::MaintenanceService;
-use koris::server::watch::WatchService;
-use koris::server::ServerState;
 use koris_storage::mvcc::MvccStore;
 use koris_storage::redb_engine::RedbEngine;
 
@@ -50,7 +49,9 @@ async fn start_node(
     let path = dir.path().join("data.redb");
     let engine: Arc<dyn koris_storage::KvStore> = Arc::new(RedbEngine::open(&path).unwrap());
     let mvcc = MvccStore::open(engine.clone()).await.unwrap();
-    let sm = FastetcdStateMachine::open(mvcc, dir.path().join("snapshots")).await.unwrap();
+    let sm = FastetcdStateMachine::open(mvcc, dir.path().join("snapshots"))
+        .await
+        .unwrap();
     // The raft log in a WAL, as the server runs it (#85).
     let log = WalLogStore::open(&wal_dir(dir.path()), engine, WalLogOptions::default())
         .await
@@ -80,12 +81,13 @@ async fn start_node(
     peers.remove(&id);
     let peers = Arc::new(RwLock::new(peers.into_iter().collect()));
 
-    let factory = GrpcNetworkFactory::new(peers.clone());
+    let factory = PeerNetworkFactory::with_config(peers.clone(), koris_raft::PeerConfig::local(id));
     let raft = Raft::<TypeConfig>::new(id, config, factory, log, sm.clone())
         .await
         .unwrap();
 
-    let forwarder = koris_raft::WriteForwarder::new(peers.clone());
+    let forwarder =
+        koris_raft::WriteForwarder::with_config(peers.clone(), koris_raft::PeerConfig::local(id));
     let state = Arc::new(ServerState::new(raft.clone(), sm, 7, id, forwarder));
     let kv = KvService::new(state.clone());
     let test_dir: koris::server::cluster::MemberDirectory =
@@ -110,11 +112,8 @@ async fn start_node(
 
     // Listen on the URL the peers were told about.
     let peer_url = &members[&id];
-    let peer_addr: std::net::SocketAddr = peer_url
-        .strip_prefix("http://")
-        .unwrap()
-        .parse()
-        .unwrap();
+    let peer_addr: std::net::SocketAddr =
+        peer_url.strip_prefix("http://").unwrap().parse().unwrap();
     let reserved = RESERVED
         .lock()
         .unwrap()
@@ -123,12 +122,10 @@ async fn start_node(
     reserved.set_nonblocking(true).unwrap();
     let peer_listener = tokio::net::TcpListener::from_std(reserved).unwrap();
     let peer_addr_bound = peer_listener.local_addr().unwrap();
-    let peer_incoming = tokio_stream::wrappers::TcpListenerStream::new(peer_listener);
+    let rpc_addr = peer_listener.local_addr().unwrap();
+    drop(peer_listener);
     tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .add_service(RaftPeerServer::new(peer_service)
-                .max_decoding_message_size(koris_raft::network::PEER_MAX_DECODE_BYTES))
-            .serve_with_incoming(peer_incoming)
+        koris_raft::serve_peer(rpc_addr, koris_raft::PeerConfig::local(id), peer_service)
             .await
             .unwrap();
     });
@@ -177,7 +174,7 @@ async fn pick_free_port() -> u16 {
 }
 
 #[tokio::test]
-async fn three_node_cluster_replicates_via_grpc_transport() {
+async fn three_node_cluster_replicates_via_msgtrans_transport() {
     // Allocate peer ports up front so members[] is consistent.
     let p1 = pick_free_port().await;
     let p2 = pick_free_port().await;
@@ -269,7 +266,12 @@ async fn three_node_cluster_replicates_via_grpc_transport() {
             }
             sleep(Duration::from_millis(100)).await;
         };
-        assert_eq!(r.kvs.len(), 1, "node {} did not see the value", n.client_endpoint);
+        assert_eq!(
+            r.kvs.len(),
+            1,
+            "node {} did not see the value",
+            n.client_endpoint
+        );
         assert_eq!(r.kvs[0].value, b"replicated-value");
     }
 
@@ -402,7 +404,11 @@ async fn membership_changes_forward_from_a_follower() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let m = by_id(leader_id).raft.metrics().borrow().clone();
-        if m.membership_config.membership().nodes().any(|(id, _)| *id == new_id) {
+        if m.membership_config
+            .membership()
+            .nodes()
+            .any(|(id, _)| *id == new_id)
+        {
             break;
         }
         if tokio::time::Instant::now() > deadline {
@@ -450,14 +456,21 @@ async fn wait_for_value(n: &Node, key: &[u8], value: &[u8], what: &str) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         let r = kv
-            .range(pb::RangeRequest { key: key.to_vec(), serializable: true, ..Default::default() })
+            .range(pb::RangeRequest {
+                key: key.to_vec(),
+                serializable: true,
+                ..Default::default()
+            })
             .await
             .unwrap()
             .into_inner();
         if r.kvs.first().map(|kv| kv.value.as_slice()) == Some(value) {
             return;
         }
-        assert!(tokio::time::Instant::now() < deadline, "{what}: never served");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{what}: never served"
+        );
         sleep(Duration::from_millis(100)).await;
     }
 }
@@ -471,7 +484,10 @@ async fn wait_for_leader(n: &Node, not: NodeId) -> NodeId {
                 return l;
             }
         }
-        assert!(tokio::time::Instant::now() < deadline, "no new leader in 20 s");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no new leader in 20 s"
+        );
         sleep(Duration::from_millis(100)).await;
     }
 }
@@ -501,8 +517,10 @@ async fn a_member_added_through_one_leader_is_replicated_to_by_the_next() {
         start_node(3, &members),
     );
     sleep(Duration::from_millis(150)).await;
-    let all: BTreeMap<NodeId, openraft::BasicNode> =
-        members.iter().map(|(id, url)| (*id, openraft::BasicNode::new(url.clone()))).collect();
+    let all: BTreeMap<NodeId, openraft::BasicNode> = members
+        .iter()
+        .map(|(id, url)| (*id, openraft::BasicNode::new(url.clone())))
+        .collect();
     n1.raft.initialize(all).await.unwrap();
     let first = wait_for_leader(&n1, 0).await;
     let by_id = |id: NodeId| match id {
@@ -521,9 +539,14 @@ async fn a_member_added_through_one_leader_is_replicated_to_by_the_next() {
 
     // MemberAdd a learner on the leader, then start it, as etcd's order is.
     let url4 = format!("http://127.0.0.1:{p4}");
-    let mut cluster = ClusterClient::connect(leader.client_endpoint.clone()).await.unwrap();
+    let mut cluster = ClusterClient::connect(leader.client_endpoint.clone())
+        .await
+        .unwrap();
     let added = cluster
-        .member_add(pb::MemberAddRequest { peer_ur_ls: vec![url4.clone()], is_learner: true })
+        .member_add(pb::MemberAddRequest {
+            peer_ur_ls: vec![url4.clone()],
+            is_learner: true,
+        })
         .await
         .expect("MemberAdd on the leader")
         .into_inner();
@@ -532,18 +555,34 @@ async fn a_member_added_through_one_leader_is_replicated_to_by_the_next() {
     members4.insert(id4, url4.clone());
     let n4 = start_node(id4, &members4).await;
 
-    let mut kv = KvClient::connect(leader.client_endpoint.clone()).await.unwrap();
-    kv.put(pb::PutRequest { key: b"k".to_vec(), value: b"first".to_vec(), ..Default::default() })
+    let mut kv = KvClient::connect(leader.client_endpoint.clone())
         .await
         .unwrap();
-    wait_for_value(&n4, b"k", b"first", "the first leader's write on the new member").await;
+    kv.put(pb::PutRequest {
+        key: b"k".to_vec(),
+        value: b"first".to_vec(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    wait_for_value(
+        &n4,
+        b"k",
+        b"first",
+        "the first leader's write on the new member",
+    )
+    .await;
 
     // Every original member routes to it and lists it, the two that did
     // not serve the MemberAdd included.
     for n in [&n1, &n2, &n3] {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while n.peers.read().await.get(&id4) != Some(&url4) {
-            assert!(tokio::time::Instant::now() < deadline, "{}: no route to {id4:x}", n.client_endpoint);
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{}: no route to {id4:x}",
+                n.client_endpoint
+            );
             sleep(Duration::from_millis(50)).await;
         }
         let list = ClusterClient::connect(n.client_endpoint.clone())
@@ -553,55 +592,111 @@ async fn a_member_added_through_one_leader_is_replicated_to_by_the_next() {
             .await
             .unwrap()
             .into_inner();
-        let row = list.members.iter().find(|m| m.id == id4).expect("MemberList has the new member");
+        let row = list
+            .members
+            .iter()
+            .find(|m| m.id == id4)
+            .expect("MemberList has the new member");
         assert_eq!(row.peer_ur_ls, vec![url4.clone()]);
         assert!(row.is_learner);
     }
 
     // The first leader stops; another original voter leads.
     leader.raft.shutdown().await.unwrap();
-    let others: Vec<&Node> = [&n1, &n2, &n3].into_iter().filter(|n| !std::ptr::eq(*n, leader)).collect();
+    let others: Vec<&Node> = [&n1, &n2, &n3]
+        .into_iter()
+        .filter(|n| !std::ptr::eq(*n, leader))
+        .collect();
     let second = wait_for_leader(others[0], first).await;
     assert_ne!(second, id4, "the learner does not lead");
     let next = by_id(second);
-    let mut kv = KvClient::connect(next.client_endpoint.clone()).await.unwrap();
-    kv.put(pb::PutRequest { key: b"k".to_vec(), value: b"second".to_vec(), ..Default::default() })
+    let mut kv = KvClient::connect(next.client_endpoint.clone())
         .await
-        .expect("put on the second leader");
-    wait_for_value(&n4, b"k", b"second", "the second leader's write on the new member").await;
+        .unwrap();
+    kv.put(pb::PutRequest {
+        key: b"k".to_vec(),
+        value: b"second".to_vec(),
+        ..Default::default()
+    })
+    .await
+    .expect("put on the second leader");
+    wait_for_value(
+        &n4,
+        b"k",
+        b"second",
+        "the second leader's write on the new member",
+    )
+    .await;
 
     // MemberUpdate through the follower: the leader's membership moves.
-    let follower = others.iter().copied().find(|n| !std::ptr::eq(*n, next)).unwrap();
-    let mut fc = ClusterClient::connect(follower.client_endpoint.clone()).await.unwrap();
-    let nowhere = "http://127.0.0.1:1".to_string();
-    fc.member_update(pb::MemberUpdateRequest { id: id4, peer_ur_ls: vec![nowhere.clone()] })
+    let follower = others
+        .iter()
+        .copied()
+        .find(|n| !std::ptr::eq(*n, next))
+        .unwrap();
+    let mut fc = ClusterClient::connect(follower.client_endpoint.clone())
         .await
-        .expect("MemberUpdate through a follower");
+        .unwrap();
+    let nowhere = "http://127.0.0.1:1".to_string();
+    fc.member_update(pb::MemberUpdateRequest {
+        id: id4,
+        peer_ur_ls: vec![nowhere.clone()],
+    })
+    .await
+    .expect("MemberUpdate through a follower");
     let addr_on = |n: &Node| {
-        n.raft.metrics().borrow().membership_config.membership().get_node(&id4).map(|b| b.addr.clone())
+        n.raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .get_node(&id4)
+            .map(|b| b.addr.clone())
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while addr_on(next) != Some(nowhere.clone()) {
-        assert!(tokio::time::Instant::now() < deadline, "the leader's membership did not move");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the leader's membership did not move"
+        );
         sleep(Duration::from_millis(50)).await;
     }
     // And back: the leader dials the new address, and replicates again.
-    fc.member_update(pb::MemberUpdateRequest { id: id4, peer_ur_ls: vec![url4.clone()] })
-        .await
-        .expect("MemberUpdate back");
-    kv.put(pb::PutRequest { key: b"k".to_vec(), value: b"third".to_vec(), ..Default::default() })
-        .await
-        .unwrap();
-    wait_for_value(&n4, b"k", b"third", "a write after MemberUpdate moved it back").await;
+    fc.member_update(pb::MemberUpdateRequest {
+        id: id4,
+        peer_ur_ls: vec![url4.clone()],
+    })
+    .await
+    .expect("MemberUpdate back");
+    kv.put(pb::PutRequest {
+        key: b"k".to_vec(),
+        value: b"third".to_vec(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    wait_for_value(
+        &n4,
+        b"k",
+        b"third",
+        "a write after MemberUpdate moved it back",
+    )
+    .await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while follower.peers.read().await.get(&id4) != Some(&url4) {
-        assert!(tokio::time::Instant::now() < deadline, "the follower's route did not move back");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the follower's route did not move back"
+        );
         sleep(Duration::from_millis(50)).await;
     }
 
     // A member that is not in the membership is NotFound, as in etcd.
     let err = fc
-        .member_update(pb::MemberUpdateRequest { id: 0x1234, peer_ur_ls: vec![nowhere] })
+        .member_update(pb::MemberUpdateRequest {
+            id: 0x1234,
+            peer_ur_ls: vec![nowhere],
+        })
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::NotFound);
@@ -737,7 +832,11 @@ async fn rmw_cas_loop_has_no_spurious_conflicts() {
             }
             i += 1;
         }
-        let role = if target == leader_id { "leader" } else { "follower" };
+        let role = if target == leader_id {
+            "leader"
+        } else {
+            "follower"
+        };
         assert_eq!(
             ok, iters,
             "{role} ({endpoint}): {ok}/{iters} CAS succeeded — spurious conflicts (#10)"
@@ -745,7 +844,6 @@ async fn rmw_cas_loop_has_no_spurious_conflicts() {
     }
     let _ = (&n1, &n2, &n3);
 }
-
 
 /// Deterministic guard for the #10 barrier: a node that cannot confirm
 /// leadership must not serve a default (linearizable) read from local
@@ -786,7 +884,10 @@ async fn linearizable_read_without_a_leader_fails_instead_of_serving_stale() {
             ..Default::default()
         })
         .await;
-    assert!(serial.is_ok(), "serializable read should still serve local state");
+    assert!(
+        serial.is_ok(),
+        "serializable read should still serve local state"
+    );
 
     // Linearizable (default): must fail rather than return stale/empty
     // local state, because leadership can't be confirmed.
@@ -867,7 +968,9 @@ async fn a_put_names_a_lease_through_any_member() {
                     ..Default::default()
                 })
                 .await
-                .unwrap_or_else(|e| panic!("lease {id} refused via {}: {e:?}", via.client_endpoint));
+                .unwrap_or_else(|e| {
+                    panic!("lease {id} refused via {}: {e:?}", via.client_endpoint)
+                });
         }
     }
 
@@ -883,7 +986,12 @@ async fn a_put_names_a_lease_through_any_member() {
             })
             .await
             .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::NotFound, "via {}: {err:?}", via.client_endpoint);
+        assert_eq!(
+            err.code(),
+            tonic::Code::NotFound,
+            "via {}: {err:?}",
+            via.client_endpoint
+        );
         assert_eq!(err.message(), "etcdserver: requested lease not found");
     }
 }
@@ -956,7 +1064,11 @@ async fn list_revision_matches_contents_and_watch_continues_it() {
             while i < 60 {
                 let key = format!("cm/w{w}-{i}").into_bytes();
                 match kv
-                    .put(pb::PutRequest { key, value: b"v".to_vec(), ..Default::default() })
+                    .put(pb::PutRequest {
+                        key,
+                        value: b"v".to_vec(),
+                        ..Default::default()
+                    })
                     .await
                 {
                     Ok(_) => i += 1,
@@ -1016,12 +1128,19 @@ async fn list_revision_matches_contents_and_watch_continues_it() {
     // Every key's real create revision, read back linearizably.
     let mut kv = KvClient::connect(endpoints[0].clone()).await.unwrap();
     let final_list = kv
-        .range(pb::RangeRequest { key: b"cm/".to_vec(), range_end: b"cm0".to_vec(), ..Default::default() })
+        .range(pb::RangeRequest {
+            key: b"cm/".to_vec(),
+            range_end: b"cm0".to_vec(),
+            ..Default::default()
+        })
         .await
         .unwrap()
         .into_inner();
-    let created: Vec<(Vec<u8>, i64)> =
-        final_list.kvs.into_iter().map(|kv| (kv.key, kv.create_revision)).collect();
+    let created: Vec<(Vec<u8>, i64)> = final_list
+        .kvs
+        .into_iter()
+        .map(|kv| (kv.key, kv.create_revision))
+        .collect();
     assert_eq!(created.len(), 240);
     let all_keys: BTreeSet<Vec<u8>> = created.iter().map(|(k, _)| k.clone()).collect();
 
@@ -1034,8 +1153,11 @@ async fn list_revision_matches_contents_and_watch_continues_it() {
     }
     let mut bad = Vec::new();
     for (r, rev, got) in &lists {
-        let want: BTreeSet<Vec<u8>> =
-            created.iter().filter(|(_, c)| c <= rev).map(|(k, _)| k.clone()).collect();
+        let want: BTreeSet<Vec<u8>> = created
+            .iter()
+            .filter(|(_, c)| c <= rev)
+            .map(|(k, _)| k.clone())
+            .collect();
         if *got != want {
             bad.push(format!(
                 "{} rv={rev}: missing {}, future {}",
@@ -1074,7 +1196,11 @@ async fn list_revision_matches_contents_and_watch_continues_it() {
             })
             .await
             .unwrap();
-            let mut stream = watch.watch(ReceiverStream::new(rx)).await.unwrap().into_inner();
+            let mut stream = watch
+                .watch(ReceiverStream::new(rx))
+                .await
+                .unwrap()
+                .into_inner();
             let mut seen: BTreeSet<Vec<u8>> = listed.clone();
             let mut events = 0;
             while events < expected {
@@ -1088,11 +1214,19 @@ async fn list_revision_matches_contents_and_watch_continues_it() {
                 assert!(!resp.canceled, "watch canceled: {}", resp.cancel_reason);
                 for ev in resp.events {
                     let key = ev.kv.unwrap().key;
-                    assert!(seen.insert(key.clone()), "key {key:?} both listed and watched");
+                    assert!(
+                        seen.insert(key.clone()),
+                        "key {key:?} both listed and watched"
+                    );
                     events += 1;
                 }
             }
-            assert_eq!(seen, all_keys, "LIST at {rev} + WATCH from {} miss keys", rev + 1);
+            assert_eq!(
+                seen,
+                all_keys,
+                "LIST at {rev} + WATCH from {} miss keys",
+                rev + 1
+            );
             drop(tx);
         }
     }
@@ -1130,11 +1264,17 @@ async fn a_refused_request_stops_no_member() {
         if let Some(l) = n1.raft.metrics().borrow().current_leader {
             break l;
         }
-        assert!(tokio::time::Instant::now() < deadline, "no leader elected in 10s");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no leader elected in 10s"
+        );
         sleep(Duration::from_millis(100)).await;
     };
     let leader = nodes[leader_id as usize - 1];
-    let follower = nodes.into_iter().find(|n| n.raft.metrics().borrow().id != leader_id).unwrap();
+    let follower = nodes
+        .into_iter()
+        .find(|n| n.raft.metrics().borrow().id != leader_id)
+        .unwrap();
 
     let put = |key: &str, ignore_value: bool| pb::PutRequest {
         key: key.as_bytes().to_vec(),
@@ -1142,14 +1282,19 @@ async fn a_refused_request_stops_no_member() {
         ignore_value,
         ..Default::default()
     };
-    let mut via_leader = KvClient::connect(leader.client_endpoint.clone()).await.unwrap();
+    let mut via_leader = KvClient::connect(leader.client_endpoint.clone())
+        .await
+        .unwrap();
     via_leader.put(put("there", false)).await.unwrap();
 
     for n in [leader, follower] {
         let mut kv = KvClient::connect(n.client_endpoint.clone()).await.unwrap();
         // Refused by the leader before proposing.
         let s = kv.put(put("missing", true)).await.unwrap_err();
-        assert_eq!((s.code(), s.message()), (tonic::Code::InvalidArgument, "etcdserver: key not found"));
+        assert_eq!(
+            (s.code(), s.message()),
+            (tonic::Code::InvalidArgument, "etcdserver: key not found")
+        );
         // Proposed and refused by every member's state machine: the key
         // exists when the leader checks, and the txn deletes it first.
         let s = kv
@@ -1162,15 +1307,23 @@ async fn a_refused_request_stops_no_member() {
                             ..Default::default()
                         })),
                     },
-                    pb::RequestOp { request: Some(Op::RequestPut(put("there", true))) },
+                    pb::RequestOp {
+                        request: Some(Op::RequestPut(put("there", true))),
+                    },
                 ],
                 failure: vec![],
             })
             .await
             .unwrap_err();
-        assert_eq!((s.code(), s.message()), (tonic::Code::InvalidArgument, "etcdserver: key not found"));
+        assert_eq!(
+            (s.code(), s.message()),
+            (tonic::Code::InvalidArgument, "etcdserver: key not found")
+        );
         let s = kv
-            .compact(pb::CompactionRequest { revision: 999, physical: false })
+            .compact(pb::CompactionRequest {
+                revision: 999,
+                physical: false,
+            })
             .await
             .unwrap_err();
         assert_eq!(s.code(), tonic::Code::OutOfRange, "{s:?}");
@@ -1178,8 +1331,13 @@ async fn a_refused_request_stops_no_member() {
 
     // Every member still applies: a write through the follower reaches
     // all three, and each applied every log entry the leader has.
-    let mut via_follower = KvClient::connect(follower.client_endpoint.clone()).await.unwrap();
-    via_follower.put(put("after", false)).await.expect("the cluster still takes writes");
+    let mut via_follower = KvClient::connect(follower.client_endpoint.clone())
+        .await
+        .unwrap();
+    via_follower
+        .put(put("after", false))
+        .await
+        .expect("the cluster still takes writes");
     let last = leader.raft.metrics().borrow().last_log_index.unwrap();
     for n in nodes {
         let mut kv = KvClient::connect(n.client_endpoint.clone()).await.unwrap();
@@ -1187,7 +1345,11 @@ async fn a_refused_request_stops_no_member() {
         loop {
             let applied = n.raft.metrics().borrow().last_applied.map(|l| l.index);
             let r = kv
-                .range(pb::RangeRequest { key: b"after".to_vec(), serializable: true, ..Default::default() })
+                .range(pb::RangeRequest {
+                    key: b"after".to_vec(),
+                    serializable: true,
+                    ..Default::default()
+                })
                 .await
                 .unwrap()
                 .into_inner();
@@ -1202,11 +1364,20 @@ async fn a_refused_request_stops_no_member() {
             sleep(Duration::from_millis(100)).await;
         }
         let r = kv
-            .range(pb::RangeRequest { key: b"there".to_vec(), serializable: true, ..Default::default() })
+            .range(pb::RangeRequest {
+                key: b"there".to_vec(),
+                serializable: true,
+                ..Default::default()
+            })
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(r.kvs.len(), 1, "the refused txn's delete was applied on {}", n.client_endpoint);
+        assert_eq!(
+            r.kvs.len(),
+            1,
+            "the refused txn's delete was applied on {}",
+            n.client_endpoint
+        );
     }
 }
 
@@ -1240,7 +1411,10 @@ async fn put_versions_switch_on_every_member_and_survive_compaction() {
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while !nodes.iter().all(|n| n.state.sm.mvcc().has_put_versions()) {
-        assert!(tokio::time::Instant::now() < deadline, "PutVersions never applied on every member");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "PutVersions never applied on every member"
+        );
         sleep(Duration::from_millis(100)).await;
     }
 
@@ -1249,25 +1423,46 @@ async fn put_versions_switch_on_every_member_and_survive_compaction() {
     let mut revs = Vec::new();
     for v in ["1", "2", "3"] {
         let r = kv
-            .put(pb::PutRequest { key: b"k".to_vec(), value: v.into(), ..Default::default() })
+            .put(pb::PutRequest {
+                key: b"k".to_vec(),
+                value: v.into(),
+                ..Default::default()
+            })
             .await
             .unwrap()
             .into_inner();
         revs.push(r.header.unwrap().revision);
     }
-    kv.compact(pb::CompactionRequest { revision: revs[1], physical: true }).await.unwrap();
-    kv.put(pb::PutRequest { key: b"k".to_vec(), value: b"4".to_vec(), ..Default::default() })
-        .await
-        .unwrap();
+    kv.compact(pb::CompactionRequest {
+        revision: revs[1],
+        physical: true,
+    })
+    .await
+    .unwrap();
+    kv.put(pb::PutRequest {
+        key: b"k".to_vec(),
+        value: b"4".to_vec(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
     for n in nodes {
         wait_for_value(n, b"k", b"4", "the put after the compaction").await;
         let mut c = KvClient::connect(n.client_endpoint.clone()).await.unwrap();
         let r = c
-            .range(pb::RangeRequest { key: b"k".to_vec(), serializable: true, ..Default::default() })
+            .range(pb::RangeRequest {
+                key: b"k".to_vec(),
+                serializable: true,
+                ..Default::default()
+            })
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(r.kvs[0].version, 4, "member at {}: {:?}", n.client_endpoint, r.kvs[0]);
+        assert_eq!(
+            r.kvs[0].version, 4,
+            "member at {}: {:?}",
+            n.client_endpoint, r.kvs[0]
+        );
     }
 }
 
@@ -1288,7 +1483,11 @@ async fn voter_adds_and_removes_through_followers_in_quick_succession() {
     members.insert(1, format!("http://127.0.0.1:{p1}"));
     members.insert(2, format!("http://127.0.0.1:{p2}"));
     members.insert(3, format!("http://127.0.0.1:{p3}"));
-    let (n1, n2, n3) = tokio::join!(start_node(1, &members), start_node(2, &members), start_node(3, &members));
+    let (n1, n2, n3) = tokio::join!(
+        start_node(1, &members),
+        start_node(2, &members),
+        start_node(3, &members)
+    );
     sleep(Duration::from_millis(150)).await;
     let mut all: BTreeMap<NodeId, openraft::BasicNode> = BTreeMap::new();
     for (id, url) in &members {
@@ -1313,27 +1512,61 @@ async fn voter_adds_and_removes_through_followers_in_quick_succession() {
     let followers: Vec<NodeId> = (1..=3u64).filter(|id| *id != leader_id).collect();
     let mut clients = Vec::new();
     for f in &followers {
-        clients.push(ClusterClient::connect(by_id(*f).client_endpoint.clone()).await.unwrap());
+        clients.push(
+            ClusterClient::connect(by_id(*f).client_endpoint.clone())
+                .await
+                .unwrap(),
+        );
     }
 
     for round in 0..4usize {
         let (a, b) = (round % 2, (round + 1) % 2);
         let url = format!("http://127.0.0.1:{}", 59000 + round);
         let added = clients[a]
-            .member_add(pb::MemberAddRequest { peer_ur_ls: vec![url.clone()], is_learner: false })
+            .member_add(pb::MemberAddRequest {
+                peer_ur_ls: vec![url.clone()],
+                is_learner: false,
+            })
             .await
-            .unwrap_or_else(|e| panic!("round {round}: voter MemberAdd through member {}: {e}", followers[a]))
+            .unwrap_or_else(|e| {
+                panic!(
+                    "round {round}: voter MemberAdd through member {}: {e}",
+                    followers[a]
+                )
+            })
             .into_inner();
         let id = added.member.unwrap().id;
-        let voters: Vec<NodeId> =
-            by_id(leader_id).raft.metrics().borrow().membership_config.voter_ids().collect();
-        assert!(voters.contains(&id), "round {round}: {id} is not a voter on the leader: {voters:?}");
+        let voters: Vec<NodeId> = by_id(leader_id)
+            .raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .voter_ids()
+            .collect();
+        assert!(
+            voters.contains(&id),
+            "round {round}: {id} is not a voter on the leader: {voters:?}"
+        );
         clients[b]
             .member_remove(pb::MemberRemoveRequest { id })
             .await
-            .unwrap_or_else(|e| panic!("round {round}: MemberRemove through member {}: {e}", followers[b]));
+            .unwrap_or_else(|e| {
+                panic!(
+                    "round {round}: MemberRemove through member {}: {e}",
+                    followers[b]
+                )
+            });
     }
-    let voters: std::collections::BTreeSet<NodeId> =
-        by_id(leader_id).raft.metrics().borrow().membership_config.voter_ids().collect();
-    assert_eq!(voters, (1..=3u64).collect(), "the original voters, and only them");
+    let voters: std::collections::BTreeSet<NodeId> = by_id(leader_id)
+        .raft
+        .metrics()
+        .borrow()
+        .membership_config
+        .voter_ids()
+        .collect();
+    assert_eq!(
+        voters,
+        (1..=3u64).collect(),
+        "the original voters, and only them"
+    );
 }

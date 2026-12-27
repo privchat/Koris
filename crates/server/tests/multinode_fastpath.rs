@@ -3,7 +3,7 @@
 //! `ConfirmLeader` peer RPC) instead of queueing in openraft's RaftCore,
 //! and concurrent writes are proposed as batched log entries.
 //!
-//! Real members over the gRPC peer transport, wired as `main.rs` wires
+//! Real members over the msgtrans peer transport, wired as `main.rs` wires
 //! them. Writers go through the leader and through a follower (which
 //! forwards); readers make linearizable Ranges on both. Every read must
 //! see every write acknowledged before it began. With a member older
@@ -18,15 +18,13 @@ use openraft::{Config, Raft};
 use tempfile::TempDir;
 use tokio::sync::RwLock;
 use tokio::time::{sleep, Instant};
-use tonic::{Request, Response, Status};
+use tonic::{Request, Status};
 
 use koris_proto::etcdserverpb as pb;
 use koris_proto::etcdserverpb::kv_client::KvClient;
 use koris_proto::etcdserverpb::kv_server::KvServer;
-use koris_proto::koris_raft as rpb;
-use koris_proto::koris_raft::raft_peer_server::{RaftPeer, RaftPeerServer};
 use koris_raft::wal_log_store::{wal_dir, WalLogOptions, WalLogStore};
-use koris_raft::network::{GrpcNetworkFactory, PeerEndpoints, RaftPeerService};
+use koris_raft::network::{PeerNetworkFactory, PeerEndpoints, RaftPeerService};
 use koris_raft::types::{NodeId, TypeConfig};
 use koris_raft::FastetcdStateMachine;
 use koris_proto::etcdserverpb::lease_client::LeaseClient;
@@ -69,46 +67,47 @@ struct Peer {
     older: bool,
 }
 
-type R = Result<Response<rpb::RaftPayload>, Status>;
+use koris_raft::peer::{RaftPeer,PeerError};
+type R = Result<Vec<u8>, PeerError>;
 
 #[tonic::async_trait]
 impl RaftPeer for Peer {
-    async fn append_entries(&self, r: Request<rpb::RaftPayload>) -> R {
+    async fn append_entries(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         self.inner.append_entries(r).await
     }
-    async fn vote(&self, r: Request<rpb::RaftPayload>) -> R {
+    async fn vote(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         self.inner.vote(r).await
     }
-    async fn install_snapshot(&self, r: Request<rpb::RaftPayload>) -> R {
+    async fn install_snapshot(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         self.inner.install_snapshot(r).await
     }
-    async fn forward_write(&self, r: Request<rpb::RaftPayload>) -> R {
+    async fn forward_write(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         self.inner.forward_write(r).await
     }
-    async fn forward_membership(&self, r: Request<rpb::RaftPayload>) -> R {
+    async fn forward_membership(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         self.inner.forward_membership(r).await
     }
-    async fn forward_read(&self, r: Request<rpb::RaftPayload>) -> R {
+    async fn forward_read(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         self.inner.forward_read(r).await
     }
-    async fn auth_sync(&self, r: Request<rpb::RaftPayload>) -> R {
+    async fn auth_sync(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         self.inner.auth_sync(r).await
     }
-    async fn confirm_leader(&self, r: Request<rpb::RaftPayload>) -> R {
+    async fn confirm_leader(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         if self.older {
-            return Err(Status::unimplemented("ConfirmLeader"));
+            return Err(PeerError::unimplemented("ConfirmLeader"));
         }
         self.inner.confirm_leader(r).await
     }
-    async fn lease_time_to_live(&self, r: Request<rpb::RaftPayload>) -> R {
+    async fn lease_time_to_live(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         if self.older {
-            return Err(Status::unimplemented("LeaseTimeToLive"));
+            return Err(PeerError::unimplemented("LeaseTimeToLive"));
         }
         self.inner.lease_time_to_live(r).await
     }
-    async fn transfer_leader(&self, r: Request<rpb::RaftPayload>) -> R {
+    async fn transfer_leader(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         if self.older {
-            return Err(Status::unimplemented("TransferLeader"));
+            return Err(PeerError::unimplemented("TransferLeader"));
         }
         self.inner.transfer_leader(r).await
     }
@@ -155,13 +154,13 @@ async fn start_node_with(id: NodeId, older: bool, timing: Timing) -> Node {
     let raft = Raft::<TypeConfig>::new(
         id,
         config,
-        GrpcNetworkFactory::new(peers.clone()),
+        PeerNetworkFactory::with_config(peers.clone(),koris_raft::PeerConfig::local(id)),
         log,
         sm.clone(),
     )
     .await
     .unwrap();
-    let forwarder = koris_raft::WriteForwarder::new(peers.clone());
+    let forwarder = koris_raft::WriteForwarder::with_config(peers.clone(),koris_raft::PeerConfig::local(id));
     let state = Arc::new(
         ServerState::new(raft.clone(), sm, 7, id, forwarder)
             .with_peer_read_index_and_batching(progress.clone()),
@@ -174,15 +173,10 @@ async fn start_node_with(id: NodeId, older: bool, timing: Timing) -> Node {
         .with_lessor(state.lessor.clone());
     let peer_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let peer_url = format!("http://{}", peer_listener.local_addr().unwrap());
-    let incoming = tokio_stream::wrappers::TcpListenerStream::new(peer_listener);
+    let rpc_addr=peer_listener.local_addr().unwrap(); drop(peer_listener);
     let peer = Peer { inner: peer_service, older };
     tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .add_service(
-                RaftPeerServer::new(peer)
-                    .max_decoding_message_size(koris_raft::network::PEER_MAX_DECODE_BYTES),
-            )
-            .serve_with_incoming(incoming)
+        koris_raft::serve_peer(rpc_addr,koris_raft::PeerConfig::local(id),peer)
             .await
             .unwrap();
     });

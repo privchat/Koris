@@ -3,7 +3,7 @@
 //! Auth changes used to commit to the local engine only, and tokens were
 //! a node-local set, so on a multi-member cluster RBAC was enforced on
 //! some members and not others. These tests run real clusters over the
-//! gRPC peer transport and check that a change made on one member is
+//! msgtrans peer transport and check that a change made on one member is
 //! enforced on every member, that a token from one member is accepted
 //! by another, that a learner caught up by a raft snapshot gets the auth
 //! state, and the gate in front of it all: an unreachable or older
@@ -19,7 +19,7 @@ use tempfile::TempDir;
 use tokio::sync::RwLock;
 use tokio::time::{sleep, Instant};
 use tonic::metadata::MetadataValue;
-use tonic::{Code, Request, Response, Status};
+use tonic::{Code, Request, Status};
 
 use koris_proto::authpb;
 use koris_proto::etcdserverpb as pb;
@@ -30,10 +30,8 @@ use koris_proto::etcdserverpb::kv_server::KvServer;
 use koris_proto::fastetcd_admin as apb;
 use koris_proto::fastetcd_admin::fastetcd_admin_client::FastetcdAdminClient;
 use koris_proto::fastetcd_admin::fastetcd_admin_server::FastetcdAdminServer;
-use koris_proto::koris_raft as rpb;
-use koris_proto::koris_raft::raft_peer_server::{RaftPeer, RaftPeerServer};
 use koris_raft::kv_log_store::KvLogStore;
-use koris_raft::network::{GrpcNetworkFactory, PeerEndpoints, RaftPeerService};
+use koris_raft::network::{PeerNetworkFactory, PeerEndpoints, RaftPeerService};
 use koris_raft::types::{NodeId, TypeConfig};
 use koris_raft::FastetcdStateMachine;
 use koris::server::auth::{AuthInterceptor, AuthService};
@@ -60,40 +58,41 @@ struct Node {
 /// `AuthSync` (answers `Unimplemented`), everything else is real.
 struct OlderPeer(RaftPeerService);
 
-type R = Result<Response<rpb::RaftPayload>, Status>;
+use koris_raft::peer::{RaftPeer,PeerError};
+type R = Result<Vec<u8>, PeerError>;
 
 #[tonic::async_trait]
 impl RaftPeer for OlderPeer {
-    async fn append_entries(&self, r: Request<rpb::RaftPayload>) -> R {
+    async fn append_entries(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         self.0.append_entries(r).await
     }
-    async fn vote(&self, r: Request<rpb::RaftPayload>) -> R {
+    async fn vote(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         self.0.vote(r).await
     }
-    async fn install_snapshot(&self, r: Request<rpb::RaftPayload>) -> R {
+    async fn install_snapshot(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         self.0.install_snapshot(r).await
     }
-    async fn forward_write(&self, r: Request<rpb::RaftPayload>) -> R {
+    async fn forward_write(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         self.0.forward_write(r).await
     }
-    async fn forward_membership(&self, r: Request<rpb::RaftPayload>) -> R {
+    async fn forward_membership(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         self.0.forward_membership(r).await
     }
-    async fn forward_read(&self, r: Request<rpb::RaftPayload>) -> R {
+    async fn forward_read(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         self.0.forward_read(r).await
     }
-    async fn auth_sync(&self, _: Request<rpb::RaftPayload>) -> R {
-        Err(Status::unimplemented("AuthSync"))
+    async fn auth_sync(&self, _: koris_raft::peer::PeerRequest<'_>) -> R {
+        Err(PeerError::unimplemented("AuthSync"))
     }
     // Newer than replicated auth (#75), and older members lack it too.
-    async fn confirm_leader(&self, _: Request<rpb::RaftPayload>) -> R {
-        Err(Status::unimplemented("ConfirmLeader"))
+    async fn confirm_leader(&self, _: koris_raft::peer::PeerRequest<'_>) -> R {
+        Err(PeerError::unimplemented("ConfirmLeader"))
     }
-    async fn lease_time_to_live(&self, _: Request<rpb::RaftPayload>) -> R {
-        Err(Status::unimplemented("LeaseTimeToLive"))
+    async fn lease_time_to_live(&self, _: koris_raft::peer::PeerRequest<'_>) -> R {
+        Err(PeerError::unimplemented("LeaseTimeToLive"))
     }
-    async fn transfer_leader(&self, _: Request<rpb::RaftPayload>) -> R {
-        Err(Status::unimplemented("TransferLeader"))
+    async fn transfer_leader(&self, _: koris_raft::peer::PeerRequest<'_>) -> R {
+        Err(PeerError::unimplemented("TransferLeader"))
     }
 }
 
@@ -110,31 +109,31 @@ struct Opts {
 /// the one it gave last time; every other RPC is real.
 struct LaggingPeer {
     inner: RaftPeerService,
-    lag: std::sync::Mutex<(u32, Option<rpb::RaftPayload>)>,
+    lag: std::sync::Mutex<(u32, Option<Vec<u8>>)>,
 }
 
 #[tonic::async_trait]
 impl RaftPeer for LaggingPeer {
-    async fn append_entries(&self, r: Request<rpb::RaftPayload>) -> R {
+    async fn append_entries(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         self.inner.append_entries(r).await
     }
-    async fn vote(&self, r: Request<rpb::RaftPayload>) -> R {
+    async fn vote(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         self.inner.vote(r).await
     }
-    async fn install_snapshot(&self, r: Request<rpb::RaftPayload>) -> R {
+    async fn install_snapshot(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         self.inner.install_snapshot(r).await
     }
-    async fn forward_write(&self, r: Request<rpb::RaftPayload>) -> R {
+    async fn forward_write(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         self.inner.forward_write(r).await
     }
-    async fn forward_membership(&self, r: Request<rpb::RaftPayload>) -> R {
+    async fn forward_membership(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         self.inner.forward_membership(r).await
     }
-    async fn forward_read(&self, r: Request<rpb::RaftPayload>) -> R {
+    async fn forward_read(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         self.inner.forward_read(r).await
     }
-    async fn auth_sync(&self, r: Request<rpb::RaftPayload>) -> R {
-        let real = self.inner.auth_sync(r).await?.into_inner();
+    async fn auth_sync(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
+        let real = self.inner.auth_sync(r).await?;
         let mut lag = self.lag.lock().unwrap();
         let answer = match lag.1.clone() {
             Some(before) if lag.0 > 0 => {
@@ -146,15 +145,15 @@ impl RaftPeer for LaggingPeer {
                 real
             }
         };
-        Ok(Response::new(answer))
+        Ok(answer)
     }
-    async fn confirm_leader(&self, r: Request<rpb::RaftPayload>) -> R {
+    async fn confirm_leader(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         self.inner.confirm_leader(r).await
     }
-    async fn lease_time_to_live(&self, r: Request<rpb::RaftPayload>) -> R {
+    async fn lease_time_to_live(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         self.inner.lease_time_to_live(r).await
     }
-    async fn transfer_leader(&self, r: Request<rpb::RaftPayload>) -> R {
+    async fn transfer_leader(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         self.inner.transfer_leader(r).await
     }
 }
@@ -185,40 +184,31 @@ async fn start_node(id: NodeId, opts: Opts) -> Node {
     let raft = Raft::<TypeConfig>::new(
         id,
         config,
-        GrpcNetworkFactory::new(peers.clone()),
+        PeerNetworkFactory::with_config(peers.clone(),koris_raft::PeerConfig::local(id)),
         log,
         sm.clone(),
     )
     .await
     .unwrap();
-    let forwarder = koris_raft::WriteForwarder::new(peers.clone());
+    let forwarder = koris_raft::WriteForwarder::with_config(peers.clone(),koris_raft::PeerConfig::local(id));
     let state = Arc::new(ServerState::new(raft.clone(), sm, 7, id, forwarder));
 
     let peer_service = RaftPeerService::new(raft.clone(), state.sm.mvcc().clone());
     let peer_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let peer_url = format!("http://{}", peer_listener.local_addr().unwrap());
-    let incoming = tokio_stream::wrappers::TcpListenerStream::new(peer_listener);
+    let rpc_addr=peer_listener.local_addr().unwrap(); drop(peer_listener);
     tokio::spawn(async move {
         if opts.lag_auth_sync > 0 {
             let peer = LaggingPeer { inner: peer_service, lag: std::sync::Mutex::new((opts.lag_auth_sync, None)) };
-            tonic::transport::Server::builder()
-                .add_service(RaftPeerServer::new(peer)
-                .max_decoding_message_size(koris_raft::network::PEER_MAX_DECODE_BYTES))
-                .serve_with_incoming(incoming)
+            koris_raft::serve_peer(rpc_addr,koris_raft::PeerConfig::local(id),peer)
                 .await
                 .unwrap();
         } else if opts.older {
-            tonic::transport::Server::builder()
-                .add_service(RaftPeerServer::new(OlderPeer(peer_service))
-                .max_decoding_message_size(koris_raft::network::PEER_MAX_DECODE_BYTES))
-                .serve_with_incoming(incoming)
+            koris_raft::serve_peer(rpc_addr,koris_raft::PeerConfig::local(id),OlderPeer(peer_service))
                 .await
                 .unwrap();
         } else {
-            tonic::transport::Server::builder()
-                .add_service(RaftPeerServer::new(peer_service)
-                .max_decoding_message_size(koris_raft::network::PEER_MAX_DECODE_BYTES))
-                .serve_with_incoming(incoming)
+            koris_raft::serve_peer(rpc_addr,koris_raft::PeerConfig::local(id),peer_service)
                 .await
                 .unwrap();
         }

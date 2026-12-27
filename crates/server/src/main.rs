@@ -5,12 +5,12 @@ use std::sync::Arc;
 use clap::Parser;
 use openraft::{Config, Raft};
 use tokio::sync::RwLock;
-use tonic::transport::Server;
 
-use koris_proto::koris_raft::raft_peer_server::RaftPeerServer;
+
+
 use koris_raft::wal_log_store::WalLogStore;
-use koris_raft::network::{GrpcNetworkFactory, RaftPeerService};
-use koris::server::tls::{check_peer_url_schemes, Port, TlsFiles};
+use koris_raft::network::{PeerNetworkFactory, RaftPeerService};
+use koris::server::tls::{check_peer_url_schemes, TlsFiles};
 use koris_raft::types::{NodeId, TypeConfig};
 use koris_raft::FastetcdStateMachine;
 use koris::server::auth::{AuthInterceptor, AuthService};
@@ -159,7 +159,7 @@ struct Args {
     #[arg(long)]
     key_file: Option<PathBuf>,
 
-    /// Peer TLS certificate.
+    /// Peer TLS certificate. SAN must cover the peer address and CN must be member-<decimal ID>.
     #[arg(long)]
     peer_cert_file: Option<PathBuf>,
 
@@ -174,8 +174,7 @@ struct Args {
     #[arg(long)]
     peer_trusted_ca_file: Option<PathBuf>,
 
-    /// Refuse any caller on the peer port that does not present a
-    /// certificate signed by `--peer-trusted-ca-file`.
+    /// Required with peer TLS, along with a unique shared --initial-cluster-token.
     #[arg(
         long,
         default_value_t = false,
@@ -905,8 +904,7 @@ async fn main() -> anyhow::Result<()> {
         trusted_ca_file: args.peer_trusted_ca_file.clone(),
         client_cert_auth: args.peer_client_cert_auth,
     };
-    let peer_tls = peer_tls_files.server_config(Port::Peer)?;
-    let peer_dial_tls = peer_tls_files.peer_client_config()?;
+    let mut peer_config = peer_tls_files.peer_config(node_id,args.initial_cluster_token.as_deref().unwrap_or_default())?;
     {
         let mut urls: Vec<(&str, &str)> = Vec::new();
         urls.extend(args.listen_peer_urls.split(',').map(|u| ("--listen-peer-urls", u)));
@@ -914,9 +912,9 @@ async fn main() -> anyhow::Result<()> {
             urls.extend(a.split(',').map(|u| ("--initial-advertise-peer-urls", u)));
         }
         urls.extend(initial_cluster.values().map(|u| ("--initial-cluster", u.as_str())));
-        check_peer_url_schemes(peer_tls.is_some(), urls)?;
+        check_peer_url_schemes(peer_config.tls.is_some(), urls)?;
     }
-    match (client_tls.is_some(), peer_tls.is_some()) {
+    match (client_tls.is_some(), peer_config.tls.is_some()) {
         (_, true) => tracing::info!(
             client_tls = client_tls.is_some(),
             peer_client_cert_auth = args.peer_client_cert_auth,
@@ -1188,7 +1186,7 @@ async fn main() -> anyhow::Result<()> {
     // (empty `addr`), which is the root cause of #4: a follower that
     // needs to forward a client write has no address for the leader
     // in its raft membership. Since #211 the peer transport
-    // (`GrpcNetworkFactory`) dials this addr; the `peers` map below
+    // (`PeerNetworkFactory`) dials this addr; the `peers` map below
     // (seeded here, then kept to the applied membership by
     // `cluster::follow_membership`) routes forwarded requests.
     let own_peer_url = split_list(
@@ -1287,7 +1285,8 @@ async fn main() -> anyhow::Result<()> {
     let peer_dial = koris_raft::DialOptions::for_election_timeout(std::time::Duration::from_millis(
         args.election_timeout,
     ));
-    let factory = GrpcNetworkFactory::with_tls(peers.clone(), peer_dial_tls.clone()).with_dial(peer_dial);
+    if peer_config.tls.is_some() { peer_config.members=Some(peers.clone()); }
+    let factory = PeerNetworkFactory::with_config(peers.clone(), peer_config.clone()).with_dial(peer_dial);
     let raft = Raft::<TypeConfig>::new(node_id, config, factory, log, sm.clone()).await?;
     // For the clean stop at the end (#161).
     let (shutdown_raft, shutdown_applied) = (raft.clone(), sm.applied_index());
@@ -1320,7 +1319,7 @@ async fn main() -> anyhow::Result<()> {
     startup.phase("raft_start");
     koris::server::startup::log_raft_ready(raft.clone(), startup.started());
 
-    let forwarder = koris_raft::WriteForwarder::with_tls(peers.clone(), peer_dial_tls).with_dial(peer_dial);
+    let forwarder = koris_raft::WriteForwarder::with_config(peers.clone(), peer_config.clone()).with_dial(peer_dial);
 
     // Disk-space accounting (#14). A bounded data volume must never
     // reach ENOSPC: at that point the snapshot write fails, openraft
@@ -1559,30 +1558,19 @@ async fn main() -> anyhow::Result<()> {
     let client_listen = listen_addr(&client_listen_url)?;
     let peer_listen = listen_addr(&peer_listen_url)?;
 
-    // Bound here, not inside `serve`, so a start can say when it listens
-    // (#165); the same socket options `serve` sets (nodelay, no keepalive).
-    let peer_incoming = tonic::transport::server::TcpIncoming::new(peer_listen, true, None)
-        .map_err(|e| anyhow::anyhow!("listening on the peer port {peer_listen}: {e}"))?;
     if !client_listen.ip().is_loopback() {
         anyhow::ensure!(auth_state.is_enabled(), "enable authentication locally before remote access");
     }
     // Spawn the peer server on its own port, with the peer identity.
-    let tls_for_peer = peer_tls;
-    let peer_handle = {
-        tokio::spawn(async move {
-            tracing::info!(%peer_listen, "serving RaftPeer gRPC");
-            let mut builder = Server::builder();
-            if let Some(t) = tls_for_peer {
-                builder = builder.tls_config(t).expect("apply peer TLS config");
+    let mut peer_handle=tokio::spawn(koris_raft::serve_peer(peer_listen,peer_config,peer_service));
+    tokio::select! {
+        result=&mut peer_handle=>{result??;anyhow::bail!("peer transport stopped during startup");}
+        result=tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while tokio::net::TcpStream::connect(peer_listen).await.is_err(){
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            builder
-                .add_service(RaftPeerServer::new(peer_service)
-                .max_decoding_message_size(koris_raft::network::PEER_MAX_DECODE_BYTES))
-                .serve_with_incoming(peer_incoming)
-                .await
-        })
-    };
-
+        })=>result?,
+    }
     // Client services on the client port. Every non-Auth service is
     // wrapped by AuthInterceptor; Auth stays open so clients can
     // call Authenticate without a pre-existing token.
@@ -1651,7 +1639,7 @@ async fn main() -> anyhow::Result<()> {
     // a terminal. Either stops cleanly (#161).
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let outcome = tokio::select! {
-        r = peer_handle => r.map_err(anyhow::Error::from).and_then(|r| r.map_err(Into::into)),
+        r = &mut peer_handle => r.map_err(anyhow::Error::from).and_then(|r| r),
         r = client_handle => r.map_err(anyhow::Error::from).and_then(|r| r),
         _ = tokio::signal::ctrl_c() => {
             tracing::info!("SIGINT received, shutting down");
@@ -1687,6 +1675,7 @@ async fn main() -> anyhow::Result<()> {
         task.abort();
         let _ = task.await;
     }
+    if !peer_handle.is_finished() { peer_handle.abort(); let _=peer_handle.await; }
     stop_cleanly(&shutdown_raft, shutdown_applied, &peer_mvcc).await;
     outcome
 }

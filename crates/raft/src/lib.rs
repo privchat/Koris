@@ -23,6 +23,7 @@ pub mod leader_transfer;
 pub mod lessor;
 pub mod log_store;
 pub mod network;
+pub mod peer;
 pub mod precheck;
 pub mod proposer;
 pub mod read_index;
@@ -35,7 +36,7 @@ pub mod version_gate;
 pub mod wal_log_store;
 
 pub use network::{
-    auth_status, dial_peer, dial_peer_with, empty_peers, DialOptions, AuthSyncError, GrpcNetwork, GrpcNetworkFactory, PeerEndpoints, PeerTls,
+    auth_status, empty_peers, DialOptions, AuthSyncError, PeerNetwork, PeerNetworkFactory, PeerEndpoints,
     RaftPeerService, WriteForwarder,
 };
 
@@ -45,3 +46,5 @@ pub use snapshot_data::SnapshotFile;
 pub use snapshot_store::SnapshotStore;
 pub use state_machine::{FastetcdSnapshotBuilder, FastetcdStateMachine};
 pub use types::{FastetcdLogEntry, FastetcdLogResponse, ForwardedRead, NodeId, TypeConfig};
+
+pub use peer::{PeerConfig,serve_peer};

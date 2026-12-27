@@ -1,8 +1,6 @@
 //! Peer connections time out and notice a dead peer (fastetcd#168).
 //!
-//! tonic sets no connect timeout and no HTTP/2 keepalive by default, so
-//! a forwarded write or read to a peer that stopped answering waited for
-//! the OS's TCP timeout (minutes). Three peers that never answer: one
+//! The application deadline must beat the OS timeout. Test one peer
 //! that accepts the TCP connection and stays silent, one whose TLS
 //! handshake never completes, and one that answers, then goes silent
 //! with the connection still open (a host that lost power). Each call
@@ -12,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use koris_raft::{dial_peer_with, empty_peers, DialOptions, FastetcdLogEntry, WriteForwarder};
+use koris_raft::{empty_peers, DialOptions, FastetcdLogEntry, WriteForwarder};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
@@ -56,7 +54,11 @@ async fn a_forwarded_call_to_a_silent_peer_fails_in_seconds() {
         .await
         .expect("a forwarded write to a silent peer was still waiting after 30 s");
     assert!(res.is_err(), "a silent peer answered: {res:?}");
-    assert!(t.elapsed() < BOUND, "it took {:?} to give up on a silent peer", t.elapsed());
+    assert!(
+        t.elapsed() < BOUND,
+        "it took {:?} to give up on a silent peer",
+        t.elapsed()
+    );
 }
 
 #[tokio::test]
@@ -68,23 +70,37 @@ async fn a_tls_handshake_that_never_completes_times_out() {
     let key = rcgen::KeyPair::generate().unwrap();
     let ca = params.self_signed(&key).unwrap();
     koris::server::tls::ensure_provider();
-    let tls = tonic::transport::ClientTlsConfig::new()
-        .ca_certificate(tonic::transport::Certificate::from_pem(ca.pem()))
-        .domain_name("localhost");
+    let tls = koris_raft::PeerConfig {
+        node: 1,
+        tls: Some(Arc::new(koris_raft::peer::Credentials {
+            ca: ca.pem(),
+            cert: ca.pem(),
+            key: key.serialize_pem(),
+        })),
+        ..Default::default()
+    };
     let peers = empty_peers();
     peers.write().await.insert(2, format!("https://{addr}"));
-    let fwd = WriteForwarder::with_tls(peers, Some(tls)).with_dial(DIAL);
+    let fwd = WriteForwarder::with_config(peers, tls).with_dial(DIAL);
     let t = Instant::now();
     let res = tokio::time::timeout(Duration::from_secs(30), forward_put(&fwd))
         .await
         .expect("a TLS dial to a silent peer was still waiting after 30 s");
     assert!(res.is_err(), "a silent TLS peer answered: {res:?}");
-    assert!(t.elapsed() < BOUND, "it took {:?} to give up on a TLS handshake", t.elapsed());
+    assert!(
+        t.elapsed() < BOUND,
+        "it took {:?} to give up on a TLS handshake",
+        t.elapsed()
+    );
 }
 
 /// Copies `r` to `w` until `frozen`, then passes nothing and holds both
 /// open: a peer gone without a reset.
-async fn pump(mut r: tokio::net::tcp::OwnedReadHalf, mut w: tokio::net::tcp::OwnedWriteHalf, frozen: Arc<AtomicBool>) {
+async fn pump(
+    mut r: tokio::net::tcp::OwnedReadHalf,
+    mut w: tokio::net::tcp::OwnedWriteHalf,
+    frozen: Arc<AtomicBool>,
+) {
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         let n = match r.read(&mut buf).await {
@@ -121,30 +137,37 @@ async fn freezing_proxy(backend: std::net::SocketAddr, frozen: Arc<AtomicBool>) 
 
 #[tokio::test]
 async fn a_peer_that_goes_silent_on_an_open_connection_is_noticed() {
-    // A real gRPC server (grpc.health.v1) behind the proxy.
+    // A real msgtrans peer behind the proxy.
     let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend_addr = backend.local_addr().unwrap();
-    let (_reporter, health) = tonic_health::server::health_reporter();
-    tokio::spawn(
-        tonic::transport::Server::builder()
-            .add_service(health)
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(backend)),
-    );
+    struct Echo;
+    impl koris_raft::peer::RaftPeer for Echo {}
+    drop(backend);
+    tokio::spawn(koris_raft::serve_peer(
+        backend_addr,
+        koris_raft::PeerConfig::local(2),
+        Echo,
+    ));
     let frozen = Arc::new(AtomicBool::new(false));
     let proxy = freezing_proxy(backend_addr, frozen.clone()).await;
 
-    let chan = dial_peer_with(&format!("http://{proxy}"), &None, DIAL).await.unwrap();
-    let mut health = tonic_health::pb::health_client::HealthClient::new(chan);
-    let check = || tonic_health::pb::HealthCheckRequest { service: String::new() };
-    health.check(check()).await.expect("the peer answers before it goes silent");
+    let health =
+        koris_raft::peer::PeerClient::dial(&format!("http://{proxy}"), 2, &koris_raft::PeerConfig::local(1), DIAL)
+            .await
+            .unwrap();
+    health.ping().await.expect("the peer answers before it goes silent");
 
     frozen.store(true, Ordering::Relaxed);
     let t = Instant::now();
-    let res = tokio::time::timeout(Duration::from_secs(30), health.check(check()))
+    let res = tokio::time::timeout(Duration::from_secs(30), health.ping())
         .await
         .expect("a call on a connection whose peer went silent was still waiting after 30 s");
     assert!(res.is_err(), "a frozen peer answered: {res:?}");
-    assert!(t.elapsed() < BOUND, "it took {:?} to notice the peer went silent", t.elapsed());
+    assert!(
+        t.elapsed() < BOUND,
+        "it took {:?} to notice the peer went silent",
+        t.elapsed()
+    );
 }
 
 #[test]

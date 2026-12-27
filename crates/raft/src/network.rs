@@ -1,14 +1,8 @@
-//! Raft peer transport: gRPC `RaftNetworkFactory` + `RaftNetwork`
-//! implementation, plus the server-side `RaftPeerService`.
-//!
-//! Payloads are bincode-serialized openraft request/response structs
-//! wrapped in `fastetcd.raft.RaftPayload`. Channels are kept open
-//! across RPCs (one tonic `Channel` per peer).
-
+//! Persistent msgtrans Raft links and forwarding.
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use koris_proto::koris_raft as pb;
+use crate::peer::{Code, PeerClient, PeerConfig, PeerError, RaftPeer};
 use openraft::error::InstallSnapshotError;
 use openraft::error::NetworkError;
 use openraft::error::RPCError;
@@ -20,15 +14,13 @@ use openraft::raft::{
 };
 use openraft::Raft;
 use tokio::sync::RwLock;
-use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
-use tonic::{Request, Response, Status};
 
 use crate::types::{NodeId, TypeConfig};
 use koris_storage::mvcc::auth::AuthTables;
 
 /// Map of `NodeId -> base URL` used by the network factory to dial
 /// peers. URLs are `http://host:port` (or `https://` with peer TLS)
-/// matching tonic's expected form.
+/// preserving stored membership addresses.
 pub type PeerEndpoints = Arc<RwLock<HashMap<NodeId, String>>>;
 
 /// Construct an empty peer endpoints map. Bootstrap code populates it
@@ -37,24 +29,13 @@ pub fn empty_peers() -> PeerEndpoints {
     Arc::new(RwLock::new(HashMap::new()))
 }
 
-/// TLS for outbound peer connections: the peer CA to verify the other
-/// member's certificate against, and the peer certificate this member
-/// presents as its client certificate. `None` is plaintext.
-pub type PeerTls = Option<ClientTlsConfig>;
-
-/// How long a peer connection may take to come up, and how a dead one is
-/// noticed (fastetcd#168). tonic sets neither by default: a dial to a
-/// peer that never answers (a powered-off host, a TLS handshake that
-/// stalls) and a connection whose peer vanished without a reset both
-/// held a forwarded write or read for the OS's TCP timeout (minutes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DialOptions {
     /// TCP connect plus TLS handshake.
     pub connect_timeout: std::time::Duration,
-    /// An HTTP/2 ping this often, also on an idle connection.
+    /// TCP keepalive interval and allowance on forwarded requests.
     pub keepalive_interval: std::time::Duration,
-    /// A ping not answered in this long closes the connection: calls on
-    /// it fail, and the next call dials again.
+    /// Additional response budget before a silent link is retired.
     pub keepalive_timeout: std::time::Duration,
 }
 
@@ -79,75 +60,27 @@ impl Default for DialOptions {
     }
 }
 
-/// Dial a peer with the [`DialOptions`] default.
-pub async fn dial_peer(url: &str, tls: &PeerTls) -> Result<Channel, std::io::Error> {
-    dial_peer_with(url, tls, DialOptions::default()).await
-}
-
-/// Dial a peer. The URL's scheme must agree with whether peer TLS is
-/// on: an `https://` peer without TLS configured, or an `http://` peer
-/// with it, is refused with an error naming the URL, rather than
-/// quietly falling back to plaintext or failing an opaque handshake
-/// (fastetcd#23).
-pub async fn dial_peer_with(url: &str, tls: &PeerTls, dial: DialOptions) -> Result<Channel, std::io::Error> {
-    let https = url.starts_with("https://");
-    let endpoint = Endpoint::from_shared(url.to_string())
-        .map_err(std::io::Error::other)?
-        .connect_timeout(dial.connect_timeout)
-        .http2_keep_alive_interval(dial.keepalive_interval)
-        .keep_alive_timeout(dial.keepalive_timeout)
-        .keep_alive_while_idle(true);
-    let endpoint = match (tls, https) {
-        (Some(tls), true) => endpoint.tls_config(tls.clone()).map_err(std::io::Error::other)?,
-        (None, false) => endpoint,
-        (Some(_), false) => {
-            return Err(std::io::Error::other(format!(
-                "peer URL {url} is not https:// but peer TLS is on (--peer-cert-file)"
-            )))
-        }
-        (None, true) => {
-            return Err(std::io::Error::other(format!(
-                "peer URL {url} is https:// but peer TLS is off (set --peer-cert-file, \
-                 --peer-key-file and --peer-trusted-ca-file)"
-            )))
-        }
-    };
-    // tonic's `connect_timeout` bounds only the TCP connect, not the TLS
-    // handshake after it (`Endpoint::connect`), so the whole dial is
-    // bounded here. A channel's own reconnects bound only the TCP part;
-    // the forwarder drops a channel that failed and dials again here.
-    match tokio::time::timeout(dial.connect_timeout, endpoint.connect()).await {
-        Ok(conn) => conn.map_err(std::io::Error::other),
-        Err(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!("dialing peer {url}: no connection in {:?}", dial.connect_timeout),
-        )),
-    }
-}
-
-/// Most bytes the peer port decodes in one message (fastetcd#94).
-/// tonic's default is 4 MiB, and an AppendEntries holding one client
-/// write near the client port's own 4 MiB limit, plus the RPC's framing,
-/// could exceed it, so the follower refused it and was sent it again,
-/// forever. The WAL reader keeps AppendEntries near 1 MiB
-/// (`wal_log_store::REPLICATION_BYTES`) unless one entry is larger.
 pub const PEER_MAX_DECODE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone)]
-pub struct GrpcNetworkFactory {
+pub struct PeerNetworkFactory {
     peers: PeerEndpoints,
-    tls: PeerTls,
+    config: PeerConfig,
     dial: DialOptions,
 }
 
-impl GrpcNetworkFactory {
-    /// Plaintext peer connections.
+impl PeerNetworkFactory {
+    /// Single-node loopback fixture. Clusters must specify the local identity with with_config.
     pub fn new(peers: PeerEndpoints) -> Self {
-        Self::with_tls(peers, None)
+        Self::with_config(peers, PeerConfig::local(1))
     }
 
-    pub fn with_tls(peers: PeerEndpoints, tls: PeerTls) -> Self {
-        Self { peers, tls, dial: DialOptions::default() }
+    pub fn with_config(peers: PeerEndpoints, config: PeerConfig) -> Self {
+        Self {
+            peers,
+            config,
+            dial: DialOptions::default(),
+        }
     }
 
     /// Connect timeout and keepalive for its peer connections (#168).
@@ -157,21 +90,18 @@ impl GrpcNetworkFactory {
     }
 }
 
-impl openraft::network::RaftNetworkFactory<TypeConfig> for GrpcNetworkFactory {
-    type Network = GrpcNetwork;
+impl openraft::network::RaftNetworkFactory<TypeConfig> for PeerNetworkFactory {
+    type Network = PeerNetwork;
 
-    async fn new_client(
-        &mut self,
-        target: NodeId,
-        node: &openraft::BasicNode,
-    ) -> Self::Network {
-        GrpcNetwork {
+    async fn new_client(&mut self, target: NodeId, node: &openraft::BasicNode) -> Self::Network {
+        PeerNetwork {
             target,
             addr: node.addr.clone(),
             peers: self.peers.clone(),
-            tls: self.tls.clone(),
+            config: self.config.clone(),
             dial: self.dial,
             client: tokio::sync::Mutex::new(None),
+            snapshot: tokio::sync::Mutex::new(None),
         }
     }
 }
@@ -179,8 +109,15 @@ impl openraft::network::RaftNetworkFactory<TypeConfig> for GrpcNetworkFactory {
 /// The membership change that moves `node_id` to `addr` (MemberUpdate,
 /// fastetcd#211): its `BasicNode` replaced, its voter or learner role
 /// kept.
-pub fn set_node_addr(node_id: NodeId, addr: &str) -> openraft::ChangeMembers<NodeId, openraft::BasicNode> {
-    openraft::ChangeMembers::SetNodes([(node_id, openraft::BasicNode::new(addr))].into_iter().collect())
+pub fn set_node_addr(
+    node_id: NodeId,
+    addr: &str,
+) -> openraft::ChangeMembers<NodeId, openraft::BasicNode> {
+    openraft::ChangeMembers::SetNodes(
+        [(node_id, openraft::BasicNode::new(addr))]
+            .into_iter()
+            .collect(),
+    )
 }
 
 /// How long a membership change on the leader waits for one already in
@@ -214,7 +151,10 @@ pub fn is_membership_in_progress(
 /// refuse the second (fastetcd#234). Any other answer, and a refusal on a
 /// member that does not lead (openraft checks its own, possibly older,
 /// view of the membership before it checks leadership), is returned as is.
-pub async fn change_membership_waiting<F, Fut>(raft: &Raft<TypeConfig>, mut change: F) -> MembershipResult
+pub async fn change_membership_waiting<F, Fut>(
+    raft: &Raft<TypeConfig>,
+    mut change: F,
+) -> MembershipResult
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = MembershipResult>,
@@ -258,12 +198,12 @@ pub fn unreachable_backoff() -> impl Iterator<Item = std::time::Duration> + Send
 
 /// An error from a call to a peer, as openraft should see it. A call that
 /// never reached the peer's handler, the connection refused or lost
-/// (tonic's `Unavailable`), is [`RPCError::Unreachable`], after which
+/// (peer `Unavailable`), is [`RPCError::Unreachable`], after which
 /// openraft waits ([`unreachable_backoff`]) before the next attempt; it
 /// retried such a member at once, about every millisecond, for as long as
 /// it was down (fastetcd#226). Anything else stays [`RPCError::Network`].
-fn call_error<E: std::error::Error>(status: tonic::Status) -> RPCError<NodeId, openraft::BasicNode, E> {
-    if status.code() == tonic::Code::Unavailable {
+fn call_error<E: std::error::Error>(status: PeerError) -> RPCError<NodeId, openraft::BasicNode, E> {
+    if status.code() == Code::Unavailable {
         RPCError::Unreachable(openraft::error::Unreachable::new(&status))
     } else {
         RPCError::Network(NetworkError::new(&status))
@@ -271,9 +211,9 @@ fn call_error<E: std::error::Error>(status: tonic::Status) -> RPCError<NodeId, o
 }
 
 /// Per-peer network handle. Lazily dials the first time it's used and
-/// caches the tonic `Channel`; reconnect is a fresh dial on the next
+/// caches the msgtrans session; reconnect is a fresh dial on the next
 /// call after an error.
-pub struct GrpcNetwork {
+pub struct PeerNetwork {
     target: NodeId,
     /// The target's address in the replicated membership, as openraft
     /// hands it to `new_client` (fastetcd#211). openraft builds a new
@@ -283,70 +223,85 @@ pub struct GrpcNetwork {
     /// Consulted only when `addr` is empty: a cluster bootstrapped
     /// before 1.0 initialized its members with no address (#4).
     peers: PeerEndpoints,
-    tls: PeerTls,
+    config: PeerConfig,
     dial: DialOptions,
-    client: tokio::sync::Mutex<Option<pb::raft_peer_client::RaftPeerClient<Channel>>>,
+    client: tokio::sync::Mutex<Option<PeerClient>>,
+    // A stalled snapshot must not queue votes or heartbeats behind its chunks.
+    snapshot: tokio::sync::Mutex<Option<PeerClient>>,
 }
 
-impl GrpcNetwork {
+impl PeerNetwork {
     async fn client(
         &self,
-    ) -> Result<
-        pb::raft_peer_client::RaftPeerClient<Channel>,
-        RPCError<NodeId, openraft::BasicNode, RaftError<NodeId>>,
-    > {
-        let mut guard = self.client.lock().await;
-        if let Some(c) = guard.as_ref() {
+        snapshot: bool,
+        ttl: std::time::Duration,
+    ) -> Result<PeerClient, RPCError<NodeId, openraft::BasicNode, RaftError<NodeId>>> {
+        let mut guard = if snapshot {
+            &self.snapshot
+        } else {
+            &self.client
+        }
+        .lock()
+        .await;
+        if let Some(c) = guard.as_ref().filter(|c| c.live()) {
             return Ok(c.clone());
         }
-        let url = route(&self.addr, self.target, &self.peers).await.ok_or_else(|| {
-            RPCError::Network(NetworkError::new(&std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("no peer URL for node {}", self.target),
-            )))
-        })?;
-        // A member that cannot be dialed is unreachable (fastetcd#226).
-        let chan = dial_peer_with(&url, &self.tls, self.dial)
+        let url = route(&self.addr, self.target, &self.peers)
             .await
-            .map_err(|e| RPCError::Unreachable(openraft::error::Unreachable::new(&e)))?;
-        let cli = pb::raft_peer_client::RaftPeerClient::new(chan);
+            .ok_or_else(|| {
+                RPCError::Network(NetworkError::new(&std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("no peer URL for node {}", self.target),
+                )))
+            })?;
+        // A member that cannot be dialed is unreachable (fastetcd#226).
+        let dial = DialOptions {
+            connect_timeout: self.dial.connect_timeout.min(ttl),
+            ..self.dial
+        };
+        let cli = PeerClient::dial(&url, self.target, &self.config, dial)
+            .await
+            .map_err(|e| {
+                RPCError::Unreachable(openraft::error::Unreachable::new(&std::io::Error::other(e)))
+            })?;
         *guard = Some(cli.clone());
         Ok(cli)
     }
 }
 
-impl openraft::network::RaftNetwork<TypeConfig> for GrpcNetwork {
+impl openraft::network::RaftNetwork<TypeConfig> for PeerNetwork {
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<TypeConfig>,
-        _option: RPCOption,
-    ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, openraft::BasicNode, RaftError<NodeId>>>
-    {
-        let data = bincode::serialize(&rpc)
-            .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
-        let mut cli = self.client().await?;
+        option: RPCOption,
+    ) -> Result<
+        AppendEntriesResponse<NodeId>,
+        RPCError<NodeId, openraft::BasicNode, RaftError<NodeId>>,
+    > {
+        let start = std::time::Instant::now();
+        let data =
+            bincode::serialize(&rpc).map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
+        let cli = self.client(false, option.hard_ttl()).await?;
         let resp = cli
-            .append_entries(Request::new(pb::RaftPayload { data }))
+            .append_entries(data, option.hard_ttl().saturating_sub(start.elapsed()))
             .await
-            .map_err(call_error)?
-            .into_inner();
-        bincode::deserialize(&resp.data)
-            .map_err(|e| RPCError::Network(NetworkError::new(&e)))
+            .map_err(call_error)?;
+        decode(&resp).map_err(|e| RPCError::Network(NetworkError::new(&e)))
     }
 
     async fn install_snapshot(
         &mut self,
         rpc: InstallSnapshotRequest<TypeConfig>,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> Result<
         InstallSnapshotResponse<NodeId>,
         RPCError<NodeId, openraft::BasicNode, RaftError<NodeId, InstallSnapshotError>>,
     > {
-        let data = bincode::serialize(&rpc).map_err(|e| {
-            RPCError::Network(NetworkError::new(&e))
-        })?;
-        let mut cli = self
-            .client()
+        let start = std::time::Instant::now();
+        let data =
+            bincode::serialize(&rpc).map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
+        let cli = self
+            .client(true, option.hard_ttl())
             .await
             // The error type for install_snapshot is different; remap.
             .map_err(|e| match e {
@@ -359,30 +314,27 @@ impl openraft::network::RaftNetwork<TypeConfig> for GrpcNetwork {
                 )),
             })?;
         let resp = cli
-            .install_snapshot(Request::new(pb::RaftPayload { data }))
+            .install_snapshot(data, option.hard_ttl().saturating_sub(start.elapsed()))
             .await
-            .map_err(call_error)?
-            .into_inner();
-        bincode::deserialize(&resp.data)
-            .map_err(|e| RPCError::Network(NetworkError::new(&e)))
+            .map_err(call_error)?;
+        decode(&resp).map_err(|e| RPCError::Network(NetworkError::new(&e)))
     }
 
     async fn vote(
         &mut self,
         rpc: VoteRequest<NodeId>,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, openraft::BasicNode, RaftError<NodeId>>>
     {
-        let data = bincode::serialize(&rpc)
-            .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
-        let mut cli = self.client().await?;
+        let start = std::time::Instant::now();
+        let data =
+            bincode::serialize(&rpc).map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
+        let cli = self.client(false, option.hard_ttl()).await?;
         let resp = cli
-            .vote(Request::new(pb::RaftPayload { data }))
+            .vote(data, option.hard_ttl().saturating_sub(start.elapsed()))
             .await
-            .map_err(call_error)?
-            .into_inner();
-        bincode::deserialize(&resp.data)
-            .map_err(|e| RPCError::Network(NetworkError::new(&e)))
+            .map_err(call_error)?;
+        decode(&resp).map_err(|e| RPCError::Network(NetworkError::new(&e)))
     }
 
     fn backoff(&self) -> openraft::network::Backoff {
@@ -391,7 +343,7 @@ impl openraft::network::RaftNetwork<TypeConfig> for GrpcNetwork {
 }
 
 /// Client for `RaftPeer.ForwardWrite` — hands a client write off to
-/// another node over the same peer-address map `GrpcNetworkFactory`
+/// another node over the same peer-address map `PeerNetworkFactory`
 /// already resolves correctly for AppendEntries/Vote/InstallSnapshot.
 /// Used when a node isn't the raft leader: rather than requiring a
 /// separate exchange of client URLs between members, it forwards the
@@ -399,7 +351,9 @@ impl openraft::network::RaftNetwork<TypeConfig> for GrpcNetwork {
 /// This member's answer to an `AuthSync` status request.
 pub fn auth_status(tables: &AuthTables) -> crate::types::AuthSyncResponse {
     let names = |rows: &[(Vec<u8>, Vec<u8>)]| -> Vec<String> {
-        rows.iter().map(|(k, _)| String::from_utf8_lossy(k).into_owned()).collect()
+        rows.iter()
+            .map(|(k, _)| String::from_utf8_lossy(k).into_owned())
+            .collect()
     };
     crate::types::AuthSyncResponse::Status {
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -439,12 +393,12 @@ pub enum ConfirmError {
 }
 
 /// A member's peer client and the URL it was dialed at.
-type DialedClient = (String, pb::raft_peer_client::RaftPeerClient<Channel>);
+type DialedClient = (String, Arc<tokio::sync::OnceCell<PeerClient>>);
 
 #[derive(Clone)]
 pub struct WriteForwarder {
     peers: PeerEndpoints,
-    tls: PeerTls,
+    config: PeerConfig,
     dial: DialOptions,
     /// One channel per member, with the URL it was dialed at: a member
     /// whose route has changed (MemberUpdate, fastetcd#211) is dialed
@@ -453,15 +407,15 @@ pub struct WriteForwarder {
 }
 
 impl WriteForwarder {
-    /// Plaintext peer connections.
+    /// Single-node loopback fixture. Clusters must specify the local identity with with_config.
     pub fn new(peers: PeerEndpoints) -> Self {
-        Self::with_tls(peers, None)
+        Self::with_config(peers, PeerConfig::local(1))
     }
 
-    pub fn with_tls(peers: PeerEndpoints, tls: PeerTls) -> Self {
+    pub fn with_config(peers: PeerEndpoints, config: PeerConfig) -> Self {
         Self {
             peers,
-            tls,
+            config,
             dial: DialOptions::default(),
             clients: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -473,10 +427,7 @@ impl WriteForwarder {
         self
     }
 
-    async fn client(
-        &self,
-        target: NodeId,
-    ) -> Result<pb::raft_peer_client::RaftPeerClient<Channel>, String> {
+    async fn client(&self, target: NodeId) -> Result<PeerClient, String> {
         let url = self
             .peers
             .read()
@@ -484,15 +435,22 @@ impl WriteForwarder {
             .get(&target)
             .cloned()
             .ok_or_else(|| format!("no peer URL for node {target}"))?;
-        if let Some((at, c)) = self.clients.read().await.get(&target) {
-            if *at == url {
-                return Ok(c.clone());
+        // Single flight per target, with no map guard held during the handshake.
+        let slot = {
+            let mut cache = self.clients.write().await;
+            let (at, cell) = cache
+                .entry(target)
+                .or_insert_with(|| (url.clone(), Arc::default()));
+            if *at != url || cell.get().is_some_and(|link| !link.live()) {
+                *at = url.clone();
+                *cell = Arc::default();
             }
-        }
-        let chan = dial_peer_with(&url, &self.tls, self.dial).await.map_err(|e| e.to_string())?;
-        let cli = pb::raft_peer_client::RaftPeerClient::new(chan);
-        self.clients.write().await.insert(target, (url, cli.clone()));
-        Ok(cli)
+            cell.clone()
+        };
+        slot.get_or_try_init(|| PeerClient::dial(&url, target, &self.config, self.dial))
+            .await
+            .cloned()
+            .map_err(|e| e.to_string())
     }
 
     /// Forward `entry` to `target`'s `ForwardWrite` RPC and return its
@@ -505,24 +463,14 @@ impl WriteForwarder {
         entry: &crate::types::FastetcdLogEntry,
     ) -> Result<crate::types::FastetcdLogResponse, String> {
         let data = bincode::serialize(entry).map_err(|e| e.to_string())?;
-        let cli_result = async {
-            let mut cli = self.client(target).await?;
-            cli.forward_write(Request::new(pb::RaftPayload { data }))
-                .await
-                .map_err(|e| e.to_string())
-        }
-        .await;
-        let resp = match cli_result {
-            Ok(r) => r.into_inner(),
-            Err(e) => {
-                // Drop the cached channel so the next attempt redials
-                // instead of reusing a possibly-dead connection.
-                self.clients.write().await.remove(&target);
-                return Err(e);
-            }
-        };
+        let resp = self
+            .client(target)
+            .await?
+            .forward_write(data)
+            .await
+            .map_err(|e| e.to_string())?;
         let result: Result<crate::types::FastetcdLogResponse, String> =
-            bincode::deserialize(&resp.data).map_err(|e| e.to_string())?;
+            decode(&resp).map_err(|e| e.to_string())?;
         result
     }
 
@@ -535,18 +483,18 @@ impl WriteForwarder {
         id: i64,
         keys: bool,
     ) -> Result<Option<koris_storage::mvcc::LeaseTtlResult>, TtlForwardError> {
-        let data = bincode::serialize(&(id, keys)).map_err(|e| TtlForwardError::Failed(e.to_string()))?;
-        let mut cli = self.client(target).await.map_err(TtlForwardError::Failed)?;
-        let resp = match cli.lease_time_to_live(Request::new(pb::RaftPayload { data })).await {
-            Ok(r) => r.into_inner(),
-            Err(s) if s.code() == tonic::Code::Unimplemented => return Err(TtlForwardError::Older),
+        let data =
+            bincode::serialize(&(id, keys)).map_err(|e| TtlForwardError::Failed(e.to_string()))?;
+        let cli = self.client(target).await.map_err(TtlForwardError::Failed)?;
+        let resp = match cli.lease_time_to_live(data).await {
+            Ok(r) => r,
+            Err(s) if s.code() == Code::Unimplemented => return Err(TtlForwardError::Older),
             Err(s) => {
-                self.clients.write().await.remove(&target);
                 return Err(TtlForwardError::Failed(s.message().to_string()));
             }
         };
         let result: Result<Option<koris_storage::mvcc::LeaseTtlResult>, String> =
-            bincode::deserialize(&resp.data).map_err(|e| TtlForwardError::Failed(e.to_string()))?;
+            decode(&resp).map_err(|e| TtlForwardError::Failed(e.to_string()))?;
         result.map_err(TtlForwardError::Failed)
     }
 
@@ -558,19 +506,18 @@ impl WriteForwarder {
     ) -> Result<crate::types::AuthSyncResponse, AuthSyncError> {
         let data =
             bincode::serialize(req).map_err(|e| AuthSyncError::Unreachable(e.to_string()))?;
-        let mut cli = self
+        let cli = self
             .client(target)
             .await
             .map_err(AuthSyncError::Unreachable)?;
-        let resp = match cli.auth_sync(Request::new(pb::RaftPayload { data })).await {
-            Ok(r) => r.into_inner(),
-            Err(s) if s.code() == tonic::Code::Unimplemented => return Err(AuthSyncError::Older),
+        let resp = match cli.auth_sync(data).await {
+            Ok(r) => r,
+            Err(s) if s.code() == Code::Unimplemented => return Err(AuthSyncError::Older),
             Err(s) => {
-                self.clients.write().await.remove(&target);
                 return Err(AuthSyncError::Unreachable(s.message().to_string()));
             }
         };
-        bincode::deserialize(&resp.data).map_err(|e| AuthSyncError::Unreachable(e.to_string()))
+        decode(&resp).map_err(|e| AuthSyncError::Unreachable(e.to_string()))
     }
 
     /// Ask `target` for the vote term it last saved (fastetcd#75), within
@@ -584,20 +531,20 @@ impl WriteForwarder {
         let data = bincode::serialize(&crate::types::ConfirmLeaderRequest { term })
             .map_err(|e| ConfirmError::Unreachable(e.to_string()))?;
         let call = async {
-            let mut cli = self.client(target).await.map_err(ConfirmError::Unreachable)?;
-            match cli.confirm_leader(Request::new(pb::RaftPayload { data })).await {
-                Ok(r) => Ok(r.into_inner()),
-                Err(s) if s.code() == tonic::Code::Unimplemented => Err(ConfirmError::Older),
-                Err(s) => {
-                    self.clients.write().await.remove(&target);
-                    Err(ConfirmError::Unreachable(s.message().to_string()))
-                }
+            let cli = self
+                .client(target)
+                .await
+                .map_err(ConfirmError::Unreachable)?;
+            match cli.confirm_leader(data).await {
+                Ok(r) => Ok(r),
+                Err(s) if s.code() == Code::Unimplemented => Err(ConfirmError::Older),
+                Err(s) => Err(ConfirmError::Unreachable(s.message().to_string())),
             }
         };
         let resp = tokio::time::timeout(timeout, call)
             .await
             .map_err(|_| ConfirmError::Unreachable(format!("no answer in {timeout:?}")))??;
-        bincode::deserialize(&resp.data).map_err(|e| ConfirmError::Unreachable(e.to_string()))
+        decode(&resp).map_err(|e| ConfirmError::Unreachable(e.to_string()))
     }
 
     /// Ask `target` to accept a leader transfer (#57), within `timeout`.
@@ -611,25 +558,25 @@ impl WriteForwarder {
     ) -> Result<bool, ConfirmError> {
         let data = bincode::serialize(req).map_err(|e| ConfirmError::Unreachable(e.to_string()))?;
         let call = async {
-            let mut cli = self.client(target).await.map_err(ConfirmError::Unreachable)?;
-            match cli.transfer_leader(Request::new(pb::RaftPayload { data })).await {
-                Ok(r) => Ok(r.into_inner()),
-                Err(s) if s.code() == tonic::Code::Unimplemented => Err(ConfirmError::Older),
-                Err(s) => {
-                    self.clients.write().await.remove(&target);
-                    Err(ConfirmError::Unreachable(s.message().to_string()))
-                }
+            let cli = self
+                .client(target)
+                .await
+                .map_err(ConfirmError::Unreachable)?;
+            match cli.transfer_leader(data).await {
+                Ok(r) => Ok(r),
+                Err(s) if s.code() == Code::Unimplemented => Err(ConfirmError::Older),
+                Err(s) => Err(ConfirmError::Unreachable(s.message().to_string())),
             }
         };
         let resp = tokio::time::timeout(timeout, call)
             .await
             .map_err(|_| ConfirmError::Unreachable(format!("no answer in {timeout:?}")))??;
-        bincode::deserialize(&resp.data).map_err(|e| ConfirmError::Unreachable(e.to_string()))
+        decode(&resp).map_err(|e| ConfirmError::Unreachable(e.to_string()))
     }
 
     /// Forward a linearizable Range to `target`'s `ForwardRead` RPC and
     /// return the leader's `RangeResult` (#10) with the revision the
-    /// leader read at (#50; `None` from a leader older than that, see
+    /// leader read at (see
     /// [`decode_forwarded_read`]). Same transport and failure handling
     /// as [`forward`](Self::forward).
     pub async fn forward_read(
@@ -638,21 +585,13 @@ impl WriteForwarder {
         read: &crate::types::ForwardedRead,
     ) -> Result<(koris_storage::mvcc::RangeResult, Option<i64>), String> {
         let data = bincode::serialize(read).map_err(|e| e.to_string())?;
-        let cli_result = async {
-            let mut cli = self.client(target).await?;
-            cli.forward_read(Request::new(pb::RaftPayload { data }))
-                .await
-                .map_err(|e| e.to_string())
-        }
-        .await;
-        let resp = match cli_result {
-            Ok(r) => r.into_inner(),
-            Err(e) => {
-                self.clients.write().await.remove(&target);
-                return Err(e);
-            }
-        };
-        let (result, revision) = decode_forwarded_read(&resp.data).map_err(|e| e.to_string())?;
+        let resp = self
+            .client(target)
+            .await?
+            .forward_read(data)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (result, revision) = decode_forwarded_read(&resp).map_err(|e| e.to_string())?;
         result.map(|r| (r, revision))
     }
 
@@ -666,22 +605,13 @@ impl WriteForwarder {
         change: &crate::types::MembershipChange,
     ) -> Result<(), String> {
         let data = bincode::serialize(change).map_err(|e| e.to_string())?;
-        let cli_result = async {
-            let mut cli = self.client(target).await?;
-            cli.forward_membership(Request::new(pb::RaftPayload { data }))
-                .await
-                .map_err(|e| e.to_string())
-        }
-        .await;
-        let resp = match cli_result {
-            Ok(r) => r.into_inner(),
-            Err(e) => {
-                self.clients.write().await.remove(&target);
-                return Err(e);
-            }
-        };
-        let result: Result<(), String> =
-            bincode::deserialize(&resp.data).map_err(|e| e.to_string())?;
+        let resp = self
+            .client(target)
+            .await?
+            .forward_membership(data)
+            .await
+            .map_err(|e| e.to_string())?;
+        let result: Result<(), String> = decode(&resp).map_err(|e| e.to_string())?;
         result
     }
 }
@@ -709,7 +639,14 @@ pub struct RaftPeerService {
 
 impl RaftPeerService {
     pub fn new(raft: Raft<TypeConfig>, mvcc: koris_storage::mvcc::MvccStore) -> Self {
-        Self { raft, mvcc, progress: None, proposer: None, read_index: None, lessor: None }
+        Self {
+            raft,
+            mvcc,
+            progress: None,
+            proposer: None,
+            read_index: None,
+            lessor: None,
+        }
     }
 
     /// Answer `ConfirmLeader` from this node's log store (#75).
@@ -738,65 +675,62 @@ impl RaftPeerService {
     }
 }
 
-#[tonic::async_trait]
-impl pb::raft_peer_server::RaftPeer for RaftPeerService {
+#[async_trait::async_trait]
+impl RaftPeer for RaftPeerService {
     async fn append_entries(
         &self,
-        request: Request<pb::RaftPayload>,
-    ) -> Result<Response<pb::RaftPayload>, Status> {
-        let req: AppendEntriesRequest<TypeConfig> =
-            bincode::deserialize(&request.into_inner().data)
-                .map_err(|e| Status::invalid_argument(format!("decode AppendEntries: {e}")))?;
+        request: crate::peer::PeerRequest<'_>,
+    ) -> Result<Vec<u8>, PeerError> {
+        let req: AppendEntriesRequest<TypeConfig> = decode(request.bytes)
+            .map_err(|e| PeerError::invalid_argument(format!("decode AppendEntries: {e}")))?;
+        request.check_sender(req.vote.leader_id.node_id)?;
         let resp = self
             .raft
             .append_entries(req)
             .await
-            .map_err(|e| Status::internal(format!("raft.append_entries: {e}")))?;
+            .map_err(|e| PeerError::internal(format!("raft.append_entries: {e}")))?;
         let data = bincode::serialize(&resp)
-            .map_err(|e| Status::internal(format!("encode response: {e}")))?;
-        Ok(Response::new(pb::RaftPayload { data }))
+            .map_err(|e| PeerError::internal(format!("encode response: {e}")))?;
+        Ok(data)
     }
 
     async fn install_snapshot(
         &self,
-        request: Request<pb::RaftPayload>,
-    ) -> Result<Response<pb::RaftPayload>, Status> {
-        let req: InstallSnapshotRequest<TypeConfig> =
-            bincode::deserialize(&request.into_inner().data)
-                .map_err(|e| Status::invalid_argument(format!("decode InstallSnapshot: {e}")))?;
+        request: crate::peer::PeerRequest<'_>,
+    ) -> Result<Vec<u8>, PeerError> {
+        let req: InstallSnapshotRequest<TypeConfig> = decode(request.bytes)
+            .map_err(|e| PeerError::invalid_argument(format!("decode InstallSnapshot: {e}")))?;
+        request.check_sender(req.vote.leader_id.node_id)?;
         let resp = self
             .raft
             .install_snapshot(req)
             .await
-            .map_err(|e| Status::internal(format!("raft.install_snapshot: {e}")))?;
+            .map_err(|e| PeerError::internal(format!("raft.install_snapshot: {e}")))?;
         let data = bincode::serialize(&resp)
-            .map_err(|e| Status::internal(format!("encode response: {e}")))?;
-        Ok(Response::new(pb::RaftPayload { data }))
+            .map_err(|e| PeerError::internal(format!("encode response: {e}")))?;
+        Ok(data)
     }
 
-    async fn vote(
-        &self,
-        request: Request<pb::RaftPayload>,
-    ) -> Result<Response<pb::RaftPayload>, Status> {
-        let req: VoteRequest<NodeId> = bincode::deserialize(&request.into_inner().data)
-            .map_err(|e| Status::invalid_argument(format!("decode Vote: {e}")))?;
+    async fn vote(&self, request: crate::peer::PeerRequest<'_>) -> Result<Vec<u8>, PeerError> {
+        let req: VoteRequest<NodeId> = decode(request.bytes)
+            .map_err(|e| PeerError::invalid_argument(format!("decode Vote: {e}")))?;
+        request.check_sender(req.vote.leader_id.node_id)?;
         let resp = self
             .raft
             .vote(req)
             .await
-            .map_err(|e| Status::internal(format!("raft.vote: {e}")))?;
+            .map_err(|e| PeerError::internal(format!("raft.vote: {e}")))?;
         let data = bincode::serialize(&resp)
-            .map_err(|e| Status::internal(format!("encode response: {e}")))?;
-        Ok(Response::new(pb::RaftPayload { data }))
+            .map_err(|e| PeerError::internal(format!("encode response: {e}")))?;
+        Ok(data)
     }
 
     async fn forward_write(
         &self,
-        request: Request<pb::RaftPayload>,
-    ) -> Result<Response<pb::RaftPayload>, Status> {
-        let entry: crate::types::FastetcdLogEntry =
-            bincode::deserialize(&request.into_inner().data)
-                .map_err(|e| Status::invalid_argument(format!("decode ForwardWrite: {e}")))?;
+        request: crate::peer::PeerRequest<'_>,
+    ) -> Result<Vec<u8>, PeerError> {
+        let entry: crate::types::FastetcdLogEntry = decode(request.bytes)
+            .map_err(|e| PeerError::invalid_argument(format!("decode ForwardWrite: {e}")))?;
         // A keep-alive is renewed in the leader's RAM, not logged (#92).
         if let (Some(lessor), crate::types::FastetcdLogEntry::LeaseKeepAlive { id, .. }) =
             (&self.lessor, &entry)
@@ -817,8 +751,8 @@ impl pb::raft_peer_server::RaftPeer for RaftPeerService {
                 };
             if let Some(result) = answer {
                 let data = bincode::serialize(&result)
-                    .map_err(|e| Status::internal(format!("encode response: {e}")))?;
-                return Ok(Response::new(pb::RaftPayload { data }));
+                    .map_err(|e| PeerError::internal(format!("encode response: {e}")))?;
+                return Ok(data);
             }
         }
         // The leader refuses a put naming a lease that does not exist
@@ -826,7 +760,10 @@ impl pb::raft_peer_server::RaftPeer for RaftPeerService {
         // before proposing it. A node that is not the leader skips the
         // check: `client_write` refuses it below anyway.
         if crate::precheck::is_leader(&self.raft) {
-            if let Err(e) = crate::precheck::check(&self.raft, self.read_index.as_ref(), &self.mvcc, &entry).await {
+            if let Err(e) =
+                crate::precheck::check(&self.raft, self.read_index.as_ref(), &self.mvcc, &entry)
+                    .await
+            {
                 let result: Result<crate::types::FastetcdLogResponse, String> = match e {
                     // Answered as the apply would have: the caller turns
                     // it into the client's error. (A follower older than
@@ -839,8 +776,8 @@ impl pb::raft_peer_server::RaftPeer for RaftPeerService {
                     e => Err(e.to_string()),
                 };
                 let data = bincode::serialize(&result)
-                    .map_err(|e| Status::internal(format!("encode response: {e}")))?;
-                return Ok(Response::new(pb::RaftPayload { data }));
+                    .map_err(|e| PeerError::internal(format!("encode response: {e}")))?;
+                return Ok(data);
             }
         }
         let result: Result<crate::types::FastetcdLogResponse, String> = match &self.proposer {
@@ -856,71 +793,76 @@ impl pb::raft_peer_server::RaftPeer for RaftPeerService {
             },
         };
         let data = bincode::serialize(&result)
-            .map_err(|e| Status::internal(format!("encode response: {e}")))?;
-        Ok(Response::new(pb::RaftPayload { data }))
+            .map_err(|e| PeerError::internal(format!("encode response: {e}")))?;
+        Ok(data)
     }
 
     async fn lease_time_to_live(
         &self,
-        request: Request<pb::RaftPayload>,
-    ) -> Result<Response<pb::RaftPayload>, Status> {
+        request: crate::peer::PeerRequest<'_>,
+    ) -> Result<Vec<u8>, PeerError> {
         let Some(lessor) = &self.lessor else {
-            return Err(Status::unimplemented("LeaseTimeToLive is not served by this node"));
+            return Err(PeerError::unimplemented(
+                "LeaseTimeToLive is not served by this node",
+            ));
         };
-        let (id, keys): (i64, bool) = bincode::deserialize(&request.into_inner().data)
-            .map_err(|e| Status::invalid_argument(format!("decode LeaseTimeToLive: {e}")))?;
+        let (id, keys): (i64, bool) = decode(request.bytes)
+            .map_err(|e| PeerError::invalid_argument(format!("decode LeaseTimeToLive: {e}")))?;
         let result: Result<Option<koris_storage::mvcc::LeaseTtlResult>, String> =
             if crate::precheck::is_leader(&self.raft) {
-                lessor.time_to_live(id, keys).await.map_err(|e| e.to_string())
+                lessor
+                    .time_to_live(id, keys)
+                    .await
+                    .map_err(|e| e.to_string())
             } else {
                 Err("not the leader".to_string())
             };
         let data = bincode::serialize(&result)
-            .map_err(|e| Status::internal(format!("encode response: {e}")))?;
-        Ok(Response::new(pb::RaftPayload { data }))
+            .map_err(|e| PeerError::internal(format!("encode response: {e}")))?;
+        Ok(data)
     }
 
     async fn confirm_leader(
         &self,
-        request: Request<pb::RaftPayload>,
-    ) -> Result<Response<pb::RaftPayload>, Status> {
+        request: crate::peer::PeerRequest<'_>,
+    ) -> Result<Vec<u8>, PeerError> {
         let Some(progress) = &self.progress else {
-            return Err(Status::unimplemented("ConfirmLeader is not served by this node"));
+            return Err(PeerError::unimplemented(
+                "ConfirmLeader is not served by this node",
+            ));
         };
-        let _req: crate::types::ConfirmLeaderRequest =
-            bincode::deserialize(&request.into_inner().data)
-                .map_err(|e| Status::invalid_argument(format!("decode ConfirmLeader: {e}")))?;
+        let _req: crate::types::ConfirmLeaderRequest = decode(request.bytes)
+            .map_err(|e| PeerError::invalid_argument(format!("decode ConfirmLeader: {e}")))?;
         let resp = crate::types::ConfirmLeaderResponse {
             saved_term: progress.saved_vote_term(),
             version: env!("CARGO_PKG_VERSION").to_string(),
         };
         let data = bincode::serialize(&resp)
-            .map_err(|e| Status::internal(format!("encode response: {e}")))?;
-        Ok(Response::new(pb::RaftPayload { data }))
+            .map_err(|e| PeerError::internal(format!("encode response: {e}")))?;
+        Ok(data)
     }
 
     async fn transfer_leader(
         &self,
-        request: Request<pb::RaftPayload>,
-    ) -> Result<Response<pb::RaftPayload>, Status> {
-        let req: crate::types::TransferLeaderRequest =
-            bincode::deserialize(&request.into_inner().data)
-                .map_err(|e| Status::invalid_argument(format!("decode TransferLeader: {e}")))?;
+        request: crate::peer::PeerRequest<'_>,
+    ) -> Result<Vec<u8>, PeerError> {
+        let req: crate::types::TransferLeaderRequest = decode(request.bytes)
+            .map_err(|e| PeerError::invalid_argument(format!("decode TransferLeader: {e}")))?;
+        request.check_sender(req.leader_vote.leader_id.node_id)?;
         let accepted = crate::leader_transfer::accept(&self.raft, req)
             .await
-            .map_err(|e| Status::internal(format!("raft: {e}")))?;
+            .map_err(|e| PeerError::internal(format!("raft: {e}")))?;
         let data = bincode::serialize(&accepted)
-            .map_err(|e| Status::internal(format!("encode response: {e}")))?;
-        Ok(Response::new(pb::RaftPayload { data }))
+            .map_err(|e| PeerError::internal(format!("encode response: {e}")))?;
+        Ok(data)
     }
 
     async fn forward_read(
         &self,
-        request: Request<pb::RaftPayload>,
-    ) -> Result<Response<pb::RaftPayload>, Status> {
-        let read: crate::types::ForwardedRead =
-            bincode::deserialize(&request.into_inner().data)
-                .map_err(|e| Status::invalid_argument(format!("decode ForwardRead: {e}")))?;
+        request: crate::peer::PeerRequest<'_>,
+    ) -> Result<Vec<u8>, PeerError> {
+        let read: crate::types::ForwardedRead = decode(request.bytes)
+            .map_err(|e| PeerError::invalid_argument(format!("decode ForwardRead: {e}")))?;
 
         // Confirm leadership + wait for the state machine to reach the
         // read index, so the read is linearizable. If leadership moved
@@ -944,17 +886,16 @@ impl pb::raft_peer_server::RaftPeer for RaftPeerService {
         }
         .await;
         let data = encode_forwarded_read(result)
-            .map_err(|e| Status::internal(format!("encode response: {e}")))?;
-        Ok(Response::new(pb::RaftPayload { data }))
+            .map_err(|e| PeerError::internal(format!("encode response: {e}")))?;
+        Ok(data)
     }
 
     async fn forward_membership(
         &self,
-        request: Request<pb::RaftPayload>,
-    ) -> Result<Response<pb::RaftPayload>, Status> {
-        let change: crate::types::MembershipChange =
-            bincode::deserialize(&request.into_inner().data)
-                .map_err(|e| Status::invalid_argument(format!("decode ForwardMembership: {e}")))?;
+        request: crate::peer::PeerRequest<'_>,
+    ) -> Result<Vec<u8>, PeerError> {
+        let change: crate::types::MembershipChange = decode(request.bytes)
+            .map_err(|e| PeerError::invalid_argument(format!("decode ForwardMembership: {e}")))?;
 
         // As in forward_write: a hop that itself needs forwarding means
         // leadership changed again, so stringify rather than propagate
@@ -962,7 +903,8 @@ impl pb::raft_peer_server::RaftPeer for RaftPeerService {
         let result: Result<(), String> = match change {
             crate::types::MembershipChange::AddLearner { node_id, addr } => {
                 change_membership_waiting(&self.raft, || {
-                    self.raft.add_learner(node_id, openraft::BasicNode::new(&addr), false)
+                    self.raft
+                        .add_learner(node_id, openraft::BasicNode::new(&addr), false)
                 })
                 .await
                 .map(|_| ())
@@ -970,18 +912,28 @@ impl pb::raft_peer_server::RaftPeer for RaftPeerService {
             }
             crate::types::MembershipChange::SetVoters { voters } => {
                 let voters: std::collections::BTreeSet<NodeId> = voters.into_iter().collect();
-                change_membership_waiting(&self.raft, || self.raft.change_membership(voters.clone(), false))
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
+                change_membership_waiting(&self.raft, || {
+                    self.raft.change_membership(voters.clone(), false)
+                })
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
             }
             crate::types::MembershipChange::SetNodeAddr { node_id, addr } => {
                 // SetNodes adds a node it does not find, as a learner:
                 // only a member is moved.
-                let known = self.raft.metrics().borrow().membership_config.membership().get_node(&node_id).is_some();
+                let known = self
+                    .raft
+                    .metrics()
+                    .borrow()
+                    .membership_config
+                    .membership()
+                    .get_node(&node_id)
+                    .is_some();
                 if known {
                     change_membership_waiting(&self.raft, || {
-                        self.raft.change_membership(set_node_addr(node_id, &addr), false)
+                        self.raft
+                            .change_membership(set_node_addr(node_id, &addr), false)
                     })
                     .await
                     .map(|_| ())
@@ -992,37 +944,31 @@ impl pb::raft_peer_server::RaftPeer for RaftPeerService {
             }
         };
         let data = bincode::serialize(&result)
-            .map_err(|e| Status::internal(format!("encode response: {e}")))?;
-        Ok(Response::new(pb::RaftPayload { data }))
+            .map_err(|e| PeerError::internal(format!("encode response: {e}")))?;
+        Ok(data)
     }
 
-    async fn auth_sync(
-        &self,
-        request: Request<pb::RaftPayload>,
-    ) -> Result<Response<pb::RaftPayload>, Status> {
-        let req: crate::types::AuthSyncRequest = bincode::deserialize(&request.into_inner().data)
-            .map_err(|e| Status::invalid_argument(format!("decode AuthSync: {e}")))?;
+    async fn auth_sync(&self, request: crate::peer::PeerRequest<'_>) -> Result<Vec<u8>, PeerError> {
+        let req: crate::types::AuthSyncRequest = decode(request.bytes)
+            .map_err(|e| PeerError::invalid_argument(format!("decode AuthSync: {e}")))?;
         let tables = self
             .mvcc
             .auth_tables()
             .await
-            .map_err(|e| Status::internal(format!("read auth tables: {e}")))?;
+            .map_err(|e| PeerError::internal(format!("read auth tables: {e}")))?;
         let resp = match req {
             crate::types::AuthSyncRequest::Status => auth_status(&tables),
             crate::types::AuthSyncRequest::Export => crate::types::AuthSyncResponse::Export(tables),
         };
         let data = bincode::serialize(&resp)
-            .map_err(|e| Status::internal(format!("encode response: {e}")))?;
-        Ok(Response::new(pb::RaftPayload { data }))
+            .map_err(|e| PeerError::internal(format!("encode response: {e}")))?;
+        Ok(data)
     }
 }
 
 type ForwardedReadResult = Result<koris_storage::mvcc::RangeResult, String>;
 
-/// Encode a leader's `ForwardRead` reply: the result as releases before
-/// fastetcd#50 sent it, then the revision the read was taken at. The
-/// revision goes *after* so a follower older than #50 still decodes the
-/// reply (bincode 1 ignores trailing bytes) and just doesn't use it.
+/// Revision and result are one indivisible reply in Peer Binary 1.
 pub fn encode_forwarded_read(
     result: Result<(koris_storage::mvcc::RangeResult, i64), String>,
 ) -> bincode::Result<Vec<u8>> {
@@ -1033,15 +979,9 @@ pub fn encode_forwarded_read(
     bincode::serialize(&(result, revision))
 }
 
-/// Decode a `ForwardRead` reply. The revision is `None` when the leader
-/// is older than fastetcd#50 and sent the result alone.
-pub fn decode_forwarded_read(
-    data: &[u8],
-) -> bincode::Result<(ForwardedReadResult, Option<i64>)> {
-    match bincode::deserialize::<(ForwardedReadResult, i64)>(data) {
-        Ok((result, revision)) => Ok((result, Some(revision))),
-        Err(_) => bincode::deserialize::<ForwardedReadResult>(data).map(|r| (r, None)),
-    }
+pub fn decode_forwarded_read(data: &[u8]) -> bincode::Result<(ForwardedReadResult, Option<i64>)> {
+    let (result, revision) = decode::<(ForwardedReadResult, i64)>(data)?;
+    Ok((result, Some(revision)))
 }
 
 #[cfg(test)]
@@ -1076,25 +1016,28 @@ mod forwarded_read_tests {
         assert_eq!(r.unwrap_err(), "not leader");
     }
 
-    /// A follower older than #50 decodes exactly what it did before.
     #[test]
-    fn new_leader_to_old_follower_still_decodes() {
-        let data = encode_forwarded_read(Ok((sample(), 42))).unwrap();
-        let old: ForwardedReadResult = bincode::deserialize(&data).unwrap();
-        assert_eq!(old.unwrap().count, 7);
-        let data = encode_forwarded_read(Err("e".into())).unwrap();
-        let old: ForwardedReadResult = bincode::deserialize(&data).unwrap();
-        assert_eq!(old.unwrap_err(), "e");
+    fn missing_revision_and_trailing_bytes_are_rejected() {
+        let mut data = encode_forwarded_read(Ok((sample(), 42))).unwrap();
+        for n in 0..data.len() {
+            assert!(decode_forwarded_read(&data[..n]).is_err())
+        }
+        data.push(0);
+        assert!(decode_forwarded_read(&data).is_err());
     }
 
-    /// A leader older than #50 sends the result alone: no revision.
     #[test]
-    fn old_leader_to_new_follower_has_no_revision() {
-        let old: ForwardedReadResult = Ok(sample());
-        let (r, rev) = decode_forwarded_read(&bincode::serialize(&old).unwrap()).unwrap();
-        assert_eq!((r.unwrap().count, rev), (7, None));
-        let old: ForwardedReadResult = Err("e".into());
-        let (r, rev) = decode_forwarded_read(&bincode::serialize(&old).unwrap()).unwrap();
-        assert_eq!((r.unwrap_err(), rev), ("e".to_string(), None));
+    fn length_prefix_cannot_claim_more_than_the_budget() {
+        let declared = u64::MAX.to_le_bytes();
+        assert!(decode::<Vec<u8>>(&declared).is_err());
     }
+}
+
+fn decode<T: serde::de::DeserializeOwned>(data: &[u8]) -> bincode::Result<T> {
+    use bincode::Options;
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(PEER_MAX_DECODE_BYTES as u64)
+        .reject_trailing_bytes()
+        .deserialize(data)
 }

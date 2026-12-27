@@ -42,7 +42,7 @@ The default loopback ports are 2379 for clients, 2380 for peers, and 2381 for he
 
 For planned rolling maintenance, start members with `--handoff-on-term`. Distribute both trust sets, remove one member from client routing, then send SIGTERM. Check the surviving majority and confirm a fresh write and read before restarting that member with the new certificate. Verify the rejoined member before continuing. Rotate followers first. The leader attempts a bounded transfer to a voting peer. Allow at least eleven extra seconds before the normal session shutdown and durable flush. A clean exit alone does not confirm transfer. Never replay an ambiguous write automatically.
 
-For remote clients, provision users and permissions locally, enable authentication, then configure `--cert-file` and `--key-file`. Use the [TLS verification method for your client](#clients). Configure peer TLS separately. Keep the monitoring port private.
+For remote clients, provision users and permissions locally, enable authentication, then configure `--cert-file` and `--key-file`. Use the [TLS verification method for your client](#clients). Configure [peer TLS](#raft-peers) separately. Keep the monitoring port private.
 
 ## Ecosystem
 
@@ -115,3 +115,11 @@ Remote addresses require TLS. Choose a pin or pass a CA bundle and peer name to 
 The standalone [koris-client](https://github.com/privchat/koris-client)
 and [koris-protocol](https://github.com/privchat/koris-protocol) repositories
 own the Rust implementations. This workspace re-exports the same types. The internal Raft protobuf crate stays server-only.
+
+## Raft peers
+
+Port 2380 speaks msgtrans Peer Binary 1 exclusively. Stored peer URL schemes select plaintext loopback (`http`) or mutual TLS (`https`). They do not select an HTTP server. Use a dedicated peer CA. Issue a unique leaf per member with a DNS or IP SAN matching its advertised host, both client and server authentication usages, and exactly one CN of the form `member-<decimal node ID>`. Use the persisted ID for a returning member and the ID assigned by MemberAdd for a joining member.
+
+Configure `--peer-cert-file`, `--peer-key-file`, `--peer-trusted-ca-file`, `--peer-client-cert-auth` and the same deployment-specific `--initial-cluster-token` on every TLS member, including restarts. Set listen, advertised and initial peer URLs consistently. A token identifies the deployment. The certificates authenticate its members.
+
+Switch from older peer transports during a coordinated outage. Stop writes, wait for replication, back up each store, stop all members, then upgrade together. Resume writes only after quorum, a leader and matching revisions are verified. Never mix transports or restore a stale backup over newer commits. See [the peer contract](SPEC.md#peer-binary-1).

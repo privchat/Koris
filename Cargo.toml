@@ -28,6 +28,7 @@ repository = "https://github.com/privchat/Koris"
 homepage = "https://github.com/privchat/Koris"
 
 [workspace.dependencies]
+msgtrans = { git = "https://github.com/zoujiaqing/msgtrans.git", rev = "533505f5e04561aa70d4af054667aeaeff52dd34", default-features = false, features = ["tcp-tls"] }
 criterion = { version = "0.5", features = ["async_tokio"] }
 argon2 = "0.5"
 rand = "0.8"
