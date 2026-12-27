@@ -83,4 +83,5 @@ RT-06、08 已在 macOS ARM64 验证回环 TLS、错误 CA 拒绝、鉴权写入
 
 - [x] P0-1 / P0-2 [验收记录](docs/benchmarks/p01.md)，macOS 全量 578 通过、2 默认忽略。
 - [x] macOS ARM64 实机单节点重启换证。回环与非回环各 9 阶段全部通过。Kotlin CA、Rust CA 和 Rust 多 SPKI pin 验证双信任、撤旧、撤旧前后回滚和最终收敛，复查 Watch、租约和配置。三节点故障切换另测通过。
-- [ ] 多节点逐台滚动换证、在途请求失败率与恢复时间。Kotlin SPKI 入口、Kotlin 错误 SAN 独立负例未覆盖。
+- [x] Kotlin CA + SAN + 多 SPKI，错误 IP SAN（同一公钥）与错误 pin 独立拒绝。回环三节点逐台换证三轮，恢复时间和探针失败计数见 SPEC。
+- [ ] 多主机环境持续并发业务流量及在途请求中断分布。评估换领导节点前主动移交对恢复时间的影响。
