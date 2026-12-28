@@ -26,15 +26,16 @@ def member(name):
     return max(value & 0x7fffffffffffffff, 1)
 
 
-def certificates(root, names):
+def certificates(root, names, addresses=None):
     def openssl(*args):
         subprocess.run(["openssl", *args], cwd=root, check=True, stdout=subprocess.DEVNULL)
 
     key = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
     openssl("req", "-new", "-x509", *key, "-days", "1", "-subj", "/CN=peer-soak",
             "-keyout", "ca.key", "-out", "ca.crt", "-addext", "basicConstraints=critical,CA:TRUE")
-    (root / "ext").write_text("subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth,clientAuth\n")
     for name in names:
+        host = addresses[name] if addresses else "127.0.0.1"
+        (root / "ext").write_text(f"subjectAltName=IP:{host}\nextendedKeyUsage=serverAuth,clientAuth\n")
         openssl("req", "-new", *key, "-subj", f"/CN=member-{member(name)}",
                 "-keyout", name + ".key", "-out", name + ".csr")
         openssl("x509", "-req", "-in", name + ".csr", "-CA", "ca.crt", "-CAkey", "ca.key",

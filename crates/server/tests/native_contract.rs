@@ -11,22 +11,22 @@ struct Fixture {
 async fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let server = spawned::spawn_koris(&["--data-dir".as_ref(), dir.path().as_os_str()]).await;
-    let client = Client::connect(
-        format!("{}:{}", server.host, server.client_port)
-            .parse()
-            .unwrap(),
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    tokio::time::timeout(Duration::from_secs(15), async {
-        while client.get(b"ready").await.is_err() {
-            tokio::time::sleep(Duration::from_millis(50)).await
+    let addr = format!("{}:{}", server.host, server.client_port).parse().unwrap();
+    // The TCP probe can succeed before the first negotiated connection is ready.
+    // Retry only the read-only startup probe, never the operation under test.
+    let client = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Ok(client) = Client::connect(addr, None, None).await {
+                if client.get(b"ready").await.is_ok() {
+                    break client;
+                }
+                let _ = client.disconnect().await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("Koris readiness timed out:\n{}", server.log_tail()));
     Fixture {
         client,
         _server: server,

@@ -94,3 +94,7 @@ jobs:
             echo "::endgroup::"
           done
           exit "$result"
+      - name: Exercise slow peer, isolated leader and majority recovery
+        timeout-minutes: 7
+        run: |
+          sudo python3 -Bu tools/peer-partition.py target/release/koris sdk/build/bin/linuxX64/debugTest/test.kexe
