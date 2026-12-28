@@ -7,6 +7,8 @@ import signal
 import subprocess as sp
 import sys
 import tempfile
+import urllib.request
+import re
 import time
 
 server, interop, native, shim = [Path(p).resolve(strict=True) for p in sys.argv[1:]]
@@ -71,6 +73,13 @@ def scenario(index):
                 if (driver.returncode == 0 or "koris error 8" not in output
                         or "koris error 4" in output or stats["fsync_max_ms"] < 2250):
                     raise RuntimeError(output[:1600])
+                with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+                        f"http://127.0.0.1:{metrics}/metrics", timeout=5) as response:
+                    body = response.read().decode()
+                def gauge(name):
+                    return float(re.search(rf"^koris_proposal_{name}\s+([0-9.e+-]+)", body, re.M)[1])
+                if gauge("expired_total") < 1 or gauge("wait_max_us") < 2_000_000:
+                    raise RuntimeError("missing pre-Raft expiry evidence")
                 # This is a fresh workload. Never count a refusal as a completed write.
                 time.sleep(3)
                 rev = peer["sample"](metrics, node)["revision"]

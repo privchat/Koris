@@ -20,8 +20,8 @@ name = "koris"
 path = "src/main.rs"
 
 [dependencies]
-koris-protocol = { git = "https://github.com/privchat/koris-protocol.git", rev = "50989f547d427142e902ca89b30cdd5a57e4be89" }
-koris-client = { git = "https://github.com/privchat/koris-client.git", rev = "d0e7010dee125c3f6b394944e7ad02102c5734de", optional = true }
+koris-protocol = { git = "https://github.com/privchat/koris-protocol.git", rev = "e5677ed1080e120d5edaf899ddace8f2df065f60" }
+koris-client = { git = "https://github.com/privchat/koris-client.git", rev = "c08df2d0ca01a159cd83c5c73095ac2b5036863d", optional = true }
 msgtrans = { workspace = true, optional = true }
 async-trait = { version = "0.1", optional = true }
 tower = { version = "0.5", features = ["util"], optional = true }

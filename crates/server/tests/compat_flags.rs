@@ -7,11 +7,6 @@ use koris_domain::api as pb;
 mod native_client;
 use native_client::KvClient;
 
-async fn port() -> u16 {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    l.local_addr().unwrap().port()
-}
-
 /// Start the binary with `extra` flags and `env`; its log (stdout, where
 /// tracing's fmt writes) goes to a file.
 async fn start(
@@ -19,7 +14,12 @@ async fn start(
     extra: &[&str],
     env: &[(&str, &str)],
 ) -> (tokio::process::Child, String, std::path::PathBuf) {
-    let (cp, pp) = (port().await, port().await);
+    // Hold both reservations together so the OS cannot return the same port twice.
+    let client = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cp = client.local_addr().unwrap().port();
+    let pp = peer.local_addr().unwrap().port();
+    let stderr = dir.join("startup.stderr");
     let log = dir.join("fastetcd.log");
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_koris"));
     cmd.arg("--data-dir")
@@ -30,11 +30,13 @@ async fn start(
         .args(extra)
         .env_remove("RUST_LOG")
         .stdout(std::fs::File::create(&log).unwrap())
-        .stderr(std::process::Stdio::null());
+        .stderr(std::fs::File::create(&stderr).unwrap())
+        .kill_on_drop(true);
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let child = cmd.spawn().unwrap();
+    drop((client, peer));
+    let mut child = cmd.spawn().unwrap();
     let ep = format!("http://127.0.0.1:{cp}");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
@@ -43,7 +45,11 @@ async fn start(
                 break;
             }
         }
-        assert!(tokio::time::Instant::now() < deadline, "fastetcd did not come up");
+        let exit = child.try_wait().unwrap();
+        if exit.is_some() || tokio::time::Instant::now() >= deadline {
+            let diagnostic = std::fs::read_to_string(&stderr).unwrap_or_default();
+            panic!("Koris startup failed (client={cp}, peer={pp}, exit={exit:?}): {diagnostic}");
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     (child, ep, log)

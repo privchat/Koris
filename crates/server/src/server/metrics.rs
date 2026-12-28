@@ -151,6 +151,11 @@ pub struct Metrics {
     pub proposal_batches_total: Counter,
     pub proposals_batched_total: Counter,
     pub proposals_single_total: Counter,
+    pub proposal_cancelled_total: Counter,
+    pub proposal_expired_total: Counter,
+    pub proposal_rejected_total: Counter,
+    pub proposal_wait_max_us: Gauge,
+    pub proposal_queue_depth: Gauge,
     pub lease_renewals_total: Family<Vec<(String, String)>, Counter>,
     pub lease_promotions_total: Counter,
     pub cache: CacheMetrics,
@@ -208,6 +213,11 @@ impl Metrics {
         let proposal_batches_total = Counter::default();
         let proposals_batched_total = Counter::default();
         let proposals_single_total = Counter::default();
+        let proposal_cancelled_total = Counter::default();
+        let proposal_expired_total = Counter::default();
+        let proposal_rejected_total = Counter::default();
+        let proposal_wait_max_us = Gauge::default();
+        let proposal_queue_depth = Gauge::default();
         let lease_renewals_total: Family<Vec<(String, String)>, Counter> = Family::default();
         let lease_promotions_total = Counter::default();
         let m = Arc::new(Self {
@@ -246,6 +256,11 @@ impl Metrics {
             proposal_batches_total: proposal_batches_total.clone(),
             proposals_batched_total: proposals_batched_total.clone(),
             proposals_single_total: proposals_single_total.clone(),
+            proposal_cancelled_total: proposal_cancelled_total.clone(),
+            proposal_expired_total: proposal_expired_total.clone(),
+            proposal_rejected_total: proposal_rejected_total.clone(),
+            proposal_wait_max_us: proposal_wait_max_us.clone(),
+            proposal_queue_depth: proposal_queue_depth.clone(),
             lease_renewals_total: lease_renewals_total.clone(),
             lease_promotions_total: lease_promotions_total.clone(),
             cache: CacheMetrics::new(),
@@ -472,6 +487,11 @@ impl Metrics {
                 "Proposals that went as a log entry of their own",
                 proposals_single_total,
             );
+            reg.register("koris_proposal_queue_depth", "Reserved and queued channel slots excluding dequeued proposals", proposal_queue_depth);
+            reg.register("koris_proposal_wait_max_us", "Peak time before Raft submission in microseconds", proposal_wait_max_us);
+            reg.register("koris_proposal_rejected", "Mutations refused at queue admission", proposal_rejected_total);
+            reg.register("koris_proposal_expired", "Mutations refused after waiting", proposal_expired_total);
+            reg.register("koris_proposal_cancelled", "Mutations abandoned before submission", proposal_cancelled_total);
             reg.register(
                 "fastetcd_lease_renewals",
                 "Lease keep-alives renewed as the leader, by path (ram, or raft while a member is older than 1.23)",
@@ -605,6 +625,11 @@ impl Metrics {
             let s = p.stats();
             catch_up(&self.proposal_batches_total, s.batches.load(Ordering::Relaxed));
             catch_up(&self.proposals_batched_total, s.batched.load(Ordering::Relaxed));
+            self.proposal_queue_depth.set(p.queued() as i64);
+            self.proposal_wait_max_us.set(s.wait_max_us.load(Ordering::Relaxed) as i64);
+            catch_up(&self.proposal_rejected_total, s.rejected.load(Ordering::Relaxed));
+            catch_up(&self.proposal_expired_total, s.expired.load(Ordering::Relaxed));
+            catch_up(&self.proposal_cancelled_total, s.cancelled.load(Ordering::Relaxed));
             catch_up(&self.proposals_single_total, s.single.load(Ordering::Relaxed));
         }
         let l = state.lessor.stats();

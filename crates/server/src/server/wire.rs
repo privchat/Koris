@@ -41,27 +41,57 @@ impl Admission {
     }
 
     pub async fn announce(&self, server: &TransportServer) {
-        use futures::StreamExt;
         // Atomically withdraw readiness and freeze enrolment before fan-out.
         let Some(listeners) = self.listeners.lock().unwrap().take() else { return };
         if listeners.is_empty() {
             return;
         }
         let notice = protocol::response(&json!({"result":{"errors":["DRAINING"]}})).unwrap();
-        let delivery = futures::stream::iter(listeners).for_each_concurrent(32, |sid| {
+        let missed = notify_bounded(listeners, |sid| {
             let send = server.send_with_options(
                 sid, notice.clone().into(), msgtrans::SendOptions::new().biz_type(BizType::Status as u8),
             );
-            async move {
-                let _ = tokio::time::timeout(Duration::from_millis(50), send).await;
-            }
-        });
-        if tokio::time::timeout(Duration::from_millis(250), delivery).await.is_err() {
-            tracing::warn!("maintenance notification budget exhausted");
+            async move { send.await.is_ok() }
+        }).await;
+        if missed > 0 {
+            tracing::warn!(missed, "maintenance notices failed or exceeded delivery budget");
         }
         // Let already admitted clients switch routes before fencing calls.
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+// No detached work after drain. Count failed, timed-out and unstarted sends.
+async fn notify_bounded<T, F: std::future::Future<Output = bool>>(
+    listeners: impl IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
+    send: impl Fn(T) -> F,
+) -> usize {
+    use futures::StreamExt;
+    let listeners = listeners.into_iter();
+    let mut missed = listeners.len();
+    let delivery = async {
+        let sends = futures::stream::iter(listeners).map(|id| {
+            tokio::time::timeout(Duration::from_millis(50), send(id))
+        }).buffer_unordered(32);
+        tokio::pin!(sends);
+        while let Some(result) = sends.next().await {
+            if matches!(result, Ok(true)) { missed -= 1; }
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_millis(250), delivery).await;
+    missed
+}
+
+#[tokio::test]
+async fn slow_listener_does_not_block_ready_peers() {
+    let missed = notify_bounded(0usize..100, |id| async move {
+        if id == 0 { std::future::pending::<()>().await; }
+        id != 1
+    }).await;
+    assert_eq!(missed, 2);
+    let missed = tokio::time::timeout(Duration::from_secs(2),
+        notify_bounded(0usize..4096, |_| std::future::pending())).await.unwrap();
+    assert_eq!(missed, 4096);
 }
 
 #[derive(Clone)]
@@ -215,7 +245,12 @@ impl SessionHandler for Handler {
             Some(Ok(permit)) if packet.biz_type() != BizType::Hello as u8
                 || !self.admission.as_ref().is_some_and(|a| a.draining()) => Some(permit),
             Some(_) => {
-                let _ = r.respond(protocol::response(&error(14, "member draining")).unwrap()).await;
+                let failure = if self.admission.as_ref().is_some_and(|a| a.draining()) {
+                    error(14, "member draining")
+                } else {
+                    error(8, "request capacity exhausted")
+                };
+                let _ = r.respond(protocol::response(&failure).unwrap()).await;
                 return;
             }
             None => None,

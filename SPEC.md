@@ -383,3 +383,40 @@ Linux ARM64 Release 虚拟机（4 vCPU、6 GiB，glibc 观测器通过 LD_PRELOA
 ### RP-13 验收记录（Linux ARM64 共享虚拟机）
 
 4 vCPU、6 GiB，Release，8 worker × 8 轮。history 组含空载对照和 5 个各 16 万次写入场景，cache 组 9 个各 9.6 万次，共 166.4 万次业务写入。两组顺序执行，组内并发，约 81 分钟。所有场景休息期 FD 相对初始值最大增量为 0，结束时 watcher 为 0。history 组 Watch 最终 trim 后 RSS 为 155212 KiB，启用压缩为 52820 KiB。该数据仅用于同组对照，不代表生产内存上限。采样记录的 WAL 同步最大值 366.183 ms，秒级阻塞另用故障注入覆盖。真实多主机与独占物理机 NVMe 待验。
+
+### RP-14 / RP-15 / K-07C
+
+- RP-14 保持 Binary 1。仅直接业务写入的错误 8 且诊断字节精确为 ASCII `proposal queue saturated` 或 `request capacity exhausted` 表示此提案未进入 Raft。其他 8 包括编码响应超限，不能证明写入失败。4、14、传输中断也不能证明未提交。SDK 不自动重放写操作。单一 FIFO 保留 32 个内部准入槽，不越序，不保证存储停顿时的完成时间。
+- RP-15 先停止接纳维护订阅，再限并发通知。单个慢连接不得拖住其他连接，通知超预算后仍能进入排空。验收同时检查通知缺失、独立 Watch 恢复和显式租约认领，禁止隐式重放。
+- K-07C 按峰值 revision/s、离线回放秒数和实测驻留成本评估保留量。验证保留不足触发重同步、压缩后的 FD 和 Watch 回收。真实多主机和独占 NVMe 待验。
+
+#### RP-14 验收接口
+
+- 未排空但请求入口已满时，分发前返回 8 和 `request capacity exhausted`。排空仍返回 14。单次写失败交给 Rust 的 `WriteFailure::classify(&err)` 或 Kotlin 的 `WriteFailure.classify(err)`。先传播协程取消。仅 RejectedBeforeRaft 可在调用方剩余期限内考虑退避。Capacity、OutcomeUnknown、Other 均无自动重放许可。对结果未知的写先以业务版本、CAS 或读回核对。
+- `koris_proposal_queue_depth` 为通道当前占用量，包含已预留的槽，排除已出队批次。`koris_proposal_wait_max_us` 为进程启动以来提交前等待峰值，含过期提案，不是分位数。用 `koris_proposal_rejected_total`、`koris_proposal_expired_total` 和 `koris_proposal_cancelled_total` 的增量区分准入不足、超出两秒队列预算和调用方离开。已进入 Raft 的提案不被取消。
+- Apply 和 Txn 使用数据准入，其他日志项可用预留容量。预留仅作用于提案通道，不保证共享入口、CPU 或磁盘完全阻塞时仍能续约。
+
+#### RP-15 验收接口
+
+通知同时最多发送 32 份，每份 50 ms，整轮 250 ms。全局期限包含等待发送的时间，未启动、失败、超时按未送达计数，不等待远端确认。无论通知是否到达，都须通过断连或状态检查摘除成员。测试同时覆盖单个阻塞、发送失败、4096 个永久阻塞、单 Watch 预算竞争和错过通知后恢复。Watch 名额由任务退出释放，重新订阅应使用新 ID。会话未断开时不应因 Watch 被拒绝而重建租约。
+
+#### K-07C 容量模型（补充既有游标恢复验收）
+
+用同一机器、相同键和值大小、并发和缓存参数跑 K-07 history 八轮。将 put、put-compact、watch、watch-compact 四份 JSONL 放在同一目录。示例预算为 1 GiB，预留 256 MiB，压缩检查间隔 15 秒，另假设 5 秒执行延迟。实际使用应换成现场测量值。
+
+```sh
+python3 tools/capacity.py build/k07 --peak-revisions-per-sec 250 \
+  --replay-window-secs 60 --compaction-lag-secs 20 \
+  --memory-mib 1024 --reserve-mib 256
+```
+
+服务端已有参数按峰值 revision/s × 离线秒数保留历史。模型另计峰值速率 × 压缩滞后秒数。分别对 Put、Watch 取八轮休息末端未压缩与压缩 RSS 差除以多保留的 revision，取最大正斜率。以压缩组采样峰值加完整峰值历史成本估算，基线已含小窗口，故有意重复计入。退出码 0 表示估算在输入预算内，1 表示超预算，2 表示无法估算。超过实测跨度标记 extrapolated。正余量不能替代实机验收。
+
+每次调整活跃键数、事务大小、并发连接、Watch、租约规模、缓存或磁盘后需重新校准。固定缓存建议用现有 --cache-budget-bytes，按 60/20/20 近似分配给页面、值和 WAL。--watch-budget 单独限额。RSS 采样可能漏过短峰，压缩长期落后、基线增长或重同步风暴会使模型失效。保留窗口仅按 revision 计数，不承诺固定时间可回放。
+
+#### 本轮本地验收（Linux ARM64 共享虚拟机，4 vCPU、6 GiB）
+
+- 三实例注入通过。Put 组 WAL 最大同步 2258 ms，观察到过期计数和至少 2 秒的提交前等待，解除后新增 800 个 revision。Session 组确实触发补探测，Watch 延迟组仍完成 800 次写入。隔离原 Leader 后 3.501 秒观测到多数派新 Leader，少数派写入未确认，恢复后收敛至 601。另跑三组并发三节点 350/450/450 ms 延迟。
+- macOS 真实服务进程联调。Rust 和 Kotlin 分别用 3 秒和 8 秒租约，在唯一 Watch 名额被占用时等待 4 秒和 9 秒，确认仍在线，释放名额后在原连接收到刷新提示并撤销租约。滚动换证、计划退出、异常断连、无多数派降级通过。计划退出和异常断连分别读回 1141、1169 次确认写入，观测到相邻成功写读最大间隔 1585、4062 ms。此为单次观测，不是恢复时间保证。
+- Linux Release history 六组、cache 九组，每组八轮，先后约 82 分钟。五个活跃 history 场景各 16 万次，九个 cache 场景各 9.6 万次，合计 166.4 万次写入。普通负载的提案拒绝、过期、取消、Watch 重同步和滞后取消计数均为 0，提交前最大等待 806275 µs。各组休息期 FD 相对初始值最大增量为 0，末次 Watcher 为 0。history 中 Watch 的 trim 后 RSS 未压缩 210028 KiB，保留 1000 revision 时 40904 KiB。
+- 上述容量示例按本轮数据估算，保留 15000 revision，含压缩滞后的峰值 20000。Put、Watch 的最大配对斜率为 1834、1913 字节/revision，估算分别为 78.2、82.8 MiB。250 revision/s 与 1 GiB 是模型输入，不能据此承诺实际吞吐或机器规格。

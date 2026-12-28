@@ -196,6 +196,10 @@ impl BatchGate {
 /// What the proposer has proposed (for `/metrics` and tests).
 #[derive(Default, Debug)]
 pub struct ProposerStats {
+    pub rejected: AtomicU64,
+    pub expired: AtomicU64,
+    pub cancelled: AtomicU64,
+    pub wait_max_us: AtomicU64,
     /// `Batch` entries proposed.
     pub batches: AtomicU64,
     /// Proposals that went in them.
@@ -242,6 +246,10 @@ impl Proposer {
     }
 
     /// What has been proposed so far.
+    pub fn queued(&self) -> usize {
+        self.tx.max_capacity() - self.tx.capacity()
+    }
+
     pub fn stats(&self) -> &ProposerStats {
         &self.stats
     }
@@ -253,16 +261,31 @@ impl Proposer {
         let pending = Pending { queued: Instant::now(), entry, bytes, reply };
         let stopped = || ProposeError::Failed("proposer stopped".into());
         if pending.is_mutation() {
-            self.tx.try_send(pending).map_err(|e| match e {
-                mpsc::error::TrySendError::Full(_) => ProposeError::Overloaded,
-                mpsc::error::TrySendError::Closed(_) => stopped(),
-            })?;
+            let slot = mutation_slot(&self.tx, &self.stats)?;
+            slot.send(pending);
         } else {
             // Do not discard internal maintenance work when the data queue fills.
             self.tx.send(pending).await.map_err(|_| stopped())?;
         }
         rx.await
             .unwrap_or_else(|_| Err(ProposeError::Failed("proposer dropped the proposal".into())))
+    }
+}
+
+// Reserve before checking capacity so concurrent writers cannot consume
+// the control headroom. One FIFO still orders all accepted commands.
+const CONTROL_SLOTS: usize = 32;
+fn mutation_slot<'a, T>(tx: &'a mpsc::Sender<T>, stats: &ProposerStats)
+    -> Result<mpsc::Permit<'a, T>, ProposeError>
+{
+    match tx.try_reserve() {
+        Ok(slot) if tx.capacity() >= CONTROL_SLOTS => Ok(slot),
+        Err(mpsc::error::TrySendError::Closed(_)) =>
+            Err(ProposeError::Failed("proposer stopped".into())),
+        _ => {
+            stats.rejected.fetch_add(1, Ordering::Relaxed);
+            Err(ProposeError::Overloaded)
+        }
     }
 }
 
@@ -298,8 +321,9 @@ async fn run(
             let guard = hold.clone().read_owned().await;
             stats.single.fetch_add(1, Ordering::Relaxed);
             let raft = raft.clone();
+            let counters = stats.clone();
             tokio::spawn(async move {
-                submit(&raft, vec![first]).await;
+                submit(&raft, vec![first], &counters).await;
                 drop(slot);
                 drop(guard);
             });
@@ -337,8 +361,9 @@ async fn run(
         // failed (#237).
         let guard = hold.clone().read_owned().await;
         let raft = raft.clone();
+        let counters = stats.clone();
         tokio::spawn(async move {
-            submit(&raft, batch).await;
+            submit(&raft, batch, &counters).await;
             drop(guard);
             drop(permit);
         });
@@ -358,27 +383,33 @@ impl From<ClientWriteError> for ProposeError {
     }
 }
 
-fn admit(batch: &mut Vec<Pending>, now: Instant) {
-    let stale = |p: &Pending| {
-        p.is_mutation()
-            && (p.reply.is_closed() || now.duration_since(p.queued) >= QUEUE_BUDGET)
-    };
-    if !batch.iter().any(stale) {
-        return;
-    }
-    // Keep the relative order of survivors and their response channels.
-    *batch = std::mem::take(batch).into_iter().filter_map(|p| {
-        if stale(&p) {
-            let _ = p.reply.send(Err(ProposeError::Overloaded));
-            None
-        } else {
-            Some(p)
+fn admit(batch: &mut Vec<Pending>, now: Instant, stats: &ProposerStats) {
+    let mut max_us = 0;
+    // Stable in-place partition on the workspace MSRV. Only rejected
+    // entries move out of order, and no replacement channels are allocated.
+    let mut kept = 0;
+    for i in 0..batch.len() {
+        let p = &batch[i];
+        let wait = now.duration_since(p.queued);
+        max_us = max_us.max(wait.as_micros() as u64);
+        if !p.is_mutation() || (!p.reply.is_closed() && wait < QUEUE_BUDGET) {
+            if i != kept { batch.swap(i, kept); }
+            kept += 1;
         }
-    }).collect();
+    }
+    for p in batch.drain(kept..) {
+        if p.reply.is_closed() {
+            stats.cancelled.fetch_add(1, Ordering::Relaxed);
+        } else {
+            stats.expired.fetch_add(1, Ordering::Relaxed);
+            let _ = p.reply.send(Err(ProposeError::Overloaded));
+        }
+    }
+    stats.wait_max_us.fetch_max(max_us, Ordering::Relaxed);
 }
 
-async fn submit(raft: &Raft<TypeConfig>, mut batch: Vec<Pending>) {
-    admit(&mut batch, Instant::now());
+async fn submit(raft: &Raft<TypeConfig>, mut batch: Vec<Pending>, stats: &ProposerStats) {
+    admit(&mut batch, Instant::now(), stats);
     if batch.is_empty() {
         return;
     }
@@ -418,6 +449,18 @@ mod admission_tests {
     use super::*;
 
     #[test]
+    fn internal_commands_keep_fifo_capacity() {
+        let (tx, mut rx) = mpsc::channel(CONTROL_SLOTS + 1);
+        let stats = ProposerStats::default();
+        mutation_slot(&tx, &stats).unwrap().send(0);
+        assert!(matches!(mutation_slot(&tx, &stats), Err(ProposeError::Overloaded)));
+        assert_eq!(stats.rejected.load(Ordering::Relaxed), 1);
+        for i in 1..=CONTROL_SLOTS { tx.try_send(i).unwrap(); }
+        for i in 0..=CONTROL_SLOTS { assert_eq!(rx.try_recv().unwrap(), i); }
+        assert!(mutation_slot(&tx, &stats).is_ok());
+    }
+
+    #[test]
     fn drop_only_unsubmitted_stale_mutations_in_order() {
         let now = Instant::now();
         let mut receivers = Vec::new();
@@ -436,7 +479,11 @@ mod admission_tests {
             }
         }).collect();
         receivers[3].close();
-        admit(&mut batch, now);
+        let stats = ProposerStats::default();
+        admit(&mut batch, now, &stats);
+        assert_eq!(stats.cancelled.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.expired.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.wait_max_us.load(Ordering::Relaxed), QUEUE_BUDGET.as_micros() as u64);
         assert_eq!(batch.iter().map(|p| p.bytes).collect::<Vec<_>>(), [0, 2, 4]);
         assert!(matches!(receivers[1].try_recv(), Ok(Err(ProposeError::Overloaded))));
     }
