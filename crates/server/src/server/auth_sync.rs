@@ -1,5 +1,5 @@
 //! Replicated auth (fastetcd#32): when an auth change may be proposed,
-//! proposing one, and the `FastetcdAdmin` service that shows and
+//! proposing one, and the `Admin` service that shows and
 //! converges members' auth state.
 //!
 //! Auth changes are raft log entries (`FastetcdLogEntry::Auth`), applied
@@ -31,13 +31,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use koris_proto::fastetcd_admin as apb;
-use koris_proto::fastetcd_admin::fastetcd_admin_server::FastetcdAdmin;
+use koris_domain::admin as apb;
+use koris_domain::admin::admin_server::Admin;
 use koris_raft::types::{AuthSyncRequest, AuthSyncResponse, NodeId};
 use koris_raft::{auth_status, AuthSyncError, FastetcdLogEntry, FastetcdLogResponse};
 use koris_storage::mvcc::auth::{AuthApplyError, AuthOp};
 use tokio::sync::Mutex;
-use tonic::{Request, Response, Status};
+use koris_domain::{Request, Response, Status};
 
 use crate::server::auth::AuthState;
 use crate::server::authz::{require_root, UserIdentity};
@@ -283,7 +283,7 @@ fn member_pb(s: &Surveyed) -> apb::AuthMember {
     m
 }
 
-/// `FastetcdAdmin` on the client port.
+/// `Admin` on the client port.
 #[derive(Clone)]
 pub struct AdminService {
     state: Arc<ServerState>,
@@ -300,8 +300,8 @@ impl AdminService {
     }
 }
 
-#[tonic::async_trait]
-impl FastetcdAdmin for AdminService {
+#[async_trait::async_trait]
+impl Admin for AdminService {
     async fn auth_members(
         &self,
         req: Request<apb::AuthMembersRequest>,

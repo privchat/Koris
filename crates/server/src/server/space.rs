@@ -40,7 +40,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tonic::Status;
+use koris_domain::Status;
 
 use crate::server::state::ServerState;
 
@@ -986,7 +986,7 @@ mod tests {
         assert!(g.check_write().is_ok());
         g.update_alarm(pct_ppm(99), 990, 1000);
         let err = g.check_write().expect_err("write must be refused");
-        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(err.code(), koris_domain::Code::ResourceExhausted);
         assert_eq!(err.message(), ERR_NO_SPACE);
         g.disarm_nospace();
         assert!(g.check_write().is_ok(), "disarm must let writes through");

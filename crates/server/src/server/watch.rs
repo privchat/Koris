@@ -34,14 +34,14 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::watch_server::Watch;
-use koris_proto::mvccpb;
+use koris_domain::api as pb;
+use koris_domain::api::watch_server::Watch;
+use koris_domain::records;
 use koris_storage::mvcc::{EventBatch, EventKind, MvccEvent};
 use tokio::sync::{mpsc, Mutex};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt};
-use tonic::{Request, Response, Status, Streaming};
+use koris_domain::{Request, Response, Status, Streaming};
 
 use crate::server::authz::{authorize, RequiredPerm, UserIdentity};
 use crate::server::conv::record_to_kv;
@@ -108,7 +108,7 @@ pub fn parse_go_duration(v: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs_f64(total))
 }
 
-#[tonic::async_trait]
+#[async_trait::async_trait]
 impl Watch for WatchService {
     type WatchStream = Pin<Box<dyn Stream<Item = Result<pb::WatchResponse, Status>> + Send>>;
 
@@ -190,12 +190,12 @@ impl Watcher {
         }
     }
 
-    fn to_pb(&self, e: &MvccEvent) -> mvccpb::Event {
+    fn to_pb(&self, e: &MvccEvent) -> records::Event {
         let event_type = match e.kind {
-            EventKind::Put => mvccpb::event::EventType::Put as i32,
-            EventKind::Delete => mvccpb::event::EventType::Delete as i32,
+            EventKind::Put => records::event::EventType::Put as i32,
+            EventKind::Delete => records::event::EventType::Delete as i32,
         };
-        mvccpb::Event {
+        records::Event {
             r#type: event_type,
             kv: Some(record_to_kv(&e.kv)),
             prev_kv: if self.prev_kv {
@@ -253,7 +253,7 @@ async fn replay_history(
     };
 
     let header = response_header(state, upto).await;
-    let mut chunk: Vec<mvccpb::Event> = Vec::new();
+    let mut chunk: Vec<records::Event> = Vec::new();
     let mut chunk_bytes = 0usize;
     let mut chunk_rev = 0i64;
     for e in &events {
@@ -281,12 +281,10 @@ async fn replay_history(
     Ok(Replay::Done)
 }
 
-/// etcd's `--max-request-bytes` default (`embed.DefaultMaxRequestBytes`),
-/// the fragment size when the flag is not set.
-pub const DEFAULT_FRAGMENT_BYTES: usize = 3 * 512 * 1024;
+/// The configured threshold is exclusive. Binary 1 accepts a frame of
+/// exactly LIMIT bytes, including subscription metadata.
+const DEFAULT_FRAGMENT_BYTES: usize = crate::protocol::LIMIT + 1;
 
-/// Send an events response, split as etcd's `sendFragments` does when
-/// the watcher asked for fragments (#58).
 async fn send_events(
     state: &Arc<ServerState>,
     tx: &mpsc::Sender<Result<pb::WatchResponse, Status>>,
@@ -298,46 +296,44 @@ async fn send_events(
     }
     let max = state
         .max_request_bytes
-        .map_or(DEFAULT_FRAGMENT_BYTES, |m| m as usize);
+        .map_or(DEFAULT_FRAGMENT_BYTES, |m| DEFAULT_FRAGMENT_BYTES.min(m as usize));
     for part in fragments(resp, max) {
         tx.send(Ok(part)).await.map_err(|_| ())?;
     }
     Ok(())
 }
 
-/// etcd's `sendFragments` (release-3.5 `v3rpc/watch.go`): a response of
-/// `max` encoded bytes or more with two or more events becomes responses
-/// of whole events, in order, each under `max` unless one event alone is
-/// over it; every one but the last has `fragment: true`, and clientv3
-/// joins them back into one.
+/// Preserve event order and the last-fragment marker. Bisect only oversized
+/// batches, so a long stream never re-encodes every growing prefix.
+/// An indivisible event reaches the wire size guard as a single item.
 pub fn fragments(resp: pb::WatchResponse, max: usize) -> Vec<pb::WatchResponse> {
-    use prost::Message;
-    if resp.encoded_len() < max || resp.events.len() < 2 {
-        return vec![resp];
-    }
-    let mut empty = resp;
-    let mut events: std::collections::VecDeque<_> = std::mem::take(&mut empty.events).into();
-    empty.fragment = true;
     let mut out = Vec::new();
-    while !events.is_empty() {
-        let mut cur = empty.clone();
-        while let Some(ev) = events.pop_front() {
-            cur.events.push(ev);
-            if cur.events.len() > 1 && cur.encoded_len() >= max {
-                events.push_front(cur.events.pop().expect("just pushed"));
-                break;
-            }
+    let mut pending = vec![resp];
+    while let Some(mut part) = pending.pop() {
+        if part.events.len() <= 1 || push_size(&part) < max {
+            out.push(part);
+            continue;
         }
-        cur.fragment = !events.is_empty();
-        out.push(cur);
+        let mut events = std::mem::take(&mut part.events);
+        let mut right = part.clone();
+        right.events = events.split_off(events.len() / 2);
+        part.events = events;
+        part.fragment = true;
+        pending.push(right);
+        pending.push(part);
     }
     out
+}
+
+fn push_size(response: &pb::WatchResponse) -> usize {
+    crate::protocol::push(1, &serde_json::json!({"result":response}))
+        .map_or(usize::MAX, |bytes| bytes.len())
 }
 
 fn events_response(
     header: pb::ResponseHeader,
     watch_id: i64,
-    events: Vec<mvccpb::Event>,
+    events: Vec<records::Event>,
 ) -> pb::WatchResponse {
     pb::WatchResponse {
         header: Some(header),
@@ -376,10 +372,9 @@ async fn handle_create(
     let mut filter_no_put = false;
     let mut filter_no_delete = false;
     for f in &create.filters {
-        match FilterType::try_from(*f).ok() {
-            Some(FilterType::Noput) => filter_no_put = true,
-            Some(FilterType::Nodelete) => filter_no_delete = true,
-            None => {}
+        match f {
+            FilterType::Noput => filter_no_put = true,
+            FilterType::Nodelete => filter_no_delete = true,
         }
     }
 
@@ -514,7 +509,7 @@ async fn authorize_create(
     )
     .await
     .map_err(|e| match e.code() {
-        tonic::Code::PermissionDenied | tonic::Code::Unauthenticated => {
+        koris_domain::Code::PermissionDenied | koris_domain::Code::Unauthenticated => {
             tracing::debug!(
                 target: "fastetcd::watch",
                 user = ?user.map(|u| &u.name),
@@ -720,13 +715,13 @@ async fn forward_events(
             continue;
         }
         // Collect (watch_id, events) per watcher, advancing cursors.
-        let mut deliveries: Vec<(i64, bool, Vec<mvccpb::Event>)> = Vec::new();
+        let mut deliveries: Vec<(i64, bool, Vec<records::Event>)> = Vec::new();
         for (watch_id, w) in ss.watchers.iter_mut() {
             if batch.revision < w.next_rev {
                 continue;
             }
             w.next_rev = batch.revision + 1;
-            let evts: Vec<mvccpb::Event> = batch
+            let evts: Vec<records::Event> = batch
                 .events
                 .iter()
                 .filter(|e| w.matches_key(&e.kv.key) && w.passes_filter(e))
@@ -851,7 +846,7 @@ async fn progress_notify_ticker(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prost::Message;
+
 
     #[test]
     fn go_durations_parse_as_etcds_flags_take_them() {
@@ -867,10 +862,10 @@ mod tests {
         }
     }
 
-    fn event(i: usize, value_len: usize) -> mvccpb::Event {
-        mvccpb::Event {
-            r#type: mvccpb::event::EventType::Put as i32,
-            kv: Some(mvccpb::KeyValue {
+    fn event(i: usize, value_len: usize) -> records::Event {
+        records::Event {
+            r#type: records::event::EventType::Put as i32,
+            kv: Some(records::KeyValue {
                 key: format!("k{i:04}").into_bytes(),
                 value: vec![b'v'; value_len],
                 mod_revision: 7,
@@ -880,7 +875,7 @@ mod tests {
         }
     }
 
-    fn response(events: Vec<mvccpb::Event>) -> pb::WatchResponse {
+    fn response(events: Vec<records::Event>) -> pb::WatchResponse {
         events_response(pb::ResponseHeader { revision: 7, ..Default::default() }, 3, events)
     }
 
@@ -893,6 +888,21 @@ mod tests {
     }
 
     #[test]
+    fn binary_limit_includes_subscription_and_fragment_metadata() {
+        let input = response(vec![event(1, 64), event(2, 64)]);
+        let size = push_size(&input);
+        assert!(size < crate::protocol::LIMIT);
+        assert_eq!(fragments(input.clone(), size + 1).len(), 1);
+        let parts = fragments(input, size);
+        assert_eq!(parts.len(), 2);
+        for part in parts {
+            let bytes = crate::protocol::push(u64::MAX, &serde_json::json!({"result":part})).unwrap();
+            assert_eq!(bytes.len(), push_size(&part));
+            assert!(bytes.len() < size);
+        }
+    }
+
+    #[test]
     fn a_large_response_splits_into_whole_events_in_order() {
         let events: Vec<_> = (0..100).map(|i| event(i, 1000)).collect();
         let whole = response(events.clone());
@@ -901,7 +911,7 @@ mod tests {
         assert!(parts.len() >= 10, "{} parts", parts.len());
         for (n, p) in parts.iter().enumerate() {
             assert_eq!(p.fragment, n + 1 < parts.len(), "part {n}");
-            assert!(p.encoded_len() < max, "part {n}: {}", p.encoded_len());
+            assert!(push_size(&p) < max, "part {n}: {}", push_size(&p));
             assert_eq!((p.watch_id, p.header), (whole.watch_id, whole.header));
         }
         let joined: Vec<_> = parts.into_iter().flat_map(|p| p.events).collect();

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use koris_proto::etcdserverpb as pb;
+use koris_domain::api as pb;
 mod native_client;
 use native_client::KvClient;
 

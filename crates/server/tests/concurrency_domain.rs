@@ -6,16 +6,16 @@ use common::start_test_server_full;
 
 use std::time::Duration;
 
-use koris_proto::authpb;
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::auth_client::AuthClient;
-use koris_proto::etcdserverpb::lease_client::LeaseClient;
-use koris_proto::v3electionpb as epb;
-use koris_proto::v3electionpb::election_client::ElectionClient;
-use koris_proto::v3lockpb as lpb;
-use koris_proto::v3lockpb::lock_client::LockClient;
-use tonic::metadata::MetadataValue;
-use tonic::{Code, Request};
+use koris_domain::permissions;
+use koris_domain::api as pb;
+use domain::AuthClient;
+use domain::LeaseClient;
+use koris_domain::elections as epb;
+use domain::ElectionClient;
+use koris_domain::locks as lpb;
+use domain::LockClient;
+use axum::http::HeaderValue as MetadataValue;
+use koris_domain::{Code, Request};
 
 async fn grant(endpoint: &str, ttl: i64) -> i64 {
     LeaseClient::connect(endpoint.to_string())
@@ -90,7 +90,7 @@ async fn lock_with_no_lease_gets_a_session_lease() {
 }
 
 /// The next leader value an Observe stream reports.
-async fn next(o: &mut tonic::Streaming<epb::LeaderResponse>) -> String {
+async fn next(o: &mut koris_domain::Streaming<epb::LeaderResponse>) -> String {
     let m = tokio::time::timeout(Duration::from_secs(10), o.message()).await.expect("observe").unwrap().unwrap();
     String::from_utf8(m.kv.unwrap().value).unwrap()
 }
@@ -179,7 +179,7 @@ async fn a_lock_needs_write_on_its_prefix() {
     }
     a.role_grant_permission(pb::AuthRoleGrantPermissionRequest {
         name: "reader".into(),
-        perm: Some(authpb::Permission { perm_type: 0, key: b"lk/".to_vec(), range_end: b"lk0".to_vec() }),
+        perm: Some(permissions::Permission { perm_type: 0, key: b"lk/".to_vec(), range_end: b"lk0".to_vec() }),
     })
     .await
     .unwrap();
@@ -291,8 +291,8 @@ async fn a_waiting_lock_follows_a_snapshot_that_deletes_its_predecessor() {
 /// delete without waiting for a later write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_campaign_observe_and_watch_follow_a_snapshot_that_deletes_the_leader() {
-    use koris_proto::etcdserverpb::watch_client::WatchClient;
-    use koris_proto::mvccpb;
+    use domain::WatchClient;
+    use koris_domain::records;
     let h = start_test_server_full().await;
     let (la, lb) = (grant(&h.endpoint, 60).await, grant(&h.endpoint, 60).await);
     let mut c = ElectionClient::connect(h.endpoint.clone()).await.unwrap();
@@ -343,6 +343,9 @@ async fn a_campaign_observe_and_watch_follow_a_snapshot_that_deletes_the_leader(
             break e;
         }
     };
-    assert_eq!(deleted.r#type, mvccpb::event::EventType::Delete as i32);
+    assert_eq!(deleted.r#type, records::event::EventType::Delete as i32);
     drop(wtx);
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

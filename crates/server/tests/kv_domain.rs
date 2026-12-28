@@ -1,5 +1,5 @@
 //! End-to-end gRPC test: spin up an in-process fastetcd server, drive
-//! the KV service through a tonic gRPC client.
+//! the KV service through the in-process service fixture.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -7,12 +7,10 @@ use std::time::Duration;
 
 use openraft::{Config, Raft};
 use tempfile::tempdir;
-use tokio::time::sleep;
-use tonic::transport::Channel;
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::kv_client::KvClient;
-use koris_proto::etcdserverpb::kv_server::KvServer;
+
+use koris_domain::api as pb;
+use domain::KvClient;
 use koris_raft::kv_log_store::KvLogStore;
 use koris_raft::types::{NodeId, TypeConfig};
 use koris_raft::FastetcdStateMachine;
@@ -105,7 +103,7 @@ async fn wait_for_leader(raft: &Raft<TypeConfig>) {
     }
 }
 
-async fn start_test_server() -> (KvClient<Channel>, tempfile::TempDir) {
+async fn start_test_server() -> (KvClient, tempfile::TempDir) {
     let dir = tempdir().unwrap();
     let path = dir.path().join("kv.redb");
     let engine: Arc<dyn koris_storage::KvStore> = Arc::new(RedbEngine::open(&path).unwrap());
@@ -137,21 +135,11 @@ async fn start_test_server() -> (KvClient<Channel>, tempfile::TempDir) {
 
     // Bind to an ephemeral port (async — tokio doesn't like
     // std::net listeners constructed outside its runtime).
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let mut services=axum::http::Extensions::new();
+    services.insert(kv);
+    let endpoint=crate::domain::register(services);
 
-    tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .add_service(KvServer::new(kv))
-            .serve_with_incoming(incoming)
-            .await
-            .unwrap();
-    });
 
-    // Give the server a moment to start accepting.
-    sleep(Duration::from_millis(50)).await;
-    let endpoint = format!("http://{addr}");
     let client = KvClient::connect(endpoint).await.unwrap();
     (client, dir)
 }
@@ -545,7 +533,7 @@ async fn compact_then_old_revision_errors() {
         })
         .await
         .expect_err("revision 1 should be compacted");
-    assert_eq!(err.code(), tonic::Code::OutOfRange);
+    assert_eq!(err.code(), koris_domain::Code::OutOfRange);
 }
 
 /// fastetcd#50: a Range's header revision is the revision its contents
@@ -627,3 +615,6 @@ async fn range_header_revision_matches_its_contents_under_concurrent_writes() {
     }
     assert!(bad.is_empty(), "{} of {} LISTs inconsistent: {:?}", bad.len(), lists.len(), &bad[..bad.len().min(5)]);
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

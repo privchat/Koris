@@ -10,8 +10,8 @@
 use std::pin::Pin;
 use std::sync::Arc;
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::lease_server::Lease;
+use koris_domain::api as pb;
+use koris_domain::api::lease_server::Lease;
 use koris_raft::lessor::{Renewal, MAX_LEASE_TTL_SECS};
 use koris_raft::network::TtlForwardError;
 use koris_raft::{FastetcdLogEntry, FastetcdLogResponse};
@@ -24,7 +24,7 @@ use tokio::sync::mpsc;
 pub const MIN_LEASE_TTL_SECS: i64 = 2;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt};
-use tonic::{Request, Response, Status, Streaming};
+use koris_domain::{Request, Response, Status, Streaming};
 
 use crate::server::authz::{authorize_keys, RequiredPerm, UserIdentity};
 use crate::server::state::{response_header, ServerState};
@@ -100,7 +100,7 @@ async fn time_to_live(
     }
 }
 
-#[tonic::async_trait]
+#[async_trait::async_trait]
 impl Lease for LeaseService {
     async fn lease_grant(
         &self,
@@ -295,7 +295,7 @@ impl LeaseService {
                     // exist (expired, revoked) with TTL 0, not an error;
                     // clientv3 takes that as the lease being gone (#49).
                     Err(status)
-                        if status.code() == tonic::Code::NotFound
+                        if status.code() == koris_domain::Code::NotFound
                             && status.message() == Refusal::LeaseNotFound.message() =>
                     {
                         let revision = state.sm.mvcc().current_revision().await;

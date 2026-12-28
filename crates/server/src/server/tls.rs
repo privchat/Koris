@@ -13,9 +13,8 @@
 //! `--peer-client-cert-auth` on every member gives mutual TLS between
 //! members.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use tonic::transport::{Certificate, Identity, ServerTlsConfig};
 
 /// One port's TLS files, and the flag names to use in errors about them.
 #[derive(Debug, Clone, Default)]
@@ -42,11 +41,6 @@ impl Port {
     }
 }
 
-fn read(path: &Path, flag: &str) -> anyhow::Result<Vec<u8>> {
-    std::fs::read(path).map_err(|e| anyhow::anyhow!("{flag} {}: {e}", path.display()))
-}
-
-/// msgtrans and tonic can jointly enable both rustls backends. Respect a
 /// preinstalled provider, otherwise select the same backend as msgtrans.
 pub fn ensure_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
@@ -58,23 +52,6 @@ impl TlsFiles {
     /// Whether this port serves TLS at all.
     pub fn enabled(&self) -> bool {
         self.cert_file.is_some() || self.key_file.is_some()
-    }
-
-    fn identity(&self, port: Port) -> anyhow::Result<Option<Identity>> {
-        let (cert_flag, key_flag) = (port.flag("cert-file"), port.flag("key-file"));
-        match (&self.cert_file, &self.key_file) {
-            (Some(c), Some(k)) => Ok(Some(Identity::from_pem(read(c, &cert_flag)?, read(k, &key_flag)?))),
-            (None, None) => Ok(None),
-            _ => anyhow::bail!("{cert_flag} and {key_flag} must both be set or both unset"),
-        }
-    }
-
-    fn ca(&self, port: Port) -> anyhow::Result<Option<Certificate>> {
-        let flag = port.flag("trusted-ca-file");
-        self.trusted_ca_file
-            .as_ref()
-            .map(|p| read(p, &flag).map(Certificate::from_pem))
-            .transpose()
     }
 
     /// Check the flags hang together, without reading any file.
@@ -112,29 +89,6 @@ impl TlsFiles {
             );
         }
         Ok(())
-    }
-
-    /// The server side of this port, or `None` for plaintext.
-    pub fn server_config(&self, port: Port) -> anyhow::Result<Option<ServerTlsConfig>> {
-        anyhow::ensure!(port == Port::Client, "Raft peers use msgtrans peer_config");
-        ensure_provider();
-        self.validate(port)?;
-        let Some(identity) = self.identity(port)? else {
-            return Ok(None);
-        };
-        let mut cfg = ServerTlsConfig::new().identity(identity);
-        if self.client_cert_auth {
-            let ca = self.ca(port)?.expect("validated above");
-            cfg = cfg
-                .client_ca_root(ca)
-                // Mandatory, not optional: a caller that presents no
-                // certificate must fail the handshake. tonic 0.12
-                // already defaults `client_auth_optional` to false, but
-                // set it explicitly so the guarantee doesn't silently
-                // depend on that default.
-                .client_auth_optional(false);
-        }
-        Ok(Some(cfg))
     }
 
     pub fn peer_config(&self, node: u64, token: &str) -> anyhow::Result<koris_raft::PeerConfig> {

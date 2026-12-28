@@ -11,18 +11,18 @@ use common::start_test_server_full;
 use std::sync::Arc;
 use std::time::Duration;
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::maintenance_server::Maintenance as _;
+use koris_domain::api as pb;
+use koris_domain::api::maintenance_server::Maintenance as _;
 use koris_raft::version_gate::{GateError, MembersAtLeast};
 use koris::server::maintenance::MaintenanceService;
 use koris::server::ServerState;
-use tonic::{Code, Request};
+use koris_domain::{Code, Request};
 
 fn as_version(state: &Arc<ServerState>, version: &str) -> Arc<ServerState> {
     Arc::new((**state).clone().with_this_version(version))
 }
 
-async fn downgrade(state: &Arc<ServerState>, action: i32, version: &str) -> Result<String, tonic::Status> {
+async fn downgrade(state: &Arc<ServerState>, action: i32, version: &str) -> Result<String, koris_domain::Status> {
     MaintenanceService::new(state.clone())
         .downgrade(Request::new(pb::DowngradeRequest { action, version: version.to_string() }))
         .await
@@ -102,3 +102,6 @@ async fn the_leader_clears_a_target_every_member_runs() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

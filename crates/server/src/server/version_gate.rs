@@ -16,7 +16,7 @@
 
 use koris_raft::version_gate::GateError;
 pub use koris_raft::version_gate::{parse_version, MembersAtLeast, Version};
-use tonic::Status;
+use koris_domain::Status;
 
 use crate::server::state::ServerState;
 

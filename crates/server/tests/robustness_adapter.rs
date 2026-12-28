@@ -13,7 +13,7 @@ use serde_json::Value;
 
 mod spawned;
 
-use koris_proto::etcdserverpb as pb;
+use koris_domain::api as pb;
 mod native_client;
 use native_client::KvClient;
 
@@ -65,7 +65,7 @@ async fn a_running_member_serves_the_robustness_suite() {
             key: b"progress".to_vec(), progress_notify:true, ..Default::default()
         })),
     }).await.unwrap_err();
-    assert_eq!(refusal.code(), tonic::Code::InvalidArgument);
+    assert_eq!(refusal.code(), koris_domain::Code::InvalidArgument);
     // Traffic: puts (enough for snapshots every 20), a lease, a txn, a
     // read-only txn, a delete, a compaction.
     let mut first_rev = 0;

@@ -1076,7 +1076,7 @@ pub fn spawn_early_server(addr: SocketAddr, status: Arc<crate::server::startup::
                 match full.upgrade().and_then(|routes| routes.get().cloned()) {
                     Some(mut router) => {
                         let call = main.spawn(async move {
-                            match tonic::codegen::Service::call(&mut router, req).await {
+                            match tower::Service::call(&mut router, req).await {
                                 Ok(response) => response,
                                 Err(never) => match never {},
                             }

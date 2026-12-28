@@ -33,15 +33,15 @@
 use std::pin::Pin;
 use std::sync::Arc;
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::kv_server::Kv;
-use koris_proto::etcdserverpb::lease_server::Lease;
-use koris_proto::mvccpb;
-use koris_proto::v3electionpb as epb;
-use koris_proto::v3lockpb as lpb;
+use koris_domain::api as pb;
+use koris_domain::api::kv_server::Kv;
+use koris_domain::api::lease_server::Lease;
+use koris_domain::records;
+use koris_domain::elections as epb;
+use koris_domain::locks as lpb;
 use koris_storage::mvcc::{EventBatch, EventKind};
 use tokio::sync::broadcast::error::RecvError;
-use tonic::{Request, Response, Status};
+use koris_domain::{Request, Response, Status};
 
 use crate::server::authz::UserIdentity;
 use crate::server::kv::KvService;
@@ -165,7 +165,7 @@ fn first_create(pfx: &[u8]) -> pb::RangeRequest {
     }
 }
 
-fn range_of(resp: &pb::TxnResponse, i: usize) -> Vec<mvccpb::KeyValue> {
+fn range_of(resp: &pb::TxnResponse, i: usize) -> Vec<records::KeyValue> {
     match resp.responses.get(i).and_then(|r| r.response.as_ref()) {
         Some(pb::response_op::Response::ResponseRange(r)) => r.kvs.clone(),
         _ => Vec::new(),
@@ -290,7 +290,7 @@ impl Drop for Abandon {
     }
 }
 
-/// etcd's `v3lockpb.Lock` service.
+/// etcd's `locks.Lock` service.
 #[derive(Clone)]
 pub struct LockService {
     kv: KvService,
@@ -313,7 +313,7 @@ impl LockService {
     }
 }
 
-#[tonic::async_trait]
+#[async_trait::async_trait]
 impl lpb::lock_server::Lock for LockService {
     async fn lock(&self, request: Request<lpb::LockRequest>) -> Result<Response<lpb::LockResponse>, Status> {
         let c = self.caller(&request);
@@ -356,7 +356,7 @@ impl lpb::lock_server::Lock for LockService {
     }
 }
 
-/// etcd's `v3electionpb.Election` service.
+/// etcd's `elections.Election` service.
 #[derive(Clone)]
 pub struct ElectionService {
     lock: LockService,
@@ -401,7 +401,7 @@ async fn resign(c: &Caller, leader: &epb::LeaderKey) -> Result<pb::TxnResponse, 
 
 type ObserveStream = Pin<Box<dyn futures::Stream<Item = Result<epb::LeaderResponse, Status>> + Send>>;
 
-#[tonic::async_trait]
+#[async_trait::async_trait]
 impl epb::election_server::Election for ElectionService {
     async fn campaign(
         &self,

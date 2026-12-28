@@ -13,9 +13,9 @@ use common::{start_test_server_full, start_test_server_full_with_expiry_ticker};
 
 use std::time::Duration;
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::kv_client::KvClient;
-use koris_proto::etcdserverpb::lease_client::LeaseClient;
+use koris_domain::api as pb;
+use domain::KvClient;
+use domain::LeaseClient;
 use koris_raft::lessor::{Renewal, MAX_LEASE_TTL_SECS};
 use koris_raft::{FastetcdLogEntry, FastetcdLogResponse};
 use tokio::time::{sleep, Instant};
@@ -38,7 +38,7 @@ async fn grant_logged(h: &common::TestServerHandles, ttl_secs: i64) -> i64 {
     }
 }
 
-async fn alive(kv: &mut KvClient<tonic::transport::Channel>, key: &[u8]) -> bool {
+async fn alive(kv: &mut KvClient, key: &[u8]) -> bool {
     !kv.range(pb::RangeRequest { key: key.to_vec(), ..Default::default() })
         .await
         .unwrap()
@@ -53,7 +53,7 @@ async fn a_grant_above_etcds_maximum_ttl_is_refused_as_etcd_refuses_it() {
     let mut lc = LeaseClient::connect(h.endpoint.clone()).await.unwrap();
     for ttl in [MAX_LEASE_TTL_SECS + 1, i64::MAX] {
         let err = lc.lease_grant(pb::LeaseGrantRequest { ttl, id: 0 }).await.unwrap_err();
-        assert_eq!(err.code(), tonic::Code::OutOfRange, "ttl {ttl}: {err:?}");
+        assert_eq!(err.code(), koris_domain::Code::OutOfRange, "ttl {ttl}: {err:?}");
         assert_eq!(err.message(), "etcdserver: too large lease TTL", "ttl {ttl}");
     }
     let max = lc.lease_grant(pb::LeaseGrantRequest { ttl: MAX_LEASE_TTL_SECS, id: 0 }).await.unwrap().into_inner();
@@ -133,3 +133,6 @@ async fn ordinary_leases_keep_expiring_beside_an_oversized_one() {
     assert_eq!(t.granted_ttl, i64::MAX);
     assert!(t.ttl >= MAX_LEASE_TTL_SECS - SLACK_SECS, "{t:?}");
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

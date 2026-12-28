@@ -25,11 +25,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::bolt::BoltFile;
-use koris_proto::{authpb, mvccpb};
+use koris_domain::{permissions, records};
 use koris_storage::mvcc::auth::{AuthOp, PermType, StoredPermission};
 use koris_storage::mvcc::{BulkKey, KvRecord, Mutation, MvccStore};
 use koris_storage::redb_engine::RedbEngine;
-use prost::Message;
+mod snapshot_record;
+use snapshot_record::Record;
 
 /// Result of a successful migration.
 #[derive(Debug, Clone)]
@@ -58,13 +59,10 @@ pub struct MigrationSummary {
 }
 
 /// etcd's `leasepb.Lease` (server/lease/leasepb/lease.proto).
-#[derive(Clone, PartialEq, prost::Message)]
-struct LeasePb {
-    #[prost(int64, tag = "1")]
+#[derive(Clone, PartialEq, Default)]
+struct SnapshotLease {
     id: i64,
-    #[prost(int64, tag = "2")]
     ttl: i64,
-    #[prost(int64, tag = "3")]
     remaining_ttl: i64,
 }
 
@@ -134,8 +132,8 @@ const MIN_LEASE_TTL_SECS: i64 = 2;
 /// What etcd's auth buckets hold.
 #[derive(Default)]
 struct EtcdAuth {
-    users: Vec<authpb::User>,
-    roles: Vec<authpb::Role>,
+    users: Vec<permissions::User>,
+    roles: Vec<permissions::Role>,
     enabled: bool,
 }
 
@@ -199,10 +197,10 @@ pub async fn migrate_snapshot_with_mode(
     let mut leases: Vec<(i64, i64)> = Vec::new();
     if let Some(b) = bolt.bucket(b"lease")? {
         bolt.for_each(&b, &mut |_k, v| {
-            if let Ok(l) = LeasePb::decode(v) {
-                let ttl = if l.remaining_ttl > 0 { l.remaining_ttl } else { l.ttl };
-                leases.push((l.id, ttl.max(MIN_LEASE_TTL_SECS)));
-            }
+            let l = SnapshotLease::decode(v)
+                .map_err(|_| anyhow::anyhow!("invalid lease record"))?;
+            let ttl = if l.remaining_ttl > 0 { l.remaining_ttl } else { l.ttl };
+            leases.push((l.id, ttl.max(MIN_LEASE_TTL_SECS)));
             Ok(())
         })?;
     }
@@ -213,11 +211,9 @@ pub async fn migrate_snapshot_with_mode(
         if let Some(b) = bolt.bucket(bucket)? {
             bolt.for_each(&b, &mut |_k, v| {
                 if users {
-                    if let Ok(u) = authpb::User::decode(v) {
-                        auth.users.push(u);
-                    }
-                } else if let Ok(r) = authpb::Role::decode(v) {
-                    auth.roles.push(r);
+                    auth.users.push(permissions::User::decode(v).map_err(|_|anyhow::anyhow!("invalid user record"))?);
+                } else {
+                    auth.roles.push(permissions::Role::decode(v).map_err(|_|anyhow::anyhow!("invalid role record"))?);
                 }
                 Ok(())
             })?;
@@ -234,10 +230,9 @@ pub async fn migrate_snapshot_with_mode(
     let mode_local = mode;
     bolt.for_each(&bucket, &mut |k, value| {
             scanned += 1;
-            let kv = match mvccpb::KeyValue::decode(value) {
-                Ok(kv) => kv,
-                Err(_) => return Ok(()),
-            };
+            let kv = records::KeyValue::decode(value)
+                .map_err(|_|anyhow::anyhow!("invalid key record at index {scanned}"))?;
+            anyhow::ensure!(!kv.key.is_empty(), "empty key at record {scanned}");
             let is_tomb = k.last() == Some(&b't');
             if is_tomb {
                 tombstones += 1;

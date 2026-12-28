@@ -74,7 +74,7 @@ impl Handler {
             };
             jobs.insert(id, stop);
         }
-        let request = json!({"create_request":{"key":sub.key,"start_revision":sub.start_revision.to_string()}});
+        let request = json!({"create_request":{"key":sub.key,"start_revision":sub.start_revision.to_string(),"fragment":sub.coalesce_ms == 0}});
         let mut stream = match self.events(request, token.as_deref()).await {
             Ok(s) => s,
             Err(e) => return direct::failure(e),

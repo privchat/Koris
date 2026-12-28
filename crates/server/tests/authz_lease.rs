@@ -14,15 +14,15 @@
 mod common;
 use common::start_test_server_full;
 
-use koris_proto::authpb;
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::auth_client::AuthClient;
-use koris_proto::etcdserverpb::kv_client::KvClient;
-use koris_proto::etcdserverpb::lease_client::LeaseClient;
+use koris_domain::permissions;
+use koris_domain::api as pb;
+use domain::AuthClient;
+use domain::KvClient;
+use domain::LeaseClient;
 use pb::request_op::Request as Op;
-use tonic::metadata::MetadataValue;
-use tonic::transport::Channel;
-use tonic::{Code, Request, Status};
+use axum::http::HeaderValue as MetadataValue;
+
+use koris_domain::{Code, Request, Status};
 
 const SECRET: i64 = 100;
 const CONFIG: i64 = 200;
@@ -35,8 +35,8 @@ struct Env {
     bob: String,
 }
 
-fn perm(perm_type: i32, key: &[u8], range_end: &[u8]) -> Option<authpb::Permission> {
-    Some(authpb::Permission { perm_type, key: key.to_vec(), range_end: range_end.to_vec() })
+fn perm(perm_type: i32, key: &[u8], range_end: &[u8]) -> Option<permissions::Permission> {
+    Some(permissions::Permission { perm_type, key: key.to_vec(), range_end: range_end.to_vec() })
 }
 
 async fn setup() -> Env {
@@ -45,7 +45,7 @@ async fn setup() -> Env {
     for role in ["root", "config", "secret-reader"] {
         c.role_add(pb::AuthRoleAddRequest { name: role.into() }).await.unwrap();
     }
-    // READWRITE = 2, READ = 0 (authpb.Permission.Type).
+    // READWRITE = 2, READ = 0 (permissions.Permission.Type).
     c.role_grant_permission(pb::AuthRoleGrantPermissionRequest {
         name: "config".into(),
         perm: perm(2, b"config/", b"config0"),
@@ -118,10 +118,10 @@ fn denied<T: std::fmt::Debug>(what: &str, r: Result<T, Status>) {
 }
 
 impl Env {
-    async fn lease(&self) -> LeaseClient<Channel> {
+    async fn lease(&self) -> LeaseClient {
         LeaseClient::connect(self.h.endpoint.clone()).await.unwrap()
     }
-    async fn kv(&self) -> KvClient<Channel> {
+    async fn kv(&self) -> KvClient {
         KvClient::connect(self.h.endpoint.clone()).await.unwrap()
     }
     async fn exists(&self, key: &str) -> bool {
@@ -236,7 +236,7 @@ async fn a_put_naming_a_lease_needs_write_on_the_keys_already_on_it() {
 async fn granting_an_existing_lease_is_refused_and_keeps_its_ttl() {
     let e = setup().await;
     let mut l = e.lease().await;
-    let ttl = |l: &mut LeaseClient<Channel>, root: String| {
+    let ttl = |l: &mut LeaseClient, root: String| {
         let mut l = l.clone();
         async move {
             l.lease_time_to_live(as_user(pb::LeaseTimeToLiveRequest { id: SECRET, keys: false }, &root))
@@ -310,3 +310,6 @@ async fn leases_at_the_ends_of_the_id_space_are_judged_by_their_own_keys() {
     assert!(!e.exists("secret/minus-one").await);
     assert!(e.exists("secret/neg").await);
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

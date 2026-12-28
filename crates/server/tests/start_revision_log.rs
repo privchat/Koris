@@ -8,7 +8,7 @@ use std::time::Duration;
 
 mod spawned;
 
-use koris_proto::etcdserverpb as pb;
+use koris_domain::api as pb;
 mod native_client;
 use native_client::KvClient;
 

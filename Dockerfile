@@ -1,6 +1,6 @@
 FROM rust:1.100-slim-bookworm AS builder
 WORKDIR /src
-RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler pkg-config ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY . .
 RUN cargo build --release --locked --bin koris --bin korisctl && mkdir /data
 

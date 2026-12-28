@@ -10,7 +10,7 @@
 //! and codes from etcd release-3.5 `api/v3rpc/rpctypes/error.go` and
 //! `server/etcdserver/api/v3rpc/util.go`.
 
-use tonic::Status;
+use koris_domain::Status;
 
 pub const INVALID_AUTH_TOKEN: &str = "etcdserver: invalid auth token";
 pub const USER_EMPTY: &str = "etcdserver: user name is empty";
@@ -88,7 +88,7 @@ pub fn permission_not_given() -> Status {
 /// The caller could not be identified while auth is on: etcd answers
 /// `ErrInvalidAuthToken` when a token was sent (it names no one here),
 /// else `ErrUserEmpty`.
-pub fn unidentified<T>(request: &tonic::Request<T>) -> Status {
+pub fn unidentified<T>(request: &koris_domain::Request<T>) -> Status {
     let md = request.metadata();
     if md.get("token").is_some() || md.get("authorization").is_some() {
         invalid_auth_token()

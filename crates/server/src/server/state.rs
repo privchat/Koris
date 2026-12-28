@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use openraft::Raft;
-use tonic::Status;
+use koris_domain::Status;
 
 use crate::server::auth::AuthState;
 use crate::server::auth_sync::AuthGate;
@@ -538,8 +538,8 @@ pub fn refusal_status(r: &Refusal) -> Status {
 pub async fn response_header(
     state: &ServerState,
     revision: i64,
-) -> koris_proto::etcdserverpb::ResponseHeader {
-    koris_proto::etcdserverpb::ResponseHeader {
+) -> koris_domain::api::ResponseHeader {
+    koris_domain::api::ResponseHeader {
         cluster_id: state.cluster_id.load(std::sync::atomic::Ordering::Relaxed),
         member_id: state.member_id,
         revision,

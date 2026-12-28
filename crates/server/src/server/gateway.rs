@@ -1,6 +1,6 @@
 //! Shared service handles and accounting for direct binary dispatch.
 use std::sync::Arc;
-use tonic::Code;
+use koris_domain::Code;
 use crate::server::auth::{AuthInterceptor, AuthService};
 use crate::server::cluster::ClusterService;
 use crate::server::kv::KvService;
@@ -27,14 +27,14 @@ pub struct Gateway {
 /// A gateway call in `grpc_server_started_total` /
 /// `grpc_server_handled_total`, finished once; a call dropped before
 /// it finished (its client went away) counts as `Canceled`.
-pub(super) struct Counted {
+pub struct Counted {
     traffic: Arc<Traffic>,
     labels: GrpcLabels,
     done: bool,
 }
 
 impl Counted {
-    pub(super) fn start(traffic: &Arc<Traffic>, service: &str, method: &str, grpc_type: &str) -> Self {
+    pub fn start(traffic: &Arc<Traffic>, service: &str, method: &str, grpc_type: &str) -> Self {
         let labels = GrpcLabels {
             grpc_type: grpc_type.to_string(),
             grpc_service: format!("etcdserverpb.{service}"),
@@ -44,7 +44,7 @@ impl Counted {
         Self { traffic: traffic.clone(), labels, done: false }
     }
 
-    pub(super) fn finish(&mut self, code: Code) {
+    pub fn finish(&mut self, code: Code) {
         if std::mem::replace(&mut self.done, true) {
             return;
         }

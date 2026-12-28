@@ -12,7 +12,7 @@ use koris_storage::mvcc::auth::{
     StoredPermission, StoredRole, StoredUser, TABLE_AUTH_ROLES, TABLE_AUTH_USERS,
 };
 use koris_storage::KvStore;
-use tonic::Status;
+use koris_domain::Status;
 
 use crate::server::auth::AuthState;
 
@@ -35,7 +35,7 @@ pub enum RequiredPerm {
 /// single-key, `b"\0"` for `>=` key, otherwise `[key, range_end)`).
 ///
 /// Returns `Ok(())` if the user is authorized (or if auth is
-/// disabled), otherwise a tonic `Status::permission_denied`.
+/// disabled), otherwise a domain `Status::permission_denied`.
 pub async fn authorize(
     engine: &Arc<dyn KvStore>,
     auth: &AuthState,
@@ -253,7 +253,7 @@ pub async fn require_root(
 /// caller who was root until then and could already have done anything.
 pub async fn require_admin<T>(
     state: &crate::server::state::ServerState,
-    request: &tonic::Request<T>,
+    request: &koris_domain::Request<T>,
 ) -> Result<(), Status> {
     let user = request.extensions().get::<UserIdentity>().cloned();
     require_root(state.sm.mvcc().engine(), &state.auth, user.as_ref()).await
@@ -304,7 +304,7 @@ pub fn common_name(der: &[u8]) -> Option<String> {
 ///
 /// Only meaningful while auth is enabled; the caller checks that.
 pub fn identify<T>(
-    request: &tonic::Request<T>,
+    request: &koris_domain::Request<T>,
     auth: &AuthState,
     client_cert_auth: bool,
 ) -> Option<UserIdentity> {
@@ -321,7 +321,7 @@ pub fn identify<T>(
     if !client_cert_auth {
         return None;
     }
-    let certs = request.peer_certs()?;
+    let certs = request.extensions().get::<Vec<Vec<u8>>>()?;
     let leaf = certs.first()?;
     common_name(leaf.as_ref()).map(|name| UserIdentity { name })
 }

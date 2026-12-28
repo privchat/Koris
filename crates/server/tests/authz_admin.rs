@@ -9,15 +9,15 @@
 mod common;
 use common::start_test_server_full;
 
-use koris_proto::authpb;
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::auth_client::AuthClient;
-use koris_proto::etcdserverpb::cluster_client::ClusterClient;
-use koris_proto::etcdserverpb::kv_client::KvClient;
-use koris_proto::etcdserverpb::maintenance_client::MaintenanceClient;
+use koris_domain::permissions;
+use koris_domain::api as pb;
+use domain::AuthClient;
+use domain::ClusterClient;
+use domain::KvClient;
+use domain::MaintenanceClient;
 use tokio_stream::StreamExt;
-use tonic::metadata::MetadataValue;
-use tonic::{Code, Request, Status};
+use axum::http::HeaderValue as MetadataValue;
+use koris_domain::{Code, Request, Status};
 
 struct Env {
     h: common::TestServerHandles,
@@ -45,7 +45,7 @@ async fn setup() -> Env {
         .unwrap();
     c.role_grant_permission(pb::AuthRoleGrantPermissionRequest {
         name: "config".into(),
-        perm: Some(authpb::Permission {
+        perm: Some(permissions::Permission {
             perm_type: 2,
             key: b"config/".to_vec(),
             range_end: b"config0".to_vec(),
@@ -88,13 +88,13 @@ fn denied<T: std::fmt::Debug>(what: &str, r: Result<T, Status>) {
 }
 
 impl Env {
-    async fn auth(&self) -> AuthClient<tonic::transport::Channel> {
+    async fn auth(&self) -> AuthClient {
         AuthClient::connect(self.h.endpoint.clone()).await.unwrap()
     }
-    async fn maint(&self) -> MaintenanceClient<tonic::transport::Channel> {
+    async fn maint(&self) -> MaintenanceClient {
         MaintenanceClient::connect(self.h.endpoint.clone()).await.unwrap()
     }
-    async fn cluster(&self) -> ClusterClient<tonic::transport::Channel> {
+    async fn cluster(&self) -> ClusterClient {
         ClusterClient::connect(self.h.endpoint.clone()).await.unwrap()
     }
     async fn roles_of(&self, user: &str) -> Vec<String> {
@@ -162,7 +162,7 @@ async fn a_non_root_user_cannot_make_itself_root_or_change_auth() {
         a.role_grant_permission(as_user(
             pb::AuthRoleGrantPermissionRequest {
                 name: "config".into(),
-                perm: Some(authpb::Permission { perm_type: 2, key: b"\0".to_vec(), range_end: b"\0".to_vec() }),
+                perm: Some(permissions::Permission { perm_type: 2, key: b"\0".to_vec(), range_end: b"\0".to_vec() }),
             },
             t,
         ))
@@ -378,3 +378,6 @@ async fn with_auth_off_admin_calls_need_no_login() {
     let mut m = MaintenanceClient::connect(h.endpoint.clone()).await.unwrap();
     m.hash_kv(pb::HashKvRequest { revision: 0 }).await.unwrap();
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

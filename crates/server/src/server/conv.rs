@@ -2,18 +2,18 @@
 //! types. Keeps the gRPC handlers focused on dispatch rather than
 //! marshaling.
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::mvccpb;
+use koris_domain::api as pb;
+use koris_domain::records;
 use koris_storage::mvcc::{
     Compare, CompareOp, CompareTarget, KvRecord, Mutation, NestedTxn, RangeOp, TxnOp,
 };
-use tonic::Status;
+use koris_domain::Status;
 
-/// Convert an internal `KvRecord` to the wire `mvccpb::KeyValue`. We
+/// Convert an internal `KvRecord` to the wire `records::KeyValue`. We
 /// follow etcd's convention: tombstones are never returned to clients
 /// from Range; the caller is expected to skip them.
-pub fn record_to_kv(rec: &KvRecord) -> mvccpb::KeyValue {
-    mvccpb::KeyValue {
+pub fn record_to_kv(rec: &KvRecord) -> records::KeyValue {
+    records::KeyValue {
         key: rec.key.clone(),
         create_revision: rec.create_revision,
         mod_revision: rec.mod_revision,
@@ -23,7 +23,7 @@ pub fn record_to_kv(rec: &KvRecord) -> mvccpb::KeyValue {
     }
 }
 
-/// Build a `Mutation::Put` from a `PutRequest` proto.
+/// Build a `Mutation::Put` from a `PutRequest`.
 pub fn put_request_to_mutation(req: &pb::PutRequest) -> Mutation {
     into_put_mutation(req.clone())
 }
@@ -62,10 +62,10 @@ pub fn range_request_to_op(req: &pb::RangeRequest) -> RangeOp {
     }
 }
 
-/// Translate a proto `Compare` into our internal `Compare`. Returns
+/// Translate a domain `Compare` into our internal `Compare`. Returns
 /// a `Status::invalid_argument` if the discriminants are unknown or
 /// the target union is missing.
-pub fn compare_from_proto(c: &pb::Compare) -> Result<Compare, Status> {
+pub fn compare_from_request(c: &pb::Compare) -> Result<Compare, Status> {
     use pb::compare::{CompareResult, CompareTarget as PbTarget, TargetUnion};
     let result = CompareResult::try_from(c.result).map_err(|_| {
         Status::invalid_argument(format!("unknown CompareResult enum: {}", c.result))
@@ -108,9 +108,9 @@ pub fn compare_from_proto(c: &pb::Compare) -> Result<Compare, Status> {
     })
 }
 
-/// Translate a proto `RequestOp` (used inside a TxnRequest) into our
+/// Translate a domain `RequestOp` (used inside a TxnRequest) into our
 /// internal `TxnOp`; a nested txn recursively (fastetcd#56).
-pub fn request_op_from_proto(op: &pb::RequestOp) -> Result<TxnOp, Status> {
+pub fn to_txn_op(op: &pb::RequestOp) -> Result<TxnOp, Status> {
     use pb::request_op::Request;
     let Some(req) = &op.request else {
         return Err(Status::invalid_argument("RequestOp.request missing"));
@@ -131,9 +131,9 @@ pub type TxnParts = (Vec<Compare>, Vec<TxnOp>, Vec<TxnOp>);
 
 /// A `TxnRequest`'s compares and its two branches, converted.
 pub fn txn_request_parts(req: &pb::TxnRequest) -> Result<TxnParts, Status> {
-    let compares = req.compare.iter().map(compare_from_proto).collect::<Result<_, _>>()?;
-    let success = req.success.iter().map(request_op_from_proto).collect::<Result<_, _>>()?;
-    let failure = req.failure.iter().map(request_op_from_proto).collect::<Result<_, _>>()?;
+    let compares = req.compare.iter().map(compare_from_request).collect::<Result<_, _>>()?;
+    let success = req.success.iter().map(to_txn_op).collect::<Result<_, _>>()?;
+    let failure = req.failure.iter().map(to_txn_op).collect::<Result<_, _>>()?;
     Ok((compares, success, failure))
 }
 

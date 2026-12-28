@@ -32,10 +32,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use koris_proto::etcdserverpb as pb;
+use koris_domain::api as pb;
 use koris_raft::version_gate::GateError;
 use koris_raft::FastetcdLogEntry;
-use tonic::Status;
+use koris_domain::Status;
 
 use crate::server::state::ServerState;
 use crate::server::version_gate::{parse_version, Version};
@@ -343,7 +343,7 @@ async fn member_versions(state: &ServerState) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tonic::Code;
+    use koris_domain::Code;
 
     /// Every floor below 1.41 (these tests answer as 1.39).
     const ALL: Used = Used {

@@ -69,11 +69,9 @@ fn reconstruct(h: &common::TestServerHandles) -> koris::server::ServerState {
 
 use std::time::Duration;
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::kv_client::KvClient;
-use koris_proto::etcdserverpb::kv_server::KvServer;
-use koris_proto::etcdserverpb::watch_client::WatchClient;
-use koris_proto::etcdserverpb::watch_server::WatchServer;
+use koris_domain::api as pb;
+use domain::KvClient;
+use domain::WatchClient;
 use koris::server::auth::AuthInterceptor;
 use koris::server::kv::KvService;
 use koris::server::watch::WatchService;
@@ -81,33 +79,16 @@ use koris::server::ServerState;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 
-/// A client port built as main.rs builds it: tonic routes → axum, with
-/// the gRPC call counters layered over them.
 async fn client_port(state: Arc<ServerState>) -> String {
     let interceptor = AuthInterceptor::new(state.auth.clone());
-    let mut routes = tonic::service::Routes::builder();
-    routes.add_service(KvServer::with_interceptor(KvService::new(state.clone()), interceptor.clone()));
-    routes.add_service(WatchServer::with_interceptor(WatchService::new(state.clone()), interceptor));
-    let app: axum::Router = routes.routes().into_axum_router().layer(
-        axum::middleware::from_fn_with_state(
-            state.traffic.clone(),
-            koris::server::traffic::grpc_middleware,
-        ),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .accept_http1(true)
-            .add_routes(tonic::service::Routes::from(app))
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-            .await
-            .unwrap();
-    });
-    endpoint
+    let mut services=axum::http::Extensions::new();
+    services.insert(KvService::new(state.clone()));
+    services.insert(WatchService::new(state.clone()));
+    services.insert(interceptor);
+    services.insert(state.traffic.clone());
+    domain::register(services)
 }
 
-/// Start `/metrics` for `state`; returns its URL.
 async fn metrics_url(state: Arc<ServerState>) -> String {
     // A random loopback address, so nothing else takes the port between
     // this probe and the server's own bind (#63).
@@ -199,7 +180,7 @@ async fn traffic_is_counted_by_method_and_watches_are_gauged() {
         .range(pb::RangeRequest { key: b"k1".to_vec(), revision: 9999, ..Default::default() })
         .await
         .unwrap_err();
-    assert_eq!(err.code(), tonic::Code::OutOfRange);
+    assert_eq!(err.code(), koris_domain::Code::OutOfRange);
 
     let body = scrape(&url).await;
     // gRPC calls by method and code.
@@ -272,15 +253,7 @@ async fn a_watch_whose_client_stops_reading_is_slow() {
     let endpoint = client_port(h.state.clone()).await;
     let url = metrics_url(h.state.clone()).await;
 
-    // Small HTTP/2 windows, so an unread stream backs up quickly.
-    let channel = tonic::transport::Endpoint::from_shared(endpoint.clone())
-        .unwrap()
-        .initial_stream_window_size(65_535)
-        .initial_connection_window_size(65_535)
-        .connect()
-        .await
-        .unwrap();
-    let mut watch = WatchClient::new(channel);
+    let mut watch=WatchClient::connect(endpoint.clone()).await.unwrap();
     let (tx, rx) = tokio::sync::mpsc::channel(4);
     tx.send(create(b"big/", b"big0")).await.unwrap();
     let mut stream = watch.watch(ReceiverStream::new(rx)).await.unwrap().into_inner();
@@ -318,3 +291,6 @@ async fn a_watch_whose_client_stops_reading_is_slow() {
     drop(tx);
     reader.abort();
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

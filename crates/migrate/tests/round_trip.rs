@@ -6,10 +6,10 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use bbolt_rs::{Bolt, BucketRwApi, DbApi, DbRwAPI, TxRwRefApi};
-use koris_proto::mvccpb;
+use koris_domain::records;
 use koris_storage::mvcc::MvccStore;
 use koris_storage::redb_engine::RedbEngine;
-use prost::Message;
+
 use tempfile::tempdir;
 
 use koris_migrate::{migrate_snapshot, migrate_snapshot_with_mode, MigrationMode};
@@ -27,7 +27,7 @@ fn bolt_key(main: i64, sub: i64, tombstone: bool) -> Vec<u8> {
 }
 
 fn kv_bytes(key: &[u8], value: &[u8], create_rev: i64, mod_rev: i64, version: i64) -> Vec<u8> {
-    let kv = mvccpb::KeyValue {
+    let kv = records::KeyValue {
         key: key.to_vec(),
         create_revision: create_rev,
         mod_revision: mod_rev,
@@ -68,8 +68,8 @@ async fn migrates_latest_value_per_key_and_skips_tombstones() {
     assert_eq!(summary.scanned, 5);
     assert_eq!(summary.tombstones, 1);
     assert_eq!(summary.imported, 2); // alpha + charlie
-    // A new store starts at revision 1, as etcd's: the import is
-    // revision 2 (#160).
+                                     // A new store starts at revision 1, as etcd's: the import is
+                                     // revision 2 (#160).
     assert_eq!(summary.revision_after, 2);
 
     // 3. Re-open the target MvccStore and verify contents.
@@ -91,10 +91,7 @@ async fn engine_snapshot(mvcc: &MvccStore) -> std::collections::HashMap<Vec<u8>,
         .range(b"\x00", &[0u8], 0, 0, false, false)
         .await
         .unwrap();
-    r.kvs
-        .into_iter()
-        .map(|rec| (rec.key, rec.value))
-        .collect()
+    r.kvs.into_iter().map(|rec| (rec.key, rec.value)).collect()
 }
 
 #[allow(dead_code)]
@@ -123,14 +120,10 @@ async fn preserve_revisions_keeps_history_visible_via_range_at_rev() {
     }
 
     let target = dir.path().join("fastetcd-data");
-    let summary = migrate_snapshot_with_mode(
-        &snap_path,
-        &target,
-        false,
-        MigrationMode::PreserveRevisions,
-    )
-    .await
-    .unwrap();
+    let summary =
+        migrate_snapshot_with_mode(&snap_path, &target, false, MigrationMode::PreserveRevisions)
+            .await
+            .unwrap();
     assert_eq!(summary.scanned, 3);
     assert_eq!(summary.imported, 1);
     assert_eq!(summary.revision_after, 3);
@@ -140,10 +133,7 @@ async fn preserve_revisions_keeps_history_visible_via_range_at_rev() {
         Arc::new(RedbEngine::open(target.join("fastetcd.redb")).unwrap());
     let mvcc = MvccStore::open(engine).await.unwrap();
     for (rev, want_value) in [(1i64, b"v1".as_ref()), (2, b"v2"), (3, b"v3")] {
-        let r = mvcc
-            .range(b"k", b"", 0, rev, false, false)
-            .await
-            .unwrap();
+        let r = mvcc.range(b"k", b"", 0, rev, false, false).await.unwrap();
         assert_eq!(r.kvs.len(), 1, "rev {rev}: expected one record");
         assert_eq!(
             r.kvs[0].value, want_value,
@@ -179,10 +169,14 @@ async fn preserve_revisions_keeps_every_generation() {
         db.close();
     }
     let target = dir.path().join("fastetcd-data");
-    let summary = migrate_snapshot_with_mode(&snap_path, &target, false, MigrationMode::PreserveRevisions)
-        .await
-        .unwrap();
-    assert_eq!((summary.scanned, summary.tombstones, summary.imported), (9, 3, 1));
+    let summary =
+        migrate_snapshot_with_mode(&snap_path, &target, false, MigrationMode::PreserveRevisions)
+            .await
+            .unwrap();
+    assert_eq!(
+        (summary.scanned, summary.tombstones, summary.imported),
+        (9, 3, 1)
+    );
     assert_eq!(summary.revision_after, 9);
 
     let engine: Arc<dyn koris_storage::KvStore> =
@@ -208,14 +202,23 @@ async fn preserve_revisions_keeps_every_generation() {
             Some((value, create, version)) => {
                 assert_eq!(r.kvs.len(), 1, "rev {rev}");
                 assert_eq!(r.kvs[0].value, value, "rev {rev}");
-                assert_eq!((r.kvs[0].create_revision, r.kvs[0].version), (create, version), "rev {rev}");
+                assert_eq!(
+                    (r.kvs[0].create_revision, r.kvs[0].version),
+                    (create, version),
+                    "rev {rev}"
+                );
             }
         }
     }
     // Now: the live generation of k, and gone stays gone.
     let now = mvcc.range(b"k", b"", 0, 0, false, false).await.unwrap();
     assert_eq!(now.kvs[0].value, b"c2");
-    assert!(mvcc.range(b"gone", b"", 0, 0, false, false).await.unwrap().kvs.is_empty());
+    assert!(mvcc
+        .range(b"gone", b"", 0, 0, false, false)
+        .await
+        .unwrap()
+        .kvs
+        .is_empty());
     let at8 = mvcc.range(b"gone", b"", 0, 8, false, false).await.unwrap();
     assert_eq!(at8.kvs[0].value, b"g");
     // A put after the import continues the live generation.
@@ -238,7 +241,7 @@ async fn preserve_revisions_keeps_every_generation() {
 // ---------- leases and auth (fastetcd#60) ----------
 
 fn kv_leased(key: &[u8], value: &[u8], rev: i64, lease: i64) -> Vec<u8> {
-    mvccpb::KeyValue {
+    records::KeyValue {
         key: key.to_vec(),
         create_revision: rev,
         mod_revision: rev,
@@ -250,30 +253,38 @@ fn kv_leased(key: &[u8], value: &[u8], rev: i64, lease: i64) -> Vec<u8> {
 }
 
 /// etcd's `leasepb.Lease`: ID = 1, TTL = 2, RemainingTTL = 3.
-#[derive(Clone, PartialEq, prost::Message)]
-struct LeasePb {
-    #[prost(int64, tag = "1")]
+#[derive(Clone, PartialEq, Default)]
+struct SnapshotLease {
     id: i64,
-    #[prost(int64, tag = "2")]
     ttl: i64,
-    #[prost(int64, tag = "3")]
     remaining_ttl: i64,
 }
 
 fn lease_bytes(id: i64, ttl: i64, remaining: i64) -> Vec<u8> {
-    LeasePb { id, ttl, remaining_ttl: remaining }.encode_to_vec()
+    SnapshotLease {
+        id,
+        ttl,
+        remaining_ttl: remaining,
+    }
+    .encode_to_vec()
 }
 
 /// A snapshot holding two leases (one with a remaining TTL), a key on
 /// each, a key on a lease the snapshot no longer has, two roles, two
 /// users (bcrypt passwords, as etcd stores them) and auth on.
 fn build_snapshot_with_leases_and_auth(path: &std::path::Path) {
-    use koris_proto::authpb;
+    use koris_domain::permissions;
     let mut db = Bolt::open(path).expect("open rw bolt");
     db.update(|mut tx| -> bbolt_rs::Result<()> {
         let mut keys = tx.create_bucket(b"key")?;
-        keys.put(bolt_key(1, 0, false), kv_leased(b"/session/a", b"a", 1, 100))?;
-        keys.put(bolt_key(2, 0, false), kv_leased(b"/session/b", b"b", 2, 200))?;
+        keys.put(
+            bolt_key(1, 0, false),
+            kv_leased(b"/session/a", b"a", 1, 100),
+        )?;
+        keys.put(
+            bolt_key(2, 0, false),
+            kv_leased(b"/session/b", b"b", 2, 200),
+        )?;
         keys.put(bolt_key(3, 0, false), kv_leased(b"/orphan", b"o", 3, 999))?;
         keys.put(bolt_key(4, 0, false), kv_leased(b"/plain", b"p", 4, 0))?;
         let mut leases = tx.create_bucket(b"lease")?;
@@ -282,14 +293,24 @@ fn build_snapshot_with_leases_and_auth(path: &std::path::Path) {
         let mut roles = tx.create_bucket(b"authRoles")?;
         for (name, perms) in [
             ("root", vec![]),
-            ("app", vec![authpb::Permission { perm_type: 2, key: b"/app/".to_vec(), range_end: b"/app0".to_vec() }]),
+            (
+                "app",
+                vec![permissions::Permission {
+                    perm_type: 2,
+                    key: b"/app/".to_vec(),
+                    range_end: b"/app0".to_vec(),
+                }],
+            ),
         ] {
-            let r = authpb::Role { name: name.as_bytes().to_vec(), key_permission: perms };
+            let r = permissions::Role {
+                name: name.as_bytes().to_vec(),
+                key_permission: perms,
+            };
             roles.put(name.as_bytes(), r.encode_to_vec())?;
         }
         let mut users = tx.create_bucket(b"authUsers")?;
         for (name, role) in [("root", "root"), ("alice", "app")] {
-            let u = authpb::User {
+            let u = permissions::User {
                 name: name.as_bytes().to_vec(),
                 // As etcd stores it. Not a secret: test fixture.
                 password: bcrypt::hash(format!("{name}-pw"), 4).unwrap().into_bytes(),
@@ -314,49 +335,90 @@ async fn open_store(dir: &std::path::Path) -> (Arc<dyn koris_storage::KvStore>, 
 
 #[tokio::test]
 async fn leases_and_auth_are_imported() {
-    use koris_storage::mvcc::auth::{StoredRole, StoredUser, TABLE_AUTH_ROLES, TABLE_AUTH_STATE, TABLE_AUTH_USERS};
+    use koris_storage::mvcc::auth::{
+        StoredRole, StoredUser, TABLE_AUTH_ROLES, TABLE_AUTH_STATE, TABLE_AUTH_USERS,
+    };
     for mode in [MigrationMode::LatestOnly, MigrationMode::PreserveRevisions] {
         let dir = tempdir().unwrap();
         let snap = dir.path().join("snapshot.db");
         build_snapshot_with_leases_and_auth(&snap);
         let to = dir.path().join("data");
-        let s = migrate_snapshot_with_mode(&snap, &to, false, mode).await.unwrap();
-        assert_eq!((s.imported, s.leases, s.keys_lease_dropped), (4, 2, 1), "{mode:?}");
+        let s = migrate_snapshot_with_mode(&snap, &to, false, mode)
+            .await
+            .unwrap();
+        assert_eq!(
+            (s.imported, s.leases, s.keys_lease_dropped),
+            (4, 2, 1),
+            "{mode:?}"
+        );
         assert_eq!((s.users, s.roles, s.auth_enabled), (2, 2, true), "{mode:?}");
 
         let (engine, mvcc) = open_store(&to).await;
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-        let full = mvcc.lease_ttl(100, true, now).await.unwrap().expect("lease 100");
-        assert_eq!((full.granted_ttl_secs, full.keys), (600, vec![b"/session/a".to_vec()]), "{mode:?}");
-        let partial = mvcc.lease_ttl(200, true, now).await.unwrap().expect("lease 200");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let full = mvcc
+            .lease_ttl(100, true, now)
+            .await
+            .unwrap()
+            .expect("lease 100");
+        assert_eq!(
+            (full.granted_ttl_secs, full.keys),
+            (600, vec![b"/session/a".to_vec()]),
+            "{mode:?}"
+        );
+        let partial = mvcc
+            .lease_ttl(200, true, now)
+            .await
+            .unwrap()
+            .expect("lease 200");
         assert_eq!(
             (partial.granted_ttl_secs, partial.keys),
             (30, vec![b"/session/b".to_vec()]),
             "{mode:?}: etcd restores a lease with its remaining TTL"
         );
         assert!(mvcc.lease_ttl(999, true, now).await.unwrap().is_none());
-        let orphan = mvcc.range(b"/orphan", b"", 0, 0, false, false).await.unwrap();
-        assert_eq!(orphan.kvs[0].lease, 0, "{mode:?}: a key on a missing lease is imported without one");
+        let orphan = mvcc
+            .range(b"/orphan", b"", 0, 0, false, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            orphan.kvs[0].lease, 0,
+            "{mode:?}: a key on a missing lease is imported without one"
+        );
 
         let snap = engine.snapshot().await.unwrap();
         let user = |name: &str| {
             let snap = snap.clone();
             let name = name.to_string();
             async move {
-                let b = snap.get(TABLE_AUTH_USERS, name.as_bytes()).await.unwrap().expect("user");
+                let b = snap
+                    .get(TABLE_AUTH_USERS, name.as_bytes())
+                    .await
+                    .unwrap()
+                    .expect("user");
                 bincode::deserialize::<StoredUser>(&b).unwrap()
             }
         };
         let alice = user("alice").await;
         assert_eq!(alice.roles, vec!["app".to_string()]);
-        assert!(bcrypt::verify("alice-pw", &alice.password_hash).unwrap(), "{mode:?}: etcd's hash kept");
+        assert!(
+            bcrypt::verify("alice-pw", &alice.password_hash).unwrap(),
+            "{mode:?}: etcd's hash kept"
+        );
         assert!(user("root").await.roles.contains(&"root".to_string()));
         let app: StoredRole =
-            bincode::deserialize(&snap.get(TABLE_AUTH_ROLES, b"app").await.unwrap().unwrap()).unwrap();
+            bincode::deserialize(&snap.get(TABLE_AUTH_ROLES, b"app").await.unwrap().unwrap())
+                .unwrap();
         assert_eq!(app.permissions.len(), 1);
         assert_eq!(app.permissions[0].key, b"/app/".to_vec());
         let enabled = snap.get(TABLE_AUTH_STATE, b"enabled").await.unwrap();
-        assert_eq!(enabled.as_deref(), Some(&[1u8][..]), "{mode:?}: auth on, as in etcd");
+        assert_eq!(
+            enabled.as_deref(),
+            Some(&[1u8][..]),
+            "{mode:?}: auth on, as in etcd"
+        );
     }
 }
 
@@ -373,15 +435,27 @@ async fn an_etcdctl_snapshot_with_its_trailing_sha256_migrates_and_a_bad_one_is_
     bytes.extend_from_slice(&sum);
     let saved = dir.path().join("snap.db");
     std::fs::write(&saved, &bytes).unwrap();
-    let s = migrate_snapshot(&saved, &dir.path().join("data"), false).await.expect("an etcdctl snapshot");
+    let s = migrate_snapshot(&saved, &dir.path().join("data"), false)
+        .await
+        .expect("an etcdctl snapshot");
     assert_eq!((s.imported, s.leases, s.users), (4, 2, 2));
-    let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
-    assert!(!left.iter().any(|n| n.to_string_lossy().contains("etcd-snapshot")), "temporary copy left: {left:?}");
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(
+        !left
+            .iter()
+            .any(|n| n.to_string_lossy().contains("etcd-snapshot")),
+        "temporary copy left: {left:?}"
+    );
 
     let n = bytes.len();
     bytes[n - 1] ^= 1;
     std::fs::write(&saved, &bytes).unwrap();
-    let err = migrate_snapshot(&saved, &dir.path().join("data2"), false).await.unwrap_err();
+    let err = migrate_snapshot(&saved, &dir.path().join("data2"), false)
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("sha256"), "{err:#}");
 }
 
@@ -424,24 +498,147 @@ async fn a_forced_migration_moves_the_old_raft_state_aside() {
     assert!(to.join("wal/0000000000000000.wal").exists() && to.join("snapshots").exists());
 
     let s = migrate_snapshot(&snap, &to, true).await.unwrap();
-    assert_eq!(s.replaced.len(), 3, "data file, wal, snapshots: {:?}", s.replaced);
-    assert!(!to.join("wal").exists(), "the old WAL is no longer the member's");
+    assert_eq!(
+        s.replaced.len(),
+        3,
+        "data file, wal, snapshots: {:?}",
+        s.replaced
+    );
+    assert!(
+        !to.join("wal").exists(),
+        "the old WAL is no longer the member's"
+    );
     assert!(!to.join("snapshots").exists(), "nor its snapshots");
     assert!(!to.join("fastetcd.redb.migrating").exists());
     let names: Vec<String> = std::fs::read_dir(&to)
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
-    for kept in ["fastetcd.redb.replaced-", "wal.replaced-", "snapshots.replaced-"] {
-        assert!(names.iter().any(|n| n.starts_with(kept)), "{kept}* kept: {names:?}");
+    for kept in [
+        "fastetcd.redb.replaced-",
+        "wal.replaced-",
+        "snapshots.replaced-",
+    ] {
+        assert!(
+            names.iter().any(|n| n.starts_with(kept)),
+            "{kept}* kept: {names:?}"
+        );
     }
-    let wal_aside = s.replaced.iter().find(|p| p.file_name().unwrap().to_str().unwrap().starts_with("wal.")).unwrap();
-    assert_eq!(std::fs::read(wal_aside.join("0000000000000000.wal")).unwrap(), b"old log");
+    let wal_aside = s
+        .replaced
+        .iter()
+        .find(|p| p.file_name().unwrap().to_str().unwrap().starts_with("wal."))
+        .unwrap();
+    assert_eq!(
+        std::fs::read(wal_aside.join("0000000000000000.wal")).unwrap(),
+        b"old log"
+    );
 
     // The data file is the import's: the member's own key is gone.
     let (_engine, mvcc) = open_store(&to).await;
-    let stale = mvcc.range(b"/stale", b"", 0, 0, false, false).await.unwrap();
+    let stale = mvcc
+        .range(b"/stale", b"", 0, 0, false, false)
+        .await
+        .unwrap();
     assert!(stale.kvs.is_empty(), "the replaced store's key survived");
-    let plain = mvcc.range(b"/session/a", b"", 0, 0, false, false).await.unwrap();
+    let plain = mvcc
+        .range(b"/session/a", b"", 0, 0, false, false)
+        .await
+        .unwrap();
     assert_eq!(plain.kvs.len(), 1, "the imported keys are there");
+}
+
+// Write independent bbolt fixture records with the original field numbers.
+fn varint(mut n: u64, b: &mut Vec<u8>) {
+    while n >= 128 {
+        b.push(n as u8 | 128);
+        n >>= 7;
+    }
+    b.push(n as u8)
+}
+fn bytes(b: &mut Vec<u8>, n: u8, v: &[u8]) {
+    b.push(n * 8 + 2);
+    varint(v.len() as u64, b);
+    b.extend(v)
+}
+fn int(b: &mut Vec<u8>, n: u8, v: i64) {
+    b.push(n * 8);
+    varint(v as u64, b)
+}
+trait Fixture {
+    fn encode_to_vec(&self) -> Vec<u8>;
+}
+impl Fixture for records::KeyValue {
+    fn encode_to_vec(&self) -> Vec<u8> {
+        let mut b = vec![];
+        bytes(&mut b, 1, &self.key);
+        int(&mut b, 2, self.create_revision);
+        int(&mut b, 3, self.mod_revision);
+        int(&mut b, 4, self.version);
+        bytes(&mut b, 5, &self.value);
+        int(&mut b, 6, self.lease);
+        b
+    }
+}
+impl Fixture for SnapshotLease {
+    fn encode_to_vec(&self) -> Vec<u8> {
+        let mut b = vec![];
+        int(&mut b, 1, self.id);
+        int(&mut b, 2, self.ttl);
+        int(&mut b, 3, self.remaining_ttl);
+        b
+    }
+}
+impl Fixture for koris_domain::permissions::Role {
+    fn encode_to_vec(&self) -> Vec<u8> {
+        let mut b = vec![];
+        bytes(&mut b, 1, &self.name);
+        for p in &self.key_permission {
+            let mut v = vec![];
+            int(&mut v, 1, p.perm_type.into());
+            bytes(&mut v, 2, &p.key);
+            bytes(&mut v, 3, &p.range_end);
+            bytes(&mut b, 2, &v)
+        }
+        b
+    }
+}
+impl Fixture for koris_domain::permissions::User {
+    fn encode_to_vec(&self) -> Vec<u8> {
+        let mut b = vec![];
+        bytes(&mut b, 1, &self.name);
+        bytes(&mut b, 2, &self.password);
+        for r in &self.roles {
+            bytes(&mut b, 3, r.as_bytes())
+        }
+        if let Some(o) = &self.options {
+            bytes(&mut b, 4, &[8, o.no_password as u8])
+        }
+        b
+    }
+}
+
+#[tokio::test]
+async fn malformed_record_never_replaces_a_live_directory() {
+    for bucket in [&b"key"[..], b"authUsers", b"authRoles", b"lease"] {
+        let dir = tempdir().unwrap();
+        let snapshot = dir.path().join("invalid.db");
+        {
+            let mut db = Bolt::open(&snapshot).unwrap();
+            db.update(|mut tx| -> bbolt_rs::Result<()> {
+                if bucket != b"key" {
+                    tx.create_bucket(b"key")?;
+                }
+                let mut records = tx.create_bucket(bucket)?;
+                records.put(bolt_key(1, 0, false), vec![10u8, 8, 1])?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let target = dir.path().join("live");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("marker"), b"live").unwrap();
+        assert!(migrate_snapshot(&snapshot, &target, true).await.is_err());
+        assert_eq!(std::fs::read(target.join("marker")).unwrap(), b"live");
+    }
 }

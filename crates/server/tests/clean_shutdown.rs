@@ -17,7 +17,7 @@ mod spawned;
 
 mod native_client;
 use native_client::KvClient;
-use koris_proto::etcdserverpb::{PutRequest, RangeRequest};
+use koris_domain::api::{PutRequest, RangeRequest};
 use koris_storage::mvcc::MvccStore;
 use koris_storage::redb_engine::RedbEngine;
 

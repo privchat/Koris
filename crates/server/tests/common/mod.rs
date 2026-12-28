@@ -9,14 +9,7 @@ use std::time::Duration;
 
 use openraft::{Config, Raft};
 use tempfile::TempDir;
-use tokio::time::sleep;
 
-use koris_proto::etcdserverpb::cluster_server::ClusterServer;
-use koris_proto::etcdserverpb::kv_server::KvServer;
-use koris_proto::etcdserverpb::maintenance_server::MaintenanceServer;
-use koris_proto::etcdserverpb::lease_server::LeaseServer;
-use koris_proto::etcdserverpb::auth_server::AuthServer;
-use koris_proto::etcdserverpb::watch_server::WatchServer;
 use koris_raft::kv_log_store::KvLogStore;
 use koris_raft::types::{NodeId, TypeConfig};
 use koris_raft::FastetcdStateMachine;
@@ -189,39 +182,20 @@ pub async fn start_test_server_with_space(
     let election = koris::server::concurrency::ElectionService::new(state.clone());
     let interceptor = AuthInterceptor::new(state.auth.clone());
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-
-    tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .add_service(KvServer::with_interceptor(kv, interceptor.clone()))
-            .add_service(ClusterServer::with_interceptor(cluster, interceptor.clone()))
-            .add_service(MaintenanceServer::with_interceptor(
-                maintenance,
-                interceptor.clone(),
-            ))
-            .add_service(WatchServer::with_interceptor(watch, interceptor.clone()))
-            .add_service(LeaseServer::with_interceptor(lease, interceptor.clone()))
-            .add_service(koris_proto::v3lockpb::lock_server::LockServer::with_interceptor(
-                lock,
-                interceptor.clone(),
-            ))
-            .add_service(koris_proto::v3electionpb::election_server::ElectionServer::with_interceptor(
-                election,
-                interceptor,
-            ))
-            .add_service(AuthServer::new(auth))
-            .serve_with_incoming(incoming)
-            .await
-            .unwrap();
-    });
-
-    sleep(Duration::from_millis(50)).await;
-
+    let mut services=axum::http::Extensions::new();
+    services.insert(kv);
+    services.insert(cluster);
+    services.insert(maintenance);
+    services.insert(watch);
+    services.insert(lease);
+    services.insert(auth);
+    services.insert(lock);
+    services.insert(election);
+    services.insert(interceptor);
+    let endpoint=crate::domain::register(services);
     TestServerHandles {
         _dir: dir,
-        endpoint: format!("http://{addr}"),
+        endpoint,
         state,
     }
 }

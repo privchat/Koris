@@ -22,9 +22,8 @@ use tokio::time::sleep;
 use koris::server::kv::KvService;
 use koris::server::tls::TlsFiles;
 use koris::server::ServerState;
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::kv_client::KvClient;
-use koris_proto::etcdserverpb::kv_server::KvServer;
+use koris_domain::api as pb;
+use domain::KvClient;
 use koris_raft::kv_log_store::KvLogStore;
 use koris_raft::network::{PeerNetworkFactory, RaftPeerService};
 use koris_raft::types::{NodeId, TypeConfig};
@@ -138,21 +137,15 @@ async fn start_node(
     tokio::spawn(koris_raft::serve_peer(addr, dial_tls, peer_service));
 
     // The client port stays plaintext: only the peer port is under test.
-    let client = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client_addr = client.local_addr().unwrap();
-    let incoming = tokio_stream::wrappers::TcpListenerStream::new(client);
-    tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .add_service(KvServer::new(kv))
-            .serve_with_incoming(incoming)
-            .await
-            .unwrap();
-    });
+    let mut services=axum::http::Extensions::new();
+    services.insert(kv);
+    let client_endpoint=crate::domain::register(services);
+
 
     Node {
         _dir: dir,
         members: peers,
-        client_endpoint: format!("http://{client_addr}"),
+        client_endpoint,
         raft,
     }
 }
@@ -390,3 +383,6 @@ async fn reject_vote_from_a_different_member_on_an_authenticated_session() {
     assert_eq!(err.code(), koris_raft::peer::Code::InvalidArgument);
     assert!(err.message().contains("sender"));
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

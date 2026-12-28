@@ -17,7 +17,7 @@ use openraft::{BasicNode, Config, Raft};
 
 mod native_client;
 use native_client::KvClient;
-use koris_proto::etcdserverpb::{PutRequest, RangeRequest};
+use koris_domain::api::{PutRequest, RangeRequest};
 use koris_raft::kv_log_store::KvLogStore;
 use koris_raft::types::{FastetcdLogEntry, TypeConfig};
 use koris_raft::{empty_peers, FastetcdStateMachine, PeerNetworkFactory};

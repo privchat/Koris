@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use koris_raft::network::ConfirmError;
 use koris_raft::types::NodeId;
-use tonic::Status;
+use koris_domain::Status;
 
 use crate::server::state::ServerState;
 

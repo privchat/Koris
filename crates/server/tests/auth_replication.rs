@@ -18,18 +18,15 @@ use openraft::{Config, Raft, SnapshotPolicy};
 use tempfile::TempDir;
 use tokio::sync::RwLock;
 use tokio::time::{sleep, Instant};
-use tonic::metadata::MetadataValue;
-use tonic::{Code, Request, Status};
+use axum::http::HeaderValue as MetadataValue;
+use koris_domain::{Code, Request, Status};
 
-use koris_proto::authpb;
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::auth_client::AuthClient;
-use koris_proto::etcdserverpb::auth_server::AuthServer;
-use koris_proto::etcdserverpb::kv_client::KvClient;
-use koris_proto::etcdserverpb::kv_server::KvServer;
-use koris_proto::fastetcd_admin as apb;
-use koris_proto::fastetcd_admin::fastetcd_admin_client::FastetcdAdminClient;
-use koris_proto::fastetcd_admin::fastetcd_admin_server::FastetcdAdminServer;
+use koris_domain::permissions;
+use koris_domain::api as pb;
+use domain::AuthClient;
+use domain::KvClient;
+use koris_domain::admin as apb;
+use domain::AdminClient;
 use koris_raft::kv_log_store::KvLogStore;
 use koris_raft::network::{PeerNetworkFactory, PeerEndpoints, RaftPeerService};
 use koris_raft::types::{NodeId, TypeConfig};
@@ -61,7 +58,7 @@ struct OlderPeer(RaftPeerService);
 use koris_raft::peer::{RaftPeer,PeerError};
 type R = Result<Vec<u8>, PeerError>;
 
-#[tonic::async_trait]
+#[async_trait::async_trait]
 impl RaftPeer for OlderPeer {
     async fn append_entries(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         self.0.append_entries(r).await
@@ -112,7 +109,7 @@ struct LaggingPeer {
     lag: std::sync::Mutex<(u32, Option<Vec<u8>>)>,
 }
 
-#[tonic::async_trait]
+#[async_trait::async_trait]
 impl RaftPeer for LaggingPeer {
     async fn append_entries(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         self.inner.append_entries(r).await
@@ -218,17 +215,13 @@ async fn start_node(id: NodeId, opts: Opts) -> Node {
     let kv = KvService::new(state.clone());
     let auth = AuthService::new(state.clone());
     let admin = AdminService::new(state.clone());
-    let client_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = format!("http://{}", client_listener.local_addr().unwrap());
-    tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .add_service(KvServer::with_interceptor(kv, interceptor.clone()))
-            .add_service(FastetcdAdminServer::with_interceptor(admin, interceptor))
-            .add_service(AuthServer::new(auth))
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(client_listener))
-            .await
-            .unwrap();
-    });
+    let mut services=axum::http::Extensions::new();
+    services.insert(kv);
+    services.insert(auth);
+    services.insert(interceptor);
+    services.insert(admin);
+    let client=crate::domain::register(services);
+
 
     Node { _dir: dir, id, peer_url, client, peers, raft, state }
 }
@@ -307,7 +300,7 @@ fn with_token<T>(req: T, token: &str) -> Request<T> {
     r
 }
 
-async fn auth_client(n: &Node) -> AuthClient<tonic::transport::Channel> {
+async fn auth_client(n: &Node) -> AuthClient {
     AuthClient::connect(n.client.clone()).await.unwrap()
 }
 
@@ -326,7 +319,7 @@ async fn configure_auth(n: &Node) -> Result<(), Status> {
     c.role_add(pb::AuthRoleAddRequest { name: "config".into() }).await?;
     c.role_grant_permission(pb::AuthRoleGrantPermissionRequest {
         name: "config".into(),
-        perm: Some(authpb::Permission {
+        perm: Some(permissions::Permission {
             perm_type: READ,
             key: b"config/".to_vec(),
             range_end: b"config0".to_vec(),
@@ -565,7 +558,7 @@ async fn diverged_members_are_refused_until_one_is_adopted() {
     }
 
     // `auth members` shows who holds what.
-    let mut admin = FastetcdAdminClient::connect(nodes[0].client.clone()).await.unwrap();
+    let mut admin = AdminClient::connect(nodes[0].client.clone()).await.unwrap();
     let m = admin.auth_members(apb::AuthMembersRequest {}).await.unwrap().into_inner();
     assert!(!m.identical);
     assert_eq!(m.members.len(), 3);
@@ -600,7 +593,7 @@ async fn adopt_needs_root_while_auth_is_on() {
     let nodes = cluster(1, 1, |_| Opts::default()).await;
     configure_auth(&nodes[0]).await.unwrap();
     let alice = login(&nodes[0], "alice", "pw").await.unwrap();
-    let mut admin = FastetcdAdminClient::connect(nodes[0].client.clone()).await.unwrap();
+    let mut admin = AdminClient::connect(nodes[0].client.clone()).await.unwrap();
     let err = admin
         .auth_adopt(with_token(apb::AuthAdoptRequest { member_id: 1 }, &alice))
         .await
@@ -637,3 +630,6 @@ async fn a_member_behind_by_an_entry_is_not_divergence() {
         assert!(!n.state.auth_gate.diverged(&n.state.auth), "member {} thinks members diverged", n.id);
     }
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

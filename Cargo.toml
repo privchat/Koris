@@ -4,14 +4,14 @@ resolver = "2"
 # used through [patch.crates-io] below; not a member of this workspace.
 exclude = ["vendor/openraft"]
 members = [
-    "crates/proto",
+    "crates/domain",
     "crates/storage",
     "crates/raft",
     "crates/server",
     "crates/migrate",
 ]
 default-members = [
-    "crates/proto",
+    "crates/domain",
     "crates/storage",
     "crates/raft",
     "crates/server",
@@ -25,7 +25,6 @@ rust-version = "1.82"
 license = "Apache-2.0"
 authors = ["Koris contributors", "fastetcd contributors"]
 repository = "https://github.com/privchat/Koris"
-homepage = "https://github.com/privchat/Koris"
 
 [workspace.dependencies]
 msgtrans = { git = "https://github.com/zoujiaqing/msgtrans.git", rev = "533505f5e04561aa70d4af054667aeaeff52dd34", default-features = false, features = ["tcp-tls"] }
@@ -36,15 +35,10 @@ rand = "0.8"
 # Async runtime
 tokio = { version = "1.41", features = ["full"] }
 tokio-stream = "0.1"
-tokio-util = { version = "0.7", features = ["codec"] }
 futures = "0.3"
 async-trait = "0.1"
 
 # gRPC
-tonic = { version = "0.12", features = ["transport", "tls"] }
-tonic-build = "0.12"
-prost = "0.13"
-prost-types = "0.13"
 
 # Storage
 redb = "2.2"
@@ -73,7 +67,7 @@ clap = { version = "4.5", features = ["derive", "env"] }
 sha2 = "0.10"
 
 # Internal crates
-koris-proto = { path = "crates/proto" }
+koris-domain = { path = "crates/domain" }
 koris-storage = { path = "crates/storage" }
 koris-raft = { path = "crates/raft" }
 

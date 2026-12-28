@@ -10,8 +10,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::maintenance_server::Maintenance;
+use koris_domain::api as pb;
+use koris_domain::api::maintenance_server::Maintenance;
 use koris_raft::types::NodeId;
 use koris::server::backup;
 use koris::server::maintenance::MaintenanceService;
@@ -452,7 +452,7 @@ async fn the_corrupt_alarm_is_visible_and_can_be_disarmed() {
     let svc = MaintenanceService::new(state.clone());
 
     let list = |svc: MaintenanceService| async move {
-        svc.alarm(tonic::Request::new(pb::AlarmRequest {
+        svc.alarm(koris_domain::Request::new(pb::AlarmRequest {
             action: pb::alarm_request::AlarmAction::Get as i32,
             member_id: 0,
             alarm: pb::AlarmType::None as i32,
@@ -466,7 +466,7 @@ async fn the_corrupt_alarm_is_visible_and_can_be_disarmed() {
     assert_eq!(alarms.len(), 1);
     assert_eq!(alarms[0].alarm, pb::AlarmType::Corrupt as i32);
     let status = svc
-        .status(tonic::Request::new(pb::StatusRequest {}))
+        .status(koris_domain::Request::new(pb::StatusRequest {}))
         .await
         .unwrap()
         .into_inner();
@@ -480,7 +480,7 @@ async fn the_corrupt_alarm_is_visible_and_can_be_disarmed() {
     assert!(text.contains("\nfastetcd_recovered_revision 50\n"), "{text}");
 
     // `etcdctl alarm disarm`
-    svc.alarm(tonic::Request::new(pb::AlarmRequest {
+    svc.alarm(koris_domain::Request::new(pb::AlarmRequest {
         action: pb::alarm_request::AlarmAction::Deactivate as i32,
         member_id: 0,
         alarm: pb::AlarmType::Corrupt as i32,
@@ -495,3 +495,6 @@ async fn the_corrupt_alarm_is_visible_and_can_be_disarmed() {
     assert!(text.contains("\nfastetcd_recovered_revision 0\n"), "{text}");
     assert!(text.contains("\nfastetcd_recovered_from_backup_total 1\n"), "{text}");
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

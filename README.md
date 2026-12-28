@@ -25,7 +25,7 @@ To share data, use the same key bytes. Kotlin's `withKoris("staging") { it.get("
 
 ## Quick start
 
-Build with stable Rust and `protoc`. Start a local node in an empty working directory.
+Build with stable Rust. No schema compiler is required. Start a local node in an empty working directory.
 
 ```sh
 cargo build --locked --bin koris --bin korisctl
@@ -66,7 +66,7 @@ target/debug/korisctl leases
 
 Set `KORIS_TOKEN` for authenticated requests. The `login USER` command reads `KORIS_PASSWORD` and prints a sensitive token. Keep it out of logs. For remote access, supply `--addr IP:PORT` and `--pin` with the base64 SHA-256 digest of the server's public key (SPKI). Alternatively use `--ca roots.pem --server-name koris.example`.
 
-On a node with authentication enabled, add `--admin-addr 127.0.0.1:2382` to enable a separate read-only HTTP listener. Send a root bearer token to GET `/v1/status`, `/v1/members` or `/v1/leases`. Keep this listener on loopback. Health and metrics remain separate. Internal Raft peer communication still uses tonic and Protobuf. See the [roadmap](TODO.md).
+On a node with authentication enabled, add `--admin-addr 127.0.0.1:2382` to enable a separate read-only HTTP listener. Send a root bearer token to GET `/v1/status`, `/v1/members` or `/v1/leases`. Keep this listener on loopback. Health and metrics remain separate. Raft peers use a separate msgtrans listener with authenticated peer sessions. See the [roadmap](TODO.md).
 
 ## Non-goals
 
@@ -114,7 +114,7 @@ Remote addresses require TLS. Choose a pin or pass a CA bundle and peer name to 
 
 The standalone [koris-client](https://github.com/privchat/koris-client)
 and [koris-protocol](https://github.com/privchat/koris-protocol) repositories
-own the Rust implementations. This workspace re-exports the same types. The internal Raft protobuf crate stays server-only.
+own the Rust implementations. This workspace re-exports the same types. The internal `koris-domain` crate holds typed service requests and results. Only the offline migration tool reads legacy etcd snapshot records.
 
 ## Raft peers
 

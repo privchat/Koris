@@ -3,8 +3,8 @@
 mod common;
 use common::start_test_server_full;
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::auth_client::AuthClient;
+use koris_domain::api as pb;
+use domain::AuthClient;
 
 #[tokio::test]
 async fn user_add_get_delete() {
@@ -49,7 +49,7 @@ async fn role_add_grant_permission_get() {
     .unwrap();
     c.role_grant_permission(pb::AuthRoleGrantPermissionRequest {
         name: "readers".to_string(),
-        perm: Some(koris_proto::authpb::Permission {
+        perm: Some(koris_domain::permissions::Permission {
             perm_type: 0, // READ
             key: b"/foo".to_vec(),
             range_end: b"/fop".to_vec(),
@@ -102,7 +102,7 @@ async fn user_grant_role_then_get_lists_it() {
 }
 
 /// Authenticate needs auth on, as in etcd: add root and enable it.
-async fn enable_with_root(c: &mut AuthClient<tonic::transport::Channel>) {
+async fn enable_with_root(c: &mut AuthClient) {
     c.user_add(pb::AuthUserAddRequest {
         name: "root".to_string(),
         password: "rootpw".to_string(), // not a secret: test fixture
@@ -156,11 +156,11 @@ async fn authenticate_answers_as_etcd_does() {
     let err = c.authenticate(login("dan", "right-pass")).await.expect_err("auth is off"); // not a secret: test fixture
     assert_eq!(
         (err.code(), err.message()),
-        (tonic::Code::FailedPrecondition, "etcdserver: authentication is not enabled")
+        (koris_domain::Code::FailedPrecondition, "etcdserver: authentication is not enabled")
     );
     enable_with_root(&mut c).await;
     let failed = (
-        tonic::Code::InvalidArgument,
+        koris_domain::Code::InvalidArgument,
         "etcdserver: authentication failed, invalid user ID or password",
     );
     let err = c.authenticate(login("dan", "wrong-pass")).await.expect_err("wrong password"); // not a secret: test fixture
@@ -177,7 +177,7 @@ async fn auth_enable_requires_root_user() {
         .auth_enable(pb::AuthEnableRequest {})
         .await
         .expect_err("AuthEnable should fail without root user");
-    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(err.code(), koris_domain::Code::FailedPrecondition);
 
     // Add root and try again — should succeed.
     c.user_add(pb::AuthUserAddRequest {
@@ -196,9 +196,12 @@ async fn auth_enable_requires_root_user() {
         .unwrap()
         .into_inner()
         .token;
-    let mut req = tonic::Request::new(pb::AuthStatusRequest {});
+    let mut req = koris_domain::Request::new(pb::AuthStatusRequest {});
     req.metadata_mut()
-        .insert("token", tonic::metadata::MetadataValue::try_from(token.as_str()).unwrap());
+        .insert("token", axum::http::HeaderValue::try_from(token.as_str()).unwrap());
     let status = c.auth_status(req).await.unwrap().into_inner();
     assert!(status.enabled);
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

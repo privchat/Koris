@@ -15,9 +15,8 @@ use tokio::time::{sleep, Instant};
 
 use koris::server::kv::KvService;
 use koris::server::ServerState;
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::kv_client::KvClient;
-use koris_proto::etcdserverpb::kv_server::KvServer;
+use koris_domain::api as pb;
+use domain::KvClient;
 use koris_raft::network::{PeerEndpoints, PeerNetworkFactory, RaftPeerService};
 use koris_raft::types::{NodeId, TypeConfig};
 use koris_raft::wal_log_store::{wal_dir, WalLogOptions, WalLogStore};
@@ -100,17 +99,10 @@ async fn start_node(id: NodeId) -> Node {
             .await
             .unwrap();
     });
-    let client_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client_endpoint = format!("http://{}", client_listener.local_addr().unwrap());
-    tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .add_service(KvServer::new(kv))
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
-                client_listener,
-            ))
-            .await
-            .unwrap();
-    });
+    let mut services=axum::http::Extensions::new();
+    services.insert(kv);
+    let client_endpoint=crate::domain::register(services);
+
 
     Node {
         _dir: dir,
@@ -275,3 +267,6 @@ async fn a_late_learner_is_caught_up_by_a_file_backed_snapshot() {
         "no temp file left behind: {files:?}"
     );
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

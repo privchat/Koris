@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use koris_proto::etcdserverpb as pb;
+use koris_domain::api as pb;
 mod native_client;
 use native_client::KvClient;
 
@@ -62,12 +62,12 @@ async fn max_request_bytes_refuses_a_larger_write_as_etcd_does() {
     let err = kv.put(put(4096)).await.expect_err("a write over the limit");
     assert_eq!(
         (err.code(), err.message()),
-        (tonic::Code::InvalidArgument, "etcdserver: request is too large"),
+        (koris_domain::Code::InvalidArgument, "etcdserver: request is too large"),
         "{err:?}"
     );
     // The encoded command exceeds the shared protocol limit.
     let err = kv.put(put(1 << 20)).await.expect_err("a message over the receive limit");
-    assert_eq!(err.code(), tonic::Code::ResourceExhausted, "{err:?}");
+    assert_eq!(err.code(), koris_domain::Code::ResourceExhausted, "{err:?}");
     child.kill().await.ok();
 }
 

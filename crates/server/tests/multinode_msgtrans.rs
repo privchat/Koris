@@ -18,13 +18,8 @@ use koris::server::lease::LeaseService;
 use koris::server::maintenance::MaintenanceService;
 use koris::server::watch::WatchService;
 use koris::server::ServerState;
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::cluster_server::ClusterServer;
-use koris_proto::etcdserverpb::kv_client::KvClient;
-use koris_proto::etcdserverpb::kv_server::KvServer;
-use koris_proto::etcdserverpb::lease_server::LeaseServer;
-use koris_proto::etcdserverpb::maintenance_server::MaintenanceServer;
-use koris_proto::etcdserverpb::watch_server::WatchServer;
+use koris_domain::api as pb;
+use domain::KvClient;
 use koris_raft::network::{PeerNetworkFactory, RaftPeerService};
 use koris_raft::types::{NodeId, TypeConfig};
 use koris_raft::wal_log_store::{wal_dir, WalLogOptions, WalLogStore};
@@ -132,24 +127,18 @@ async fn start_node(
     assert_eq!(peer_addr_bound, peer_addr);
 
     // Client port on an ephemeral address.
-    let client_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client_addr = client_listener.local_addr().unwrap();
-    let client_incoming = tokio_stream::wrappers::TcpListenerStream::new(client_listener);
-    tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .add_service(KvServer::new(kv))
-            .add_service(ClusterServer::new(cluster_svc))
-            .add_service(MaintenanceServer::new(maintenance))
-            .add_service(WatchServer::new(watch))
-            .add_service(LeaseServer::new(lease))
-            .serve_with_incoming(client_incoming)
-            .await
-            .unwrap();
-    });
+    let mut services=axum::http::Extensions::new();
+    services.insert(kv);
+    services.insert(cluster_svc);
+    services.insert(maintenance);
+    services.insert(watch);
+    services.insert(lease);
+    let client_endpoint=crate::domain::register(services);
+
 
     Node {
         _dir: dir,
-        client_endpoint: format!("http://{client_addr}"),
+        client_endpoint,
         raft,
         peers,
         state: node_state,
@@ -326,7 +315,7 @@ async fn three_node_cluster_replicates_via_msgtrans_transport() {
 /// broke etcdctl, kubeadm, and the rustkube master-replacement runbook.
 #[tokio::test]
 async fn membership_changes_forward_from_a_follower() {
-    use koris_proto::etcdserverpb::cluster_client::ClusterClient;
+    use domain::ClusterClient;
 
     let p1 = pick_free_port().await;
     let p2 = pick_free_port().await;
@@ -501,7 +490,7 @@ async fn wait_for_leader(n: &Node, not: NodeId) -> NodeId {
 /// the replicated membership, so the leader dials the new one.
 #[tokio::test]
 async fn a_member_added_through_one_leader_is_replicated_to_by_the_next() {
-    use koris_proto::etcdserverpb::cluster_client::ClusterClient;
+    use domain::ClusterClient;
 
     let p1 = pick_free_port().await;
     let p2 = pick_free_port().await;
@@ -699,7 +688,7 @@ async fn a_member_added_through_one_leader_is_replicated_to_by_the_next() {
         })
         .await
         .unwrap_err();
-    assert_eq!(err.code(), tonic::Code::NotFound);
+    assert_eq!(err.code(), koris_domain::Code::NotFound);
     assert_eq!(err.message(), "etcdserver: member not found");
 }
 
@@ -710,7 +699,7 @@ async fn a_member_added_through_one_leader_is_replicated_to_by_the_next() {
 /// linearizable read.
 #[tokio::test]
 async fn rmw_cas_loop_has_no_spurious_conflicts() {
-    use koris_proto::etcdserverpb::compare::{CompareResult, CompareTarget, TargetUnion};
+    use koris_domain::api::compare::{CompareResult, CompareTarget, TargetUnion};
 
     let p1 = pick_free_port().await;
     let p2 = pick_free_port().await;
@@ -774,8 +763,8 @@ async fn rmw_cas_loop_has_no_spurious_conflicts() {
         // fails with `Unavailable`, as it does in etcd, and a client
         // retries it. Do the same: settle, re-read, and retry, bounded.
         let mut unavailable = 0;
-        let mut retry = |e: tonic::Status| {
-            assert_eq!(e.code(), tonic::Code::Unavailable, "unexpected error: {e}");
+        let mut retry = |e: koris_domain::Status| {
+            assert_eq!(e.code(), koris_domain::Code::Unavailable, "unexpected error: {e}");
             unavailable += 1;
             assert!(unavailable <= 20, "still unavailable after 20 retries: {e}");
         };
@@ -910,7 +899,7 @@ async fn linearizable_read_without_a_leader_fails_instead_of_serving_stale() {
 /// too, with etcd's NotFound.
 #[tokio::test]
 async fn a_put_names_a_lease_through_any_member() {
-    use koris_proto::etcdserverpb::lease_client::LeaseClient;
+    use domain::LeaseClient;
 
     let p1 = pick_free_port().await;
     let p2 = pick_free_port().await;
@@ -988,7 +977,7 @@ async fn a_put_names_a_lease_through_any_member() {
             .unwrap_err();
         assert_eq!(
             err.code(),
-            tonic::Code::NotFound,
+            koris_domain::Code::NotFound,
             "via {}: {err:?}",
             via.client_endpoint
         );
@@ -1009,7 +998,7 @@ async fn list_revision_matches_contents_and_watch_continues_it() {
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use koris_proto::etcdserverpb::watch_client::WatchClient;
+    use domain::WatchClient;
     use tokio_stream::wrappers::ReceiverStream;
     use tokio_stream::StreamExt;
 
@@ -1075,7 +1064,7 @@ async fn list_revision_matches_contents_and_watch_continues_it() {
                     // Leadership moving on a loaded box (#44): retry.
                     // Whether the lost put applied or not, the key's real
                     // create revision is read back at the end.
-                    Err(e) if e.code() == tonic::Code::Unavailable && unavailable < 20 => {
+                    Err(e) if e.code() == koris_domain::Code::Unavailable && unavailable < 20 => {
                         unavailable += 1;
                         sleep(Duration::from_millis(300)).await;
                     }
@@ -1107,7 +1096,7 @@ async fn list_revision_matches_contents_and_watch_continues_it() {
                             resp.kvs.into_iter().map(|kv| kv.key).collect();
                         lists.push((r, resp.header.unwrap().revision, keys));
                     }
-                    Err(e) if e.code() == tonic::Code::Unavailable => {
+                    Err(e) if e.code() == koris_domain::Code::Unavailable => {
                         sleep(Duration::from_millis(100)).await;
                     }
                     Err(e) => panic!("range via {endpoint}: {e}"),
@@ -1293,7 +1282,7 @@ async fn a_refused_request_stops_no_member() {
         let s = kv.put(put("missing", true)).await.unwrap_err();
         assert_eq!(
             (s.code(), s.message()),
-            (tonic::Code::InvalidArgument, "etcdserver: key not found")
+            (koris_domain::Code::InvalidArgument, "etcdserver: key not found")
         );
         // Proposed and refused by every member's state machine: the key
         // exists when the leader checks, and the txn deletes it first.
@@ -1317,7 +1306,7 @@ async fn a_refused_request_stops_no_member() {
             .unwrap_err();
         assert_eq!(
             (s.code(), s.message()),
-            (tonic::Code::InvalidArgument, "etcdserver: key not found")
+            (koris_domain::Code::InvalidArgument, "etcdserver: key not found")
         );
         let s = kv
             .compact(pb::CompactionRequest {
@@ -1326,7 +1315,7 @@ async fn a_refused_request_stops_no_member() {
             })
             .await
             .unwrap_err();
-        assert_eq!(s.code(), tonic::Code::OutOfRange, "{s:?}");
+        assert_eq!(s.code(), koris_domain::Code::OutOfRange, "{s:?}");
     }
 
     // Every member still applies: a write through the follower reaches
@@ -1474,7 +1463,7 @@ async fn put_versions_switch_on_every_member_and_survive_compaction() {
 /// change") instead of forwarding it. Each change now goes to the leader.
 #[tokio::test]
 async fn voter_adds_and_removes_through_followers_in_quick_succession() {
-    use koris_proto::etcdserverpb::cluster_client::ClusterClient;
+    use domain::ClusterClient;
 
     let p1 = pick_free_port().await;
     let p2 = pick_free_port().await;
@@ -1570,3 +1559,6 @@ async fn voter_adds_and_removes_through_followers_in_quick_succession() {
         "the original voters, and only them"
     );
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

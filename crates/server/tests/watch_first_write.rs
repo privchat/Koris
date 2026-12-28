@@ -13,9 +13,9 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::kv_client::KvClient;
-use koris_proto::etcdserverpb::watch_client::WatchClient;
+use koris_domain::api as pb;
+use domain::KvClient;
+use domain::WatchClient;
 use koris::server::watch::resync_count;
 
 #[tokio::test]
@@ -53,3 +53,6 @@ async fn the_first_write_on_a_new_store_needs_no_resync() {
     assert_eq!(revs, vec![2]);
     assert_eq!(resync_count(), resyncs, "the stream resynced: it took the start revision for a gap");
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

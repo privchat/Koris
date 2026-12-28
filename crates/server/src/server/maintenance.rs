@@ -28,11 +28,11 @@
 use std::pin::Pin;
 use std::sync::Arc;
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::maintenance_server::Maintenance;
+use koris_domain::api as pb;
+use koris_domain::api::maintenance_server::Maintenance;
 use sha2::{Digest, Sha256};
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::{Request, Response, Status};
+use koris_domain::{Request, Response, Status};
 
 use crate::server::state::{response_header, ServerState};
 
@@ -55,7 +55,7 @@ impl MaintenanceService {
     }
 }
 
-#[tonic::async_trait]
+#[async_trait::async_trait]
 impl Maintenance for MaintenanceService {
     async fn alarm(
         &self,

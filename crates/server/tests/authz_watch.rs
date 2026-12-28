@@ -16,16 +16,16 @@ use common::start_test_server_full;
 
 use std::time::Duration;
 
-use koris_proto::authpb;
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::auth_client::AuthClient;
-use koris_proto::etcdserverpb::kv_client::KvClient;
-use koris_proto::etcdserverpb::watch_client::WatchClient;
+use koris_domain::permissions;
+use koris_domain::api as pb;
+use domain::AuthClient;
+use domain::KvClient;
+use domain::WatchClient;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
-use tonic::metadata::MetadataValue;
-use tonic::{Request, Streaming};
+use axum::http::HeaderValue as MetadataValue;
+use koris_domain::{Request, Streaming};
 
 const READ: i32 = 0;
 const WRITE: i32 = 1;
@@ -48,7 +48,7 @@ async fn setup(perm_type: i32) -> (common::TestServerHandles, String, String) {
     c.role_add(pb::AuthRoleAddRequest { name: "config".into() }).await.unwrap();
     c.role_grant_permission(pb::AuthRoleGrantPermissionRequest {
         name: "config".into(),
-        perm: Some(authpb::Permission {
+        perm: Some(permissions::Permission {
             perm_type,
             key: b"config/".to_vec(),
             range_end: b"config0".to_vec(),
@@ -269,32 +269,6 @@ async fn with_auth_disabled_any_watch_is_allowed() {
     assert!(ack.created && !ack.canceled, "{ack:?}");
 }
 
-/// Wire compatibility: the third-party `etcd-client` crate, logged in
-/// as alice, sees the refusal as etcd would send it.
-#[tokio::test]
-async fn etcd_client_sees_the_refusal() {
-    let (h, root, _alice) = setup(READ).await;
-    let opts = etcd_client::ConnectOptions::new().with_user("alice", "pw");
-    let mut c = etcd_client::Client::connect([h.endpoint.as_str()], Some(opts))
-        .await
-        .unwrap();
-    let mut stream = c
-        .watch("secret/", Some(etcd_client::WatchOptions::new().with_prefix()))
-        .await
-        .unwrap();
-    let resp = tokio::time::timeout(Duration::from_secs(5), stream.message())
-        .await
-        .expect("a watch response within 5s")
-        .unwrap()
-        .expect("stream still open");
-    assert!(resp.created() && resp.canceled(), "{resp:?}");
-    assert_eq!(resp.watch_id(), -1);
-    assert_eq!(resp.cancel_reason(), DENIED);
 
-    put(&h.endpoint, &root, "secret/a", "v").await;
-    if let Ok(Ok(Some(msg))) =
-        tokio::time::timeout(Duration::from_millis(500), stream.message()).await
-    {
-        panic!("nothing should arrive, got {msg:?}");
-    }
-}
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

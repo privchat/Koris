@@ -31,15 +31,15 @@ use std::sync::Arc;
 
 use argon2::password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
-use koris_proto::authpb;
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::auth_server::Auth;
+use koris_domain::permissions;
+use koris_domain::api as pb;
+use koris_domain::api::auth_server::Auth;
 use koris_storage::mvcc::auth::{
     AuthOp, PermType, StoredPermission, StoredRole, StoredUser, TABLE_AUTH_ROLES,
     TABLE_AUTH_USERS,
 };
 use rand::RngCore;
-use tonic::{Request, Response, Status};
+use koris_domain::{Request, Response, Status};
 use crate::server::etcd_errors;
 
 use crate::server::auth_sync::propose_auth;
@@ -187,7 +187,7 @@ fn verify_password(plain: &str, hash_phc: &str) -> bool {
 }
 
 fn pb_perm_type(p: i32) -> Option<PermType> {
-    // authpb::permission::Type — 0=READ, 1=WRITE, 2=READWRITE.
+    // permissions::permission::Type — 0=READ, 1=WRITE, 2=READWRITE.
     match p {
         0 => Some(PermType::Read),
         1 => Some(PermType::Write),
@@ -196,8 +196,8 @@ fn pb_perm_type(p: i32) -> Option<PermType> {
     }
 }
 
-fn perm_to_pb(p: &StoredPermission) -> authpb::Permission {
-    authpb::Permission {
+fn perm_to_pb(p: &StoredPermission) -> permissions::Permission {
+    permissions::Permission {
         perm_type: match p.perm_type {
             PermType::Read => 0,
             PermType::Write => 1,
@@ -208,7 +208,7 @@ fn perm_to_pb(p: &StoredPermission) -> authpb::Permission {
     }
 }
 
-#[tonic::async_trait]
+#[async_trait::async_trait]
 impl Auth for AuthService {
     async fn auth_enable(
         &self,
@@ -481,7 +481,7 @@ impl Auth for AuthService {
 /// can read live state without an async runtime.
 ///
 /// The interceptor doesn't have access to the per-method URI path
-/// inside tonic 0.12's `Request<()>` API, so it can't distinguish
+/// inside the domain `Request<()>` API, so it can't distinguish
 /// public methods like `/etcdserverpb.Auth/Authenticate`. We
 /// instead handle the public-bypass by sourcing the token from a
 /// metadata key that authenticated clients always send (`token`).
@@ -511,7 +511,7 @@ impl AuthInterceptor {
     }
 }
 
-impl tonic::service::Interceptor for AuthInterceptor {
+impl koris_domain::Interceptor for AuthInterceptor {
     fn call(&mut self, mut req: Request<()>) -> Result<Request<()>, Status> {
         if !self.auth.is_enabled() {
             return Ok(req);

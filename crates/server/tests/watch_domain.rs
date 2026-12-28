@@ -8,10 +8,10 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::kv_client::KvClient;
-use koris_proto::etcdserverpb::watch_client::WatchClient;
-use koris_proto::mvccpb;
+use koris_domain::api as pb;
+use domain::KvClient;
+use domain::WatchClient;
+use koris_domain::records;
 
 fn create_req(key: &[u8], range_end: &[u8]) -> pb::WatchRequest {
     pb::WatchRequest {
@@ -71,7 +71,7 @@ async fn watch_receives_put_event() {
     assert_eq!(event_resp.watch_id, watch_id);
     assert_eq!(event_resp.events.len(), 1);
     let e = &event_resp.events[0];
-    assert_eq!(e.r#type, mvccpb::event::EventType::Put as i32);
+    assert_eq!(e.r#type, records::event::EventType::Put as i32);
     let kv = e.kv.as_ref().unwrap();
     assert_eq!(kv.key, b"foo");
     assert_eq!(kv.value, b"bar");
@@ -398,10 +398,8 @@ async fn watch_from_the_compact_revision_is_served() {
     assert_eq!(seen, vec![revs[1], revs[2]]);
 }
 
-/// #58: a watcher created with `fragment` gets a large response as
-/// etcd's `sendFragments` splits it (whole events, each part under the
-/// 1.5 MiB default, all but the last `fragment: true`), live and in
-/// history replay; one created without it gets the response whole.
+/// Live and replayed fragments must fit real Binary 1 pushes. The unfragmented
+/// domain stream is the control for ordering and revision.
 #[tokio::test]
 async fn a_fragmenting_watcher_gets_large_responses_in_parts() {
     let h = start_test_server_full().await;
@@ -427,7 +425,7 @@ async fn a_fragmenting_watcher_gets_large_responses_in_parts() {
     }
     let (fragmenting, whole) = (ids[0], ids[1]);
 
-    // One revision, 8 events of 400 KiB: 3.2 MiB in one response.
+    // One revision, 8 events of 400 KiB: 3200 KiB in one response.
     let value = vec![b'x'; 400 * 1024];
     let puts = (0..8)
         .map(|i| pb::RequestOp {
@@ -469,9 +467,18 @@ async fn a_fragmenting_watcher_gets_large_responses_in_parts() {
 
     let check = |parts: &[pb::WatchResponse]| {
         let sizes: Vec<_> = parts.iter().map(|p| p.events.len()).collect();
-        assert_eq!(sizes, vec![3, 3, 2], "events per part");
+        assert_eq!(sizes, vec![2, 2, 2, 2], "events per 1 MiB frame");
         let flags: Vec<_> = parts.iter().map(|p| p.fragment).collect();
-        assert_eq!(flags, vec![true, true, false]);
+        assert_eq!(flags, vec![true, true, true, false]);
+        assert!(koris::protocol::push(1, &serde_json::json!({"result":whole_resp})).is_err());
+        for part in parts {
+            let event=serde_json::json!({"result":part});
+            let bytes=koris::protocol::push(u64::MAX,&event).unwrap();
+            assert!(bytes.len() <= koris::protocol::LIMIT);
+            let (id,decoded)=koris::protocol::read_push(&bytes).unwrap();
+            assert_eq!(id,u64::MAX);
+            assert_eq!(decoded,event);
+        }
         let keys: Vec<_> = parts
             .iter()
             .flat_map(|p| p.events.iter().map(|e| e.kv.as_ref().unwrap().key.clone()))
@@ -505,3 +512,6 @@ async fn a_fragmenting_watcher_gets_large_responses_in_parts() {
     }
     check(&replayed);
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

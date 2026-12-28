@@ -7,8 +7,8 @@ mod spawned;
 
 use std::time::Duration;
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::kv_client::KvClient;
+use koris_domain::api as pb;
+use domain::KvClient;
 use koris::server::space::{RewriteConfig, SpaceConfig};
 
 use common::start_test_server_with_space;
@@ -228,3 +228,6 @@ async fn tables(engine: &std::sync::Arc<dyn koris_storage::KvStore>) -> Vec<(Str
     }
     out
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

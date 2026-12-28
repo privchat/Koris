@@ -3,4 +3,4 @@ Derived from glennswest/fastetcd, Apache-2.0, base revision 7ee8a0725709c2878bb9
 Original work by the fastetcd contributors. Changes by Koris contributors include
 the client transport, lifecycle, packaging and portable test infrastructure.
 See vendor/openraft/FASTETCD.md for the inherited OpenRaft patch.
-The source tree retains upstream notices and protocol definitions.
+Domain record shapes derive from the Apache-2.0 etcd v3 API definitions by the etcd Authors. Koris uses native Rust service types and a read-only snapshot importer.

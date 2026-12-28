@@ -10,11 +10,11 @@
 mod common;
 use common::start_test_server_full;
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::auth_client::AuthClient;
-use koris_proto::etcdserverpb::kv_client::KvClient;
-use tonic::metadata::MetadataValue;
-use tonic::Request;
+use koris_domain::api as pb;
+use domain::AuthClient;
+use domain::KvClient;
+use axum::http::HeaderValue as MetadataValue;
+use koris_domain::Request;
 
 async fn enable_auth_with_user(endpoint: &str, name: &str, password: &str) {
     let mut c = AuthClient::connect(endpoint.to_string()).await.unwrap();
@@ -70,7 +70,7 @@ async fn put_without_token_rejected_when_auth_enabled() {
         .await
         .expect_err("should be rejected without a token");
     // etcd's ErrUserEmpty (#105).
-    assert_eq!((err.code(), err.message()), (tonic::Code::InvalidArgument, "etcdserver: user name is empty"));
+    assert_eq!((err.code(), err.message()), (koris_domain::Code::InvalidArgument, "etcdserver: user name is empty"));
 }
 
 #[tokio::test]
@@ -116,7 +116,7 @@ async fn invalid_token_rejected_when_auth_enabled() {
     req.metadata_mut()
         .insert("token", MetadataValue::from_static("this-is-not-a-real-token"));
     let err = kv.range(req).await.expect_err("invalid token rejected");
-    assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    assert_eq!(err.code(), koris_domain::Code::Unauthenticated);
 }
 
 #[tokio::test]
@@ -176,9 +176,12 @@ async fn a_token_expires_its_ttl_after_its_last_use() {
     let err = kv.range(get(&token)).await.expect_err("an idle token expires");
     assert_eq!(
         (err.code(), err.message()),
-        (tonic::Code::Unauthenticated, "etcdserver: invalid auth token"),
+        (koris_domain::Code::Unauthenticated, "etcdserver: invalid auth token"),
         "{err:?}"
     );
     let fresh = auth.authenticate(login()).await.unwrap().into_inner().token;
     kv.range(get(&fresh)).await.expect("a new login works");
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

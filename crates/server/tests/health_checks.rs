@@ -282,3 +282,6 @@ async fn dropping_early_metrics_releases_listener_before_install() {
         drop(listener);
     }
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

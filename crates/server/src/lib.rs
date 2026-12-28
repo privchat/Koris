@@ -9,3 +9,6 @@ pub mod server;
 // Shared integration-test fixtures also run inside the crate.
 #[cfg(test)]
 extern crate self as koris;
+#[cfg(all(test,feature="server"))]
+#[path="../tests/domain/mod.rs"]
+mod domain;

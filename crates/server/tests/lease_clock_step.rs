@@ -13,9 +13,9 @@ use common::start_test_server_full_with_expiry_ticker;
 
 use std::time::Duration;
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::kv_client::KvClient;
-use koris_proto::etcdserverpb::lease_client::LeaseClient;
+use koris_domain::api as pb;
+use domain::KvClient;
+use domain::LeaseClient;
 use koris_raft::{FastetcdLogEntry, FastetcdLogResponse};
 use tokio::time::{sleep, Instant};
 
@@ -36,7 +36,7 @@ async fn grant(h: &common::TestServerHandles, now_unix: i64) -> i64 {
     }
 }
 
-async fn alive(kv: &mut KvClient<tonic::transport::Channel>, key: &[u8]) -> bool {
+async fn alive(kv: &mut KvClient, key: &[u8]) -> bool {
     !kv.range(pb::RangeRequest { key: key.to_vec(), ..Default::default() })
         .await
         .unwrap()
@@ -51,7 +51,7 @@ async fn alive(kv: &mut KvClient<tonic::transport::Channel>, key: &[u8]) -> bool
 /// call took (#245: on a slow build VM the grants and puts once took over
 /// 2 s, and the 3 s lease rightly answered 0). A wall-clock reading
 /// would answer about -1.7e9 (1970) or about 3e10 (year 3000).
-async fn ttl_follows_grant(lc: &mut LeaseClient<tonic::transport::Channel>, id: i64, asked: Instant) {
+async fn ttl_follows_grant(lc: &mut LeaseClient, id: i64, asked: Instant) {
     let t = lc.lease_time_to_live(pb::LeaseTimeToLiveRequest { id, keys: false }).await.unwrap().into_inner();
     let took = asked.elapsed();
     let lowest = (TTL - took.as_secs_f64().ceil() as i64).max(0);
@@ -127,3 +127,6 @@ async fn a_stepped_wall_clock_neither_expires_nor_immortalises_a_lease() {
         sleep(Duration::from_millis(100)).await;
     }
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

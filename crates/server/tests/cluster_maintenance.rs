@@ -1,13 +1,13 @@
 //! End-to-end tests for Cluster.MemberList and Maintenance.Status /
-//! Hash / HashKV via real tonic clients.
+//! Hash / HashKV via in-process services.
 
 mod common;
 use common::start_test_server_full;
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::cluster_client::ClusterClient;
-use koris_proto::etcdserverpb::kv_client::KvClient;
-use koris_proto::etcdserverpb::maintenance_client::MaintenanceClient;
+use koris_domain::api as pb;
+use domain::ClusterClient;
+use domain::KvClient;
+use domain::MaintenanceClient;
 
 #[tokio::test]
 async fn member_list_returns_self() {
@@ -191,3 +191,6 @@ async fn member_add_as_learner_appears_in_member_list() {
     assert_eq!(listed.members.len(), 2, "expected self + new learner");
     assert!(listed.members.iter().any(|m| m.id == added.id && m.is_learner));
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

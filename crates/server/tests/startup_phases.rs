@@ -6,7 +6,7 @@ mod spawned;
 
 mod native_client;
 use native_client::KvClient;
-use koris_proto::etcdserverpb::{PutRequest, RangeRequest};
+use koris_domain::api::{PutRequest, RangeRequest};
 
 const PHASES: [&str; 8] = [
     "data_file_open",

@@ -18,17 +18,15 @@ use openraft::{Config, Raft};
 use tempfile::TempDir;
 use tokio::sync::RwLock;
 use tokio::time::{sleep, Instant};
-use tonic::{Request, Status};
+use koris_domain::{Request, Status};
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::kv_client::KvClient;
-use koris_proto::etcdserverpb::kv_server::KvServer;
+use koris_domain::api as pb;
+use domain::KvClient;
 use koris_raft::wal_log_store::{wal_dir, WalLogOptions, WalLogStore};
 use koris_raft::network::{PeerNetworkFactory, PeerEndpoints, RaftPeerService};
 use koris_raft::types::{NodeId, TypeConfig};
 use koris_raft::FastetcdStateMachine;
-use koris_proto::etcdserverpb::lease_client::LeaseClient;
-use koris_proto::etcdserverpb::lease_server::LeaseServer;
+use domain::LeaseClient;
 use koris::server::kv::KvService;
 use koris::server::lease::LeaseService;
 use koris::server::ServerState;
@@ -70,7 +68,7 @@ struct Peer {
 use koris_raft::peer::{RaftPeer,PeerError};
 type R = Result<Vec<u8>, PeerError>;
 
-#[tonic::async_trait]
+#[async_trait::async_trait]
 impl RaftPeer for Peer {
     async fn append_entries(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
         self.inner.append_entries(r).await
@@ -184,16 +182,11 @@ async fn start_node_with(id: NodeId, older: bool, timing: Timing) -> Node {
     let kv = KvService::new(state.clone());
     let lease = LeaseService::new(state.clone());
     koris::server::lease_expiry::spawn_with_tick(state.clone(), Duration::from_millis(200));
-    let client_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = format!("http://{}", client_listener.local_addr().unwrap());
-    tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .add_service(KvServer::new(kv))
-            .add_service(LeaseServer::new(lease))
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(client_listener))
-            .await
-            .unwrap();
-    });
+    let mut services=axum::http::Extensions::new();
+    services.insert(kv);
+    services.insert(lease);
+    let client=crate::domain::register(services);
+
 
     Node { _dir: dir, id, peer_url, client, peers, raft, state, log: log_handle }
 }
@@ -673,7 +666,7 @@ async fn an_older_member_is_kept_from_a_batched_log() {
     leader.peers.write().await.insert(6, "http://127.0.0.1:1".into());
     let refused = |r: Result<(), Status>, what: &str, says: &str| match r {
         Err(s) => {
-            assert_eq!(s.code(), tonic::Code::FailedPrecondition, "{what}: {s:?}");
+            assert_eq!(s.code(), koris_domain::Code::FailedPrecondition, "{what}: {s:?}");
             assert!(s.message().contains(says), "{what}: {}", s.message());
         }
         Ok(()) => panic!("{what}: allowed"),
@@ -770,7 +763,7 @@ async fn a_nested_txn_waits_for_every_member_to_read_it() {
     let leader = leader_of(&nodes);
     let mut kv = KvClient::connect(nodes[0].client.clone()).await.unwrap();
     let err = kv.txn(nested_txn_request()).await.expect_err("an older member: refused");
-    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+    assert_eq!(err.code(), koris_domain::Code::FailedPrecondition, "{err:?}");
     assert!(err.message().contains("member 3"), "{err:?}");
     let mut flat = nested_txn_request();
     flat.success.truncate(1);
@@ -968,7 +961,7 @@ fn move_leader_request(target: NodeId) -> Request<pb::MoveLeaderRequest> {
 }
 
 async fn move_leader(node: &Node, target: NodeId) -> Result<(), Status> {
-    use koris_proto::etcdserverpb::maintenance_server::Maintenance as _;
+    use koris_domain::api::maintenance_server::Maintenance as _;
     koris::server::maintenance::MaintenanceService::new(node.state.clone())
         .move_leader(move_leader_request(target))
         .await
@@ -1032,10 +1025,10 @@ async fn move_leader_hands_leadership_to_the_target() {
     // etcd's answers first.
     let follower = nodes.iter().find(|n| n.id != first).unwrap();
     let e = move_leader(follower, first).await.unwrap_err();
-    assert_eq!((e.code(), e.message()), (tonic::Code::FailedPrecondition, "etcdserver: not leader"));
+    assert_eq!((e.code(), e.message()), (koris_domain::Code::FailedPrecondition, "etcdserver: not leader"));
     let leader = nodes.iter().find(|n| n.id == first).unwrap();
     let e = move_leader(leader, 99).await.unwrap_err();
-    assert_eq!((e.code(), e.message()), (tonic::Code::FailedPrecondition, "etcdserver: bad leader transferee"));
+    assert_eq!((e.code(), e.message()), (koris_domain::Code::FailedPrecondition, "etcdserver: bad leader transferee"));
     move_leader(leader, first).await.expect("to itself: nothing to do");
     assert_eq!(leader_of(&nodes).id, first);
 
@@ -1098,6 +1091,9 @@ async fn move_leader_with_an_older_member() {
 
     let node = nodes.iter().find(|n| n.id == target).unwrap();
     let e = move_leader(node, 3).await.unwrap_err();
-    assert_eq!((e.code(), e.message()), (tonic::Code::FailedPrecondition, "etcdserver: bad leader transferee"));
+    assert_eq!((e.code(), e.message()), (koris_domain::Code::FailedPrecondition, "etcdserver: bad leader transferee"));
     assert_eq!(leader_of(&nodes).id, target, "the leader stays");
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

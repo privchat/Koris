@@ -6,13 +6,13 @@
 mod common;
 use common::start_test_server_full;
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::kv_client::KvClient;
-use koris_proto::etcdserverpb::lease_client::LeaseClient;
+use koris_domain::api as pb;
+use domain::KvClient;
+use domain::LeaseClient;
 use pb::compare::{CompareResult, CompareTarget, TargetUnion};
 use pb::request_op::Request as Op;
-use tonic::transport::Channel;
-use tonic::Code;
+
+use koris_domain::Code;
 
 const NOT_FOUND: &str = "etcdserver: requested lease not found";
 
@@ -26,7 +26,7 @@ fn put(key: &str, lease: i64) -> pb::PutRequest {
 }
 
 #[track_caller]
-fn refused<T: std::fmt::Debug>(r: Result<T, tonic::Status>) {
+fn refused<T: std::fmt::Debug>(r: Result<T, koris_domain::Status>) {
     match r {
         Err(s) => {
             assert_eq!(s.code(), Code::NotFound, "{s:?}");
@@ -36,7 +36,7 @@ fn refused<T: std::fmt::Debug>(r: Result<T, tonic::Status>) {
     }
 }
 
-async fn exists(kv: &mut KvClient<Channel>, key: &str) -> bool {
+async fn exists(kv: &mut KvClient, key: &str) -> bool {
     kv.range(pb::RangeRequest { key: key.as_bytes().to_vec(), ..Default::default() })
         .await
         .unwrap()
@@ -153,22 +153,6 @@ async fn a_txn_is_refused_when_the_branch_it_takes_names_a_missing_lease() {
     assert!(exists(&mut kv, "a").await);
 }
 
-/// Wire compatibility: the third-party `etcd-client` crate sees the
-/// error etcd gives.
-#[tokio::test]
-async fn etcd_client_sees_lease_not_found() {
-    let h = start_test_server_full().await;
-    let mut c = etcd_client::Client::connect([h.endpoint.as_str()], None).await.unwrap();
-    let err = c
-        .put("k", "v", Some(etcd_client::PutOptions::new().with_lease(4242)))
-        .await
-        .unwrap_err();
-    match err {
-        etcd_client::Error::GRpcStatus(s) => {
-            // etcd-client links its own tonic; compare the code by name.
-            assert_eq!(format!("{:?}", s.code()), "NotFound", "{s:?}");
-            assert_eq!(s.message(), NOT_FOUND);
-        }
-        other => panic!("expected a gRPC status, got {other:?}"),
-    }
-}
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

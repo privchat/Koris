@@ -6,19 +6,19 @@
 mod common;
 use common::start_test_server_full;
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::kv_client::KvClient;
-use koris_proto::etcdserverpb::lease_client::LeaseClient;
+use koris_domain::api as pb;
+use domain::KvClient;
+use domain::LeaseClient;
 use pb::request_op::Request as Op;
-use tonic::transport::Channel;
-use tonic::Code;
+
+use koris_domain::Code;
 
 const KEY_NOT_FOUND: &str = "etcdserver: key not found";
 const COMPACTED: &str = "etcdserver: mvcc: required revision has been compacted";
 const FUTURE_REV: &str = "etcdserver: mvcc: required revision is a future revision";
 
 #[track_caller]
-fn refused<T: std::fmt::Debug>(r: Result<T, tonic::Status>, code: Code, message: &str) {
+fn refused<T: std::fmt::Debug>(r: Result<T, koris_domain::Status>, code: Code, message: &str) {
     match r {
         Err(s) => {
             assert_eq!(s.code(), code, "{s:?}");
@@ -49,7 +49,7 @@ fn op_delete(key: &str) -> pb::RequestOp {
     }
 }
 
-async fn revision(kv: &mut KvClient<Channel>) -> i64 {
+async fn revision(kv: &mut KvClient) -> i64 {
     kv.range(pb::RangeRequest { key: b"x".to_vec(), ..Default::default() })
         .await
         .unwrap()
@@ -59,7 +59,7 @@ async fn revision(kv: &mut KvClient<Channel>) -> i64 {
         .revision
 }
 
-async fn value(kv: &mut KvClient<Channel>, key: &str) -> Option<Vec<u8>> {
+async fn value(kv: &mut KvClient, key: &str) -> Option<Vec<u8>> {
     kv.range(pb::RangeRequest { key: key.as_bytes().to_vec(), ..Default::default() })
         .await
         .unwrap()
@@ -190,22 +190,6 @@ async fn a_lease_grant_with_ttl_0_gets_the_minimum_ttl() {
     }
 }
 
-/// Wire compatibility: the third-party `etcd-client` crate sees etcd's
-/// error.
-#[tokio::test]
-async fn etcd_client_sees_key_not_found() {
-    let h = start_test_server_full().await;
-    let mut c = etcd_client::Client::connect([h.endpoint.as_str()], None).await.unwrap();
-    let err = c
-        .put("missing", "", Some(etcd_client::PutOptions::new().with_ignore_value()))
-        .await
-        .unwrap_err();
-    match err {
-        etcd_client::Error::GRpcStatus(s) => {
-            assert_eq!(format!("{:?}", s.code()), "InvalidArgument", "{s:?}");
-            assert_eq!(s.message(), KEY_NOT_FOUND);
-        }
-        other => panic!("expected a gRPC status, got {other:?}"),
-    }
-    c.put("k", "v", None).await.unwrap();
-}
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

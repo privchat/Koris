@@ -17,7 +17,7 @@
 
 use std::cmp::Ordering;
 
-use koris_proto::etcdserverpb as pb;
+use koris_domain::api as pb;
 use koris_storage::mvcc::{KvRecord, RangeResult};
 
 use pb::range_request::{SortOrder, SortTarget};

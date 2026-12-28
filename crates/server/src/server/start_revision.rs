@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use koris_raft::version_gate::GateError;
 use koris_raft::{FastetcdLogEntry, FastetcdLogResponse};
-use tonic::Status;
+use koris_domain::Status;
 
 use crate::server::state::ServerState;
 

@@ -10,26 +10,31 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     env:
+      PROTOC: /no-protoc-in-koris
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Reject generated RPC stacks in all dependency scopes
+        run: |
+          cargo tree --locked --workspace --target all -e normal,build,dev --prefix none > /tmp/domain-tree
+          if grep -E '^(koris-proto|etcd-client|prost|tonic|pbjson|protobuf|protoc)(-| )' /tmp/domain-tree; then exit 1; fi
+          if grep -E '^name = "(koris-proto|etcd-client|prost|tonic|pbjson|protobuf|protoc)(-|")' Cargo.lock; then exit 1; fi
+          test ! -d crates/proto
       - name: Verify independent Rust entry points
         run: |
           cargo check --locked -p koris --no-default-features --lib
           cargo check --locked -p koris --no-default-features --features client --bin korisctl
           cargo check --locked -p koris --no-default-features --features server --bin koris
           cargo tree --locked -p koris --no-default-features --features client -e normal --prefix none > /tmp/client-tree
-          if grep -E '^(koris-(raft|storage|proto)|openraft|redb|prost|tonic) ' /tmp/client-tree; then exit 1; fi
+          if grep -E '^(koris-(raft|storage|domain|proto)|openraft|redb|prost|tonic) ' /tmp/client-tree; then exit 1; fi
       - name: Keep the Raft transport independent of protobuf and gRPC
         run: |
           cargo tree --locked -p koris-raft -e normal,build --prefix none > /tmp/peer-tree
           grep -q '^msgtrans ' /tmp/peer-tree
           if grep -E '^(koris-proto|prost(-build|-types)?|tonic(-build)?|protobuf) ' /tmp/peer-tree; then exit 1; fi
-          test ! -e crates/proto/protos/fastetcd/raft.proto
       - name: Guard single-member flush bookkeeping in the vendored patch
         run: cargo test --manifest-path vendor/openraft/Cargo.toml --locked --lib leader_flush_tests
       - run: cargo test --locked --workspace --no-fail-fast

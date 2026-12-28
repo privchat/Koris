@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use koris_proto::etcdserverpb::kv_server::KvServer;
 use koris::server::auth::{AuthInterceptor, AuthService};
 use koris::server::cluster::ClusterService;
 use koris::server::gateway::Gateway;
@@ -51,26 +50,10 @@ async fn start() -> Env {
         interceptor: interceptor.clone(),
         traffic: state.traffic.clone(),
     };
-    let mut routes = tonic::service::Routes::builder();
-    routes.add_service(KvServer::with_interceptor(kv, interceptor));
-    let app: axum::Router = routes
-        .routes()
-        .into_axum_router()
-        .merge(super::reference::router(gw))
-        .layer(axum::middleware::from_fn_with_state(
-            state.traffic.clone(),
-            koris::server::traffic::grpc_middleware,
-        ));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .accept_http1(true)
-            .add_routes(tonic::service::Routes::from(app))
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-            .await
-            .unwrap();
-    });
+    let app=super::reference::router(gw);
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base=format!("http://{}",listener.local_addr().unwrap());
+    tokio::spawn(async move{axum::serve(listener,app).await.unwrap()});
     Env { h, base, http: reqwest::Client::new() }
 }
 

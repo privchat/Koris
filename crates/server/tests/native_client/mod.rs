@@ -4,8 +4,8 @@ use koris::{
     client::Client,
     protocol::{Command, Reply},
 };
-use koris_proto::etcdserverpb::*;
-use tonic::{Response, Status};
+use koris_domain::api::*;
+use koris_domain::{Response, Status};
 pub struct KvClient(Client);
 macro_rules! method {
     ($name:ident,$op:literal,$req:ty,$resp:ty) => {
@@ -21,7 +21,7 @@ macro_rules! method {
                 .await
                 .map_err(|e| Status::unavailable(e.to_string()))?
             {
-                Reply::Error(e) => Err(Status::new(tonic::Code::from_i32(e.code), e.message)),
+                Reply::Error(e) => Err(Status::new(koris_domain::Code::from_i32(e.code), e.message)),
                 Reply::Result(v) => Ok(Response::new(serde_json::from_value(v).unwrap())),
             }
         }

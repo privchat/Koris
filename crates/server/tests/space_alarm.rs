@@ -13,10 +13,10 @@ mod common;
 
 use std::time::Duration;
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::kv_client::KvClient;
-use koris_proto::etcdserverpb::lease_client::LeaseClient;
-use koris_proto::etcdserverpb::maintenance_client::MaintenanceClient;
+use koris_domain::api as pb;
+use domain::KvClient;
+use domain::LeaseClient;
+use domain::MaintenanceClient;
 use koris::server::space::{SpaceConfig, ERR_NO_SPACE};
 
 use common::{start_test_server_full, start_test_server_with_space};
@@ -34,7 +34,7 @@ fn always_full() -> SpaceConfig {
     }
 }
 
-async fn put(c: &mut KvClient<tonic::transport::Channel>, k: &str, v: &str) -> Result<(), tonic::Status> {
+async fn put(c: &mut KvClient, k: &str, v: &str) -> Result<(), koris_domain::Status> {
     c.put(pb::PutRequest {
         key: k.as_bytes().to_vec(),
         value: v.as_bytes().to_vec(),
@@ -61,7 +61,7 @@ async fn under_the_alarm_writes_are_refused_but_recovery_still_works() {
 
     // Writes are refused, with etcd's error.
     let err = put(&mut kv, "new", "v").await.expect_err("put must be refused");
-    assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(err.code(), koris_domain::Code::ResourceExhausted);
     assert_eq!(err.message(), ERR_NO_SPACE);
 
     // A txn that writes is refused too — including one hiding its put
@@ -80,7 +80,7 @@ async fn under_the_alarm_writes_are_refused_but_recovery_still_works() {
         })
         .await
         .expect_err("a txn containing a put must be refused");
-    assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(err.code(), koris_domain::Code::ResourceExhausted);
 
     // A lease grant is capped the same way etcd caps it.
     let mut lease = LeaseClient::connect(h.endpoint.clone()).await.unwrap();
@@ -88,7 +88,7 @@ async fn under_the_alarm_writes_are_refused_but_recovery_still_works() {
         .lease_grant(pb::LeaseGrantRequest { ttl: 60, id: 0 })
         .await
         .expect_err("lease grant must be refused");
-    assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(err.code(), koris_domain::Code::ResourceExhausted);
 
     // --- and now everything recovery needs, which must still work ---
 
@@ -249,3 +249,6 @@ async fn without_a_space_guard_nothing_changes() {
         .into_inner();
     assert!(listed.alarms.is_empty());
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

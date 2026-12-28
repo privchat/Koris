@@ -116,7 +116,9 @@ def run(server, interop, test, seconds):
                     raise TimeoutError("soak stalled")
         output.seek(0)
         result = output.read().decode(errors="replace")
-        print(result[-1200:], file=sys.stderr)
+        # Kotlin/Native prints the cause before its long worker stack.
+        # Bound diagnostics but retain the exception and final test summary.
+        print(result if len(result) <= 32768 else result[:16384] + "\n…\n" + result[-16384:], file=sys.stderr)
         if child.returncode or "KORIS_SOAK_OK workers=8" not in result:
             raise RuntimeError("soak did not complete")
         time.sleep(15)

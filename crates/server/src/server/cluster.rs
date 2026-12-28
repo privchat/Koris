@@ -9,12 +9,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::cluster_server::Cluster;
+use koris_domain::api as pb;
+use koris_domain::api::cluster_server::Cluster;
 use koris_raft::network::PeerEndpoints;
 use koris_raft::types::NodeId;
 use tokio::sync::RwLock;
-use tonic::{Request, Response, Status};
+use koris_domain::{Request, Response, Status};
 
 use crate::server::state::{response_header, ServerState};
 
@@ -100,7 +100,7 @@ fn members_to_pb(dir: &BTreeMap<NodeId, MemberInfo>) -> Vec<pb::Member> {
         .collect()
 }
 
-#[tonic::async_trait]
+#[async_trait::async_trait]
 impl Cluster for ClusterService {
     async fn member_list(
         &self,

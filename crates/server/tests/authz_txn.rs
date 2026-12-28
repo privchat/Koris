@@ -10,15 +10,15 @@
 mod common;
 use common::start_test_server_full;
 
-use koris_proto::authpb;
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::auth_client::AuthClient;
-use koris_proto::etcdserverpb::kv_client::KvClient;
+use koris_domain::permissions;
+use koris_domain::api as pb;
+use domain::AuthClient;
+use domain::KvClient;
 use pb::compare::{CompareResult, CompareTarget, TargetUnion};
 use pb::request_op::Request as Op;
-use tonic::metadata::MetadataValue;
-use tonic::transport::Channel;
-use tonic::Request;
+use axum::http::HeaderValue as MetadataValue;
+
+use koris_domain::Request;
 
 const READ: i32 = 0;
 const WRITE: i32 = 1;
@@ -44,7 +44,7 @@ async fn setup(perm_type: i32) -> (common::TestServerHandles, String, String) {
     c.role_add(pb::AuthRoleAddRequest { name: "config".into() }).await.unwrap();
     c.role_grant_permission(pb::AuthRoleGrantPermissionRequest {
         name: "config".into(),
-        perm: Some(authpb::Permission {
+        perm: Some(permissions::Permission {
             perm_type,
             key: b"config/".to_vec(),
             range_end: b"config0".to_vec(),
@@ -115,7 +115,7 @@ fn absent(key: &str) -> pb::Compare {
 }
 
 /// Seed a key as root, bypassing alice's scope.
-async fn seed(kv: &mut KvClient<Channel>, root: &str, key: &str) {
+async fn seed(kv: &mut KvClient, root: &str, key: &str) {
     kv.put(with_token(
         pb::PutRequest { key: key.as_bytes().to_vec(), value: b"seed".to_vec(), ..Default::default() },
         root,
@@ -125,7 +125,7 @@ async fn seed(kv: &mut KvClient<Channel>, root: &str, key: &str) {
 }
 
 /// Read a key as root. `None` if it does not exist.
-async fn value_of(kv: &mut KvClient<Channel>, root: &str, key: &str) -> Option<Vec<u8>> {
+async fn value_of(kv: &mut KvClient, root: &str, key: &str) -> Option<Vec<u8>> {
     kv.range(with_token(pb::RangeRequest { key: key.as_bytes().to_vec(), ..Default::default() }, root))
         .await
         .unwrap()
@@ -135,16 +135,16 @@ async fn value_of(kv: &mut KvClient<Channel>, root: &str, key: &str) -> Option<V
         .map(|kv| kv.value)
 }
 
-async fn txn(kv: &mut KvClient<Channel>, tok: &str, t: pb::TxnRequest) -> Result<pb::TxnResponse, tonic::Status> {
+async fn txn(kv: &mut KvClient, tok: &str, t: pb::TxnRequest) -> Result<pb::TxnResponse, koris_domain::Status> {
     kv.txn(with_token(t, tok)).await.map(|r| r.into_inner())
 }
 
-fn assert_denied(r: Result<pb::TxnResponse, tonic::Status>) {
+fn assert_denied(r: Result<pb::TxnResponse, koris_domain::Status>) {
     match r {
         // etcd's text: clientv3 matches ErrPermissionDenied by it (#127).
         Err(s) => assert_eq!(
             (s.code(), s.message()),
-            (tonic::Code::PermissionDenied, "etcdserver: permission denied"),
+            (koris_domain::Code::PermissionDenied, "etcdserver: permission denied"),
             "{s:?}"
         ),
         Ok(resp) => panic!("txn should have been denied, got {resp:?}"),
@@ -349,7 +349,7 @@ async fn prev_kv_needs_read_on_put_and_delete() {
         ))
         .await
         .expect_err("prev_kv on a write-only role must be denied");
-    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    assert_eq!(err.code(), koris_domain::Code::PermissionDenied);
 
     let err = kv
         .delete_range(with_token(
@@ -358,7 +358,7 @@ async fn prev_kv_needs_read_on_put_and_delete() {
         ))
         .await
         .expect_err("prev_kv delete on a write-only role must be denied");
-    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    assert_eq!(err.code(), koris_domain::Code::PermissionDenied);
 
     // Same rule inside a txn.
     assert_denied(
@@ -381,3 +381,6 @@ async fn prev_kv_needs_read_on_put_and_delete() {
         .await,
     );
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

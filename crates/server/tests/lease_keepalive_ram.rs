@@ -8,9 +8,9 @@ use common::start_test_server_full_with_expiry_ticker;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::kv_client::KvClient;
-use koris_proto::etcdserverpb::lease_client::LeaseClient;
+use koris_domain::api as pb;
+use domain::KvClient;
+use domain::LeaseClient;
 use tokio::sync::mpsc;
 use tokio::time::{sleep, Instant};
 use tokio_stream::wrappers::ReceiverStream;
@@ -20,7 +20,7 @@ fn last_log_index(h: &common::TestServerHandles) -> u64 {
     h.state.raft.metrics().borrow().last_log_index.unwrap_or(0)
 }
 
-async fn value(kv: &mut KvClient<tonic::transport::Channel>, key: &[u8]) -> Option<Vec<u8>> {
+async fn value(kv: &mut KvClient, key: &[u8]) -> Option<Vec<u8>> {
     let r = kv
         .range(pb::RangeRequest { key: key.to_vec(), ..Default::default() })
         .await
@@ -84,3 +84,6 @@ async fn a_keep_alive_of_a_missing_lease_answers_ttl_0() {
     let a = answers.next().await.unwrap().unwrap();
     assert_eq!((a.id, a.ttl), (4242, 0));
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

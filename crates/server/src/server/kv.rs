@@ -18,11 +18,11 @@
 
 use std::sync::Arc;
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::kv_server::Kv;
+use koris_domain::api as pb;
+use koris_domain::api::kv_server::Kv;
 use koris_raft::{FastetcdLogEntry, FastetcdLogResponse};
 use koris_storage::mvcc::{RangeResult, TxnOpResult, TxnResult};
-use tonic::{Request, Response, Status};
+use koris_domain::{Request, Response, Status};
 
 use crate::server::authz::{authorize, authorize_all, Access, RequiredPerm, UserIdentity};
 use crate::server::conv;
@@ -147,7 +147,7 @@ fn write_accesses<'a>(keys: &'a [Vec<u8>], out: &mut Vec<Access<'a>>) {
     out.extend(keys.iter().map(|k| Access { perm: RequiredPerm::Write, key: k, range_end: b"" }));
 }
 
-#[tonic::async_trait]
+#[async_trait::async_trait]
 impl Kv for KvService {
     async fn range(
         &self,

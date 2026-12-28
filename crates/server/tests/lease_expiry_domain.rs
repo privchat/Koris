@@ -7,9 +7,9 @@ use common::start_test_server_full_with_expiry_ticker;
 
 use std::time::Duration;
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::kv_client::KvClient;
-use koris_proto::etcdserverpb::lease_client::LeaseClient;
+use koris_domain::api as pb;
+use domain::KvClient;
+use domain::LeaseClient;
 
 #[tokio::test]
 async fn expired_lease_is_auto_revoked_and_keys_cascade_delete() {
@@ -76,3 +76,6 @@ async fn expired_lease_is_auto_revoked_and_keys_cascade_delete() {
         "attached keys must be cascade-deleted by expiry"
     );
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

@@ -3,9 +3,9 @@
 mod common;
 use common::start_test_server_full;
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::kv_client::KvClient;
-use koris_proto::etcdserverpb::lease_client::LeaseClient;
+use koris_domain::api as pb;
+use domain::KvClient;
+use domain::LeaseClient;
 
 #[tokio::test]
 async fn grant_revoke_round_trips() {
@@ -118,3 +118,6 @@ async fn time_to_live_reports_attached_keys() {
     assert!(ttl.ttl > 0);
     assert_eq!(ttl.keys, vec![b"attached".to_vec()]);
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

@@ -18,9 +18,9 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::kv_client::KvClient;
-use koris_proto::etcdserverpb::watch_client::WatchClient;
+use koris_domain::api as pb;
+use domain::KvClient;
+use domain::WatchClient;
 use koris::server::watch::{lag_cancel_count, resync_count};
 
 /// Enough large puts to overflow the h2 flow-control windows, the
@@ -33,7 +33,7 @@ async fn open_prefix_watch(
     endpoint: &str,
 ) -> (
     mpsc::Sender<pb::WatchRequest>,
-    tonic::Streaming<pb::WatchResponse>,
+    koris_domain::Streaming<pb::WatchResponse>,
 ) {
     let mut wc = WatchClient::connect(endpoint.to_string()).await.unwrap();
     let (tx, rx) = mpsc::channel::<pb::WatchRequest>(8);
@@ -161,3 +161,6 @@ async fn lagging_watch_is_resynced_or_cancelled_never_gapped() {
         assert!(lag_cancel_count() > cancels_before);
     }
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

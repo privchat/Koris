@@ -1,11 +1,11 @@
 use super::*;
 use crate::server::gateway::{Counted, Gateway};
-use koris_proto::etcdserverpb::{
+use koris_domain::api::{
     self as pb, auth_server::Auth, cluster_server::Cluster, kv_server::Kv, lease_server::Lease,
     maintenance_server::Maintenance, watch_server::Watch,
 };
 use tokio_stream::StreamExt;
-use tonic::{service::Interceptor, Status};
+use koris_domain::{Interceptor, Status};
 
 pub(super) type Events = <crate::server::watch::WatchService as Watch>::WatchStream;
 
@@ -14,8 +14,8 @@ fn checked<T>(
     token: Option<&str>,
     intercept: bool,
     body: T,
-) -> Result<tonic::Request<T>, Status> {
-    let mut r = tonic::Request::new(());
+) -> Result<koris_domain::Request<T>, Status> {
+    let mut r = koris_domain::Request::new(());
     if let Some(t) = token {
         r.metadata_mut().insert(
             "authorization",
@@ -70,7 +70,7 @@ impl Handler {
             },
         )?;
         let result = Kv::put(&gw.kv, req).await;
-        count.finish(result.as_ref().err().map_or(tonic::Code::Ok, Status::code));
+        count.finish(result.as_ref().err().map_or(koris_domain::Code::Ok, Status::code));
         Ok(json!({"result":result?.into_inner()}))
     }
     pub(super) async fn invoke(
@@ -85,7 +85,7 @@ impl Handler {
                 let mut count = Counted::start(&gw.traffic, $service, $method, "unary");
                 let req = checked(&gw, token, $check, parse::<pb::$request>(body)?)?;
                 let result = $trait::$fun(&gw.$field, req).await;
-                count.finish(result.as_ref().err().map_or(tonic::Code::Ok, Status::code));
+                count.finish(result.as_ref().err().map_or(koris_domain::Code::Ok, Status::code));
                 Ok(json!({"result":result?.into_inner()}))
             }};
         }

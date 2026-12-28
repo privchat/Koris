@@ -1,6 +1,6 @@
 # Koris Binary 1 · 分布式协调与配置服务
 
-Koris 是独立服务。继承 fastetcd 的 OpenRaft、MVCC、持久化、租约和内部节点通信。保留原存储格式与版权。客户端入口只用 msgtrans 2 的 TCP 双向 Request/Response 与 OneWay 推送，内部调用同一组已鉴权的服务方法，禁止回环代理、旁路写存储或双写。明文仅允许回环，远程要求 TLS 和已启用的鉴权，不得静默降级。
+Koris 是独立服务。继承 fastetcd 的 OpenRaft、MVCC、持久化与租约模型，节点通信使用独立的 msgtrans Peer Binary 1。保留原存储格式与版权。客户端入口只用 msgtrans 2 的 TCP 双向 Request/Response 与 OneWay 推送，内部调用同一组已鉴权的服务方法，禁止回环代理、旁路写存储或双写。明文仅允许回环，远程要求 TLS 和已启用的鉴权，不得静默降级。
 
 ## 协议
 
@@ -49,7 +49,7 @@ koris 启动先开放独立的监控端口，/readyz 保持未就绪。msgtrans 
 
 ## 名称与兼容边界
 
-Koris 由 koris、koris-raft、koris-storage、koris-proto 和 koris-migrate 组成。Rust 端维护本协议和行为，独立 koris-kotlin 在 CI 中固定完整服务端提交。切换客户端协议不改变持久化格式及节点间 RPC。客户端与服务端必须一起升级，不保留旧 JSON 回退。
+Koris 由 koris、koris-raft、koris-storage、koris-domain 和 koris-migrate 组成。Rust 端维护本协议和行为，独立 koris-kotlin 在 CI 中固定完整服务端提交。切换客户端协议不改变持久化格式及节点间 RPC。客户端与服务端必须一起升级，不保留旧 JSON 回退。
 
 ## K-01～04 · v1 增量契约
 
@@ -101,7 +101,7 @@ korisctl 使用 status、members、leases、ttl ID、get KEY 和 login USER。�
 Cargo 包、库、服务二进制统一为 `koris`。默认启用 server 和 client，可分别关闭。
 `koris::protocol` 定义操作编号、字段编号、编解码、错误分类和 1 MiB 限额。SDK 内部的兼容对象不决定字节布局。
 `koris::client::Client` 复用连接，供 korisctl 和真实进程测试调用。远端须选择 SPKI pin 或 CA 和目标名称。
-`koris::server` 独占 Raft、存储及内部 protobuf。CI 单独编译三种组合，检查客户端依赖树。
+`koris::server` 独占 Raft、存储及内部领域服务。CI 单独编译三种组合，检查客户端依赖树。
 
 周期压缩只由 leader 提议。省略 retention 且 expected-nodes 为正时保留 max(10000, 100 × 节点数) 个 revision，否则默认关闭。显式 0 关闭周期压缩，正值直接指定窗口。默认每 15 秒检查，间隔必须为正。停机时取消并等待该任务。磁盘紧急回收独立生效。部署窗口按峰值 revision/s × 最大离线秒数留余量，越过压缩水位必须重拉快照。
 默认页、值、WAL 缓存分别取可用内存约 15%、5%、5%，上限 256、128、64 MiB，无法检测时取上限。可分别覆盖或独占使用 --cache-budget-bytes（至少 1 MiB，按 3:1:1 分配，余数归页缓存，值缓存按 16 分片向下取整）。预算不包含索引、历史、连接和分配器，不能据此推断 RSS 硬上限。
@@ -276,7 +276,7 @@ Kotlin/Native 在已有连接上调用 `monitorMaintenance()`。按连接记录 
 
 ## RP-01～12 节点协议与内部依赖治理
 
-目标为独立的 msgtrans TCP Peer 监听器，生产不保留 Raft gRPC 入口。公开客户端 Koris Binary 1、WAL、快照、MVCC 及多数派提交规则保持不变。先完成节点通信，业务层内部类型单独迁移。
+目标为独立的 msgtrans TCP Peer 监听器，生产不保留 Raft gRPC 入口。公开客户端 Koris Binary 1、WAL、快照、MVCC 及多数派提交规则保持不变。节点与业务层各自拥有独立契约，领域类型不参与网络构帧。
 
 | 编号 | 契约与验收 |
 |---|---|
@@ -314,3 +314,13 @@ Kotlin/Native 在已有连接上调用 `monitorMaintenance()`。按连接记录 
 Linux 验收使用 tools/peer-soak.py、Release 服务端以及 koris-kotlin 的 tools/koris-interop.py 和同架构 test.kexe。三进程独立数据目录与临时 CA，默认运行 1800 秒、8 个并发客户端。逐节点记录 revision、applied、snapshot、purge、RSS、FD、Watch。停止负载后要求 revision 一致、Watch 清零、FD 不高于基线加 2，各成员可干净退出。单机 K-07 的六组对照单独执行，虚拟机结果不代替独占 NVMe 验收。
 
 [RP-01～06 回归与 Linux Release 验收记录](docs/benchmarks/rp-peer.md)
+
+### RP-07～11 服务契约与构建边界
+
+- **服务调用**。服务端独立使用 `koris-domain` 的普通 Rust 请求、响应、枚举和异步服务接口。调用上下文携带凭证元数据和经验证的身份，保持原有授权、读屏障、事务和错误码。客户端仅使用 `koris-protocol` 与 `koris-client`。两者均不依赖服务端领域类型。内部值转换保持空值、字节串、64 位整数、枚举和嵌套事务的既有字段语义。客户端与节点均无旧协议回退。
+- **Watch**。非合并订阅按实际 Binary 1 推送尺寸拆分整条事件，包含订阅 ID、推送类型和片段标志。前片标记 fragment，末片清除标志。客户端收到末片前不能将该批视作完整提交。不可拆分的超限单事件返回资源限制错误并要求重同步，禁止静默跳过。合并订阅仅发送刷新提示，推送前仍要重新校验读取权限。保留历史监控指标名和状态码，统计由服务调用和资源持有周期驱动。
+- **离线导入**。`koris-migrate` 独占原始 etcd bbolt 记录读取，支持 KV 历史、墓碑、租约剩余时间、用户、角色及权限。先校验快照摘要和记录，再安装暂存目录。截断、非法字段类型或长度越界必须失败，禁止跳过损坏的权限记录或覆盖目标目录。此读取器不参与 Koris 自身 WAL、Raft 快照及网络解码。
+- **测试分层**。真实进程用 Rust / Kotlin Native SDK 验证 Binary 1。进程内夹具直接调相同服务和鉴权逻辑，覆盖锁、选举、授权、流控及内部维护操作。证书身份注入测试只验证权限映射，握手由独立 TLS 套件验证。测试专用的 JSON 参考路由不进入服务端监听器。
+- **依赖门禁**。CI 禁止安装或运行协议编译器，校验全部目标的 normal、build、dev 依赖与锁文件，独立构建无功能、客户端及服务端三种组合。禁止重新引入旧生成器、RPC 运行时和 etcd 测试客户端。独占物理机 NVMe 另验。
+
+[RP-07～11 验收记录](docs/benchmarks/rp-domain.md) 覆盖依赖、跨 SDK、Linux 六组和三节点长稳。并行多集群中断待复现，独占 NVMe 待验。

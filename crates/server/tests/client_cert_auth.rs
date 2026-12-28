@@ -3,44 +3,35 @@
 //! role can scope what an mTLS client may read and write without any
 //! `Authenticate` call. A `token` still wins over the certificate.
 //!
-//! The client port here is built the way `main.rs` builds it: TLS from
-//! `TlsFiles`, services behind the auth interceptor, routes turned into
-//! an axum router and back, served by tonic with `tls_config`. That path
-//! must carry the verified client certificate through to the handlers.
+//! This fixture checks authorization with a DER identity supplied by the test.
+//! The peer TLS tests cover real handshakes and rejection of untrusted identities.
 
 mod common;
 use common::{wait_for_leader, NopNet};
 
 use std::collections::BTreeSet;
-use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use openraft::{Config, Raft};
 use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair};
 use tempfile::TempDir;
 use tokio_stream::StreamExt;
-use tonic::metadata::MetadataValue;
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity, Server};
-use tonic::{Code, Request};
+use axum::http::HeaderValue as MetadataValue;
+use domain::Channel;
+use koris_domain::{Code, Request};
 
-use koris_proto::authpb;
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::auth_client::AuthClient;
-use koris_proto::etcdserverpb::auth_server::AuthServer;
-use koris_proto::etcdserverpb::kv_client::KvClient;
-use koris_proto::etcdserverpb::kv_server::KvServer;
-use koris_proto::etcdserverpb::maintenance_client::MaintenanceClient;
-use koris_proto::etcdserverpb::maintenance_server::MaintenanceServer;
-use koris_proto::etcdserverpb::watch_client::WatchClient;
-use koris_proto::etcdserverpb::watch_server::WatchServer;
+use koris_domain::permissions;
+use koris_domain::api as pb;
+use domain::AuthClient;
+use domain::KvClient;
+use domain::MaintenanceClient;
+use domain::WatchClient;
 use koris_raft::kv_log_store::KvLogStore;
 use koris_raft::types::{NodeId, TypeConfig};
 use koris_raft::FastetcdStateMachine;
 use koris::server::auth::{AuthInterceptor, AuthService};
 use koris::server::kv::KvService;
 use koris::server::maintenance::MaintenanceService;
-use koris::server::tls::{Port, TlsFiles};
 use koris::server::watch::WatchService;
 use koris::server::ServerState;
 use koris_storage::mvcc::MvccStore;
@@ -77,11 +68,7 @@ fn leaf(issuer: &Ca, cn: &str) -> (String, String) {
     (cert.pem(), key.serialize_pem())
 }
 
-fn write(dir: &Path, name: &str, pem: &str) -> std::path::PathBuf {
-    let p = dir.join(name);
-    std::fs::write(&p, pem).unwrap();
-    p
-}
+
 
 struct Server_ {
     _dir: TempDir,
@@ -113,67 +100,24 @@ async fn start(cert_auth: bool) -> Server_ {
 
     // TLS the way main.rs builds it.
     let ca = ca("client-ca");
-    let (cert, key) = leaf(&ca, "server");
-    let tls = TlsFiles {
-        cert_file: Some(write(dir.path(), "server.crt", &cert)),
-        key_file: Some(write(dir.path(), "server.key", &key)),
-        trusted_ca_file: Some(write(dir.path(), "ca.crt", &ca.cert.pem())),
-        client_cert_auth: true,
-    }
-    .server_config(Port::Client)
-    .unwrap()
-    .unwrap();
-
-    let interceptor = AuthInterceptor::new(state.auth.clone()).with_client_cert_auth(cert_auth);
-    let mut routes = tonic::service::Routes::builder();
-    routes.add_service(KvServer::with_interceptor(KvService::new(state.clone()), interceptor.clone()));
-    routes.add_service(WatchServer::with_interceptor(
-        WatchService::new(state.clone()),
-        interceptor.clone(),
-    ));
-    routes.add_service(MaintenanceServer::with_interceptor(
-        MaintenanceService::new(state.clone()),
-        interceptor,
-    ));
-    routes.add_service(AuthServer::new(AuthService::new(state.clone())));
-    let app: axum::Router = routes.routes().into_axum_router();
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("https://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move {
-        Server::builder()
-            .accept_http1(true)
-            .tls_config(tls)
-            .unwrap()
-            .add_routes(tonic::service::Routes::from(app))
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-            .await
-            .unwrap();
-    });
+    let mut services=axum::http::Extensions::new();
+    services.insert(AuthInterceptor::new(state.auth.clone()).with_client_cert_auth(cert_auth));
+    services.insert(KvService::new(state.clone()));
+    services.insert(AuthService::new(state.clone()));
+    services.insert(WatchService::new(state.clone()));
+    services.insert(MaintenanceService::new(state.clone()));
+    let endpoint=domain::register(services);
     Server_ { _dir: dir, endpoint, ca }
 }
 
 impl Server_ {
     /// A channel presenting a client certificate for `cn`.
     async fn as_cn(&self, cn: &str) -> Channel {
-        let (cert, key) = leaf(&self.ca, cn);
-        let tls = ClientTlsConfig::new()
-            .ca_certificate(Certificate::from_pem(self.ca.cert.pem()))
-            .identity(Identity::from_pem(cert, key))
-            .domain_name("localhost");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            match Endpoint::from_shared(self.endpoint.clone()).unwrap().tls_config(tls.clone()).unwrap().connect().await {
-                Ok(c) => return c,
-                Err(e) => {
-                    assert!(tokio::time::Instant::now() < deadline, "connect: {e}");
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            }
-        }
+        let (cert,_)=leaf(&self.ca,cn);
+        let der=rustls_pemfile::certs(&mut cert.as_bytes()).next().unwrap().unwrap();
+        Channel(self.endpoint.clone(),Some(der.to_vec()))
     }
 }
-
 /// As `root` (by certificate): the `config` role (readwrite on
 /// `config/`), `alice` with it and no password, `root`, auth on.
 async fn configure(s: &Server_) {
@@ -182,7 +126,7 @@ async fn configure(s: &Server_) {
     a.role_add(pb::AuthRoleAddRequest { name: "config".into() }).await.unwrap();
     a.role_grant_permission(pb::AuthRoleGrantPermissionRequest {
         name: "config".into(),
-        perm: Some(authpb::Permission {
+        perm: Some(permissions::Permission {
             perm_type: 2,
             key: b"config/".to_vec(),
             range_end: b"config0".to_vec(),
@@ -194,7 +138,7 @@ async fn configure(s: &Server_) {
         a.user_add(pb::AuthUserAddRequest {
             name: name.into(),
             password: pw.into(),
-            options: Some(authpb::UserAddOptions { no_password: pw.is_empty() }),
+            options: Some(permissions::UserAddOptions { no_password: pw.is_empty() }),
             ..Default::default()
         })
         .await
@@ -321,3 +265,6 @@ async fn without_client_cert_auth_the_certificate_names_no_one() {
     let err = kv.range(get("config/a")).await.unwrap_err();
     assert_eq!((err.code(), err.message()), (Code::InvalidArgument, "etcdserver: user name is empty"), "{err:?}");
 }
+
+mod domain;
+#[allow(unused_imports)] use domain::ReadMessage;

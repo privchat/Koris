@@ -12,7 +12,7 @@ description = "Koris: msgtrans frontend, OpenRaft and MVCC storage."
 [features]
 default = ["server", "client"]
 client = ["dep:koris-client", "dep:tokio", "dep:clap", "dep:anyhow", "dep:base64"]
-server = ["dep:msgtrans", "dep:async-trait", "dep:tower", "dep:tokio", "dep:tokio-stream", "dep:futures", "dep:tonic", "dep:prost", "dep:clap", "dep:anyhow", "dep:thiserror", "dep:tracing", "dep:tracing-subscriber", "dep:openraft", "dep:koris-proto", "dep:koris-storage", "dep:koris-raft", "dep:sha2", "dep:bcrypt", "dep:bincode", "dep:argon2", "dep:rand", "dep:rustls", "dep:rustls-pemfile", "dep:x509-parser", "dep:prometheus-client", "dep:hyper", "dep:http-body-util", "dep:http-body", "dep:hyper-util", "dep:axum", "dep:base64"]
+server = ["dep:msgtrans", "dep:async-trait", "dep:tower", "dep:tokio", "dep:tokio-stream", "dep:futures", "dep:clap", "dep:anyhow", "dep:thiserror", "dep:tracing", "dep:tracing-subscriber", "dep:openraft", "dep:koris-domain", "dep:koris-storage", "dep:koris-raft", "dep:sha2", "dep:bcrypt", "dep:bincode", "dep:argon2", "dep:rand", "dep:rustls", "dep:rustls-pemfile", "dep:x509-parser", "dep:prometheus-client", "dep:hyper", "dep:hyper-util", "dep:axum", "dep:base64"]
 
 [[bin]]
 required-features = ["server"]
@@ -28,8 +28,6 @@ tower = { version = "0.5", features = ["util"], optional = true }
 tokio = { workspace = true, optional = true }
 tokio-stream = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
-tonic = { workspace = true, optional = true }
-prost = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
@@ -40,7 +38,7 @@ serde.workspace = true
 serde_json.workspace = true
 openraft = { workspace = true, optional = true }
 
-koris-proto = { workspace = true, optional = true }
+koris-domain = { workspace = true, optional = true }
 koris-storage = { workspace = true, optional = true }
 koris-raft = { workspace = true, optional = true }
 
@@ -57,26 +55,15 @@ rustls-pemfile = { version = "2.2", optional = true }
 x509-parser = { version = "0.16", optional = true }
 prometheus-client = { version = "0.22", optional = true }
 hyper = { version = "1", features = ["server", "http1"], optional = true }
-http-body-util = { version = "0.1", optional = true }
 # The client port's gRPC call counters wrap response bodies (#29).
-http-body = { version = "1", optional = true }
 hyper-util = { version = "0.1", features = ["http1", "server", "tokio"], optional = true }
-# Must track the axum version tonic 0.12 embeds internally
-# (tonic::service::Routes converts to/from axum::Router) so the
-# client-port /health route below shares its type.
 axum = { version = "0.7", optional = true }
 # Keys and values in `persisted-requests` (#195) and the v3 JSON
 # gateway tests (#28).
 base64 = { version = "0.22", optional = true }
 
 [dev-dependencies]
-tonic-health = "0.12"
 tempfile = "3.13"
-# Third-party etcd v3 client crate — used to validate wire
-# compatibility against an external client that doesn't share any
-# code with fastetcd. If this client's API works against fastetcd,
-# real etcd consumers will too.
-etcd-client = "0.18"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 # Test certificates for the peer TLS tests (#23), generated per run.
 rcgen = "0.13"

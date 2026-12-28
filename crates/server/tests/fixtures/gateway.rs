@@ -9,18 +9,18 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::routing::post;
 use axum::Router;
-use koris_proto::etcdserverpb as pb;
-use koris_proto::etcdserverpb::auth_server::Auth;
-use koris_proto::etcdserverpb::cluster_server::Cluster;
-use koris_proto::etcdserverpb::kv_server::Kv;
-use koris_proto::etcdserverpb::lease_server::Lease;
-use koris_proto::etcdserverpb::maintenance_server::Maintenance;
-use koris_proto::etcdserverpb::watch_server::Watch;
+use koris_domain::api as pb;
+use koris_domain::api::auth_server::Auth;
+use koris_domain::api::cluster_server::Cluster;
+use koris_domain::api::kv_server::Kv;
+use koris_domain::api::lease_server::Lease;
+use koris_domain::api::maintenance_server::Maintenance;
+use koris_domain::api::watch_server::Watch;
 use futures::StreamExt;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use tonic::service::Interceptor;
-use tonic::{Code, Status};
+use koris_domain::Interceptor;
+use koris_domain::{Code, Status};
 
 
 /// Largest request body accepted (etcd's default max request is 1.5 MiB
@@ -38,7 +38,7 @@ pub fn router(gw: Gateway) -> Router {
             $r.route(
                 $path,
                 post(|State(gw): State<Arc<Gateway>>, req: Request| async move {
-                    unary(gw, req, $svc, $method, $intercept, |gw, r: tonic::Request<pb::$req>| async move {
+                    unary(gw, req, $svc, $method, $intercept, |gw, r: koris_domain::Request<pb::$req>| async move {
                         $tr::$f(&gw.$field, r).await
                     })
                     .await
@@ -53,7 +53,7 @@ pub fn router(gw: Gateway) -> Router {
             $r.route(
                 $path,
                 post(|State(gw): State<Arc<Gateway>>, req: Request| async move {
-                    unary(gw, req, $svc, $method, true, |gw, r: tonic::Request<$req>| async move {
+                    unary(gw, req, $svc, $method, true, |gw, r: koris_domain::Request<$req>| async move {
                         <_ as $tr>::$f(&gw.$field, r).await
                     })
                     .await
@@ -63,8 +63,8 @@ pub fn router(gw: Gateway) -> Router {
     }
     let r = Router::new();
     // Lock and Election (#64), at etcd's v3lock / v3election routes.
-    use koris_proto::v3electionpb as epb;
-    use koris_proto::v3lockpb as lpb;
+    use koris_domain::elections as epb;
+    use koris_domain::locks as lpb;
     let r = unary_of!(r, "/v3/lock/lock", "Lock", "Lock", lock, lpb::lock_server::Lock, lock, lpb::LockRequest);
     let r = unary_of!(r, "/v3/lock/unlock", "Lock", "Unlock", lock, lpb::lock_server::Lock, unlock, lpb::UnlockRequest);
     let r = unary_of!(r, "/v3/election/campaign", "Election", "Campaign", election, epb::election_server::Election, campaign, epb::CampaignRequest);
@@ -106,7 +106,7 @@ pub fn router(gw: Gateway) -> Router {
     let r = r.route(
         "/v3/watch",
         post(|State(gw): State<Arc<Gateway>>, req: Request| async move {
-            bidi(gw, req, "Watch", "Watch", |gw, r: tonic::Request<tonic::Streaming<pb::WatchRequest>>| async move {
+            bidi(gw, req, "Watch", "Watch", |gw, r: koris_domain::Request<koris_domain::Streaming<pb::WatchRequest>>| async move {
                 Watch::watch(&gw.watch, r).await
             })
             .await
@@ -115,7 +115,7 @@ pub fn router(gw: Gateway) -> Router {
     let r = r.route(
         "/v3/lease/keepalive",
         post(|State(gw): State<Arc<Gateway>>, req: Request| async move {
-            bidi(gw, req, "Lease", "LeaseKeepAlive", |gw, r: tonic::Request<tonic::Streaming<pb::LeaseKeepAliveRequest>>| async move {
+            bidi(gw, req, "Lease", "LeaseKeepAlive", |gw, r: koris_domain::Request<koris_domain::Streaming<pb::LeaseKeepAliveRequest>>| async move {
                 Lease::lease_keep_alive(&gw.lease, r).await
             })
             .await
@@ -161,8 +161,8 @@ async fn unary<Req, Resp, F, Fut>(
 where
     Req: DeserializeOwned + Default,
     Resp: Serialize,
-    F: FnOnce(Arc<Gateway>, tonic::Request<Req>) -> Fut,
-    Fut: Future<Output = Result<tonic::Response<Resp>, Status>>,
+    F: FnOnce(Arc<Gateway>, koris_domain::Request<Req>) -> Fut,
+    Fut: Future<Output = Result<koris_domain::Response<Resp>, Status>>,
 {
     let mut counted = Counted::start(&gw.traffic, service, method, "unary");
     let result = match decode::<Req>(&gw, req, intercept).await {
@@ -206,9 +206,9 @@ async fn snapshot(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
 }
 
 async fn observe(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
-    use koris_proto::v3electionpb::election_server::Election;
+    use koris_domain::elections::election_server::Election;
     let mut counted = Counted::start(&gw.traffic, "Election", "Observe", "server_stream");
-    let request = match decode::<koris_proto::v3electionpb::LeaderRequest>(&gw, req, true).await {
+    let request = match decode::<koris_domain::elections::LeaderRequest>(&gw, req, true).await {
         Ok(r) => r,
         Err(status) => {
             counted.finish(status.code());
@@ -234,7 +234,7 @@ async fn decode<Req: DeserializeOwned + Default>(
     gw: &Gateway,
     req: Request,
     intercept: bool,
-) -> Result<tonic::Request<Req>, Status> {
+) -> Result<koris_domain::Request<Req>, Status> {
     let (parts, body) = req.into_parts();
     let bytes = axum::body::to_bytes(body, MAX_BODY)
         .await
@@ -257,8 +257,8 @@ fn authenticate<T>(
     parts: axum::http::request::Parts,
     intercept: bool,
     msg: T,
-) -> Result<tonic::Request<T>, Status> {
-    let mut metadata = tonic::metadata::MetadataMap::new();
+) -> Result<koris_domain::Request<T>, Status> {
+    let mut metadata = axum::http::HeaderMap::new();
     if let Some(v) = parts
         .headers
         .get(header::AUTHORIZATION)
@@ -269,14 +269,14 @@ fn authenticate<T>(
     }
     let extensions = parts.extensions;
     if !intercept {
-        return Ok(tonic::Request::from_parts(metadata, extensions, msg));
+        return Ok(koris_domain::Request::from_parts(metadata, extensions, msg));
     }
     let checked = gw
         .interceptor
         .clone()
-        .call(tonic::Request::from_parts(metadata, extensions, ()))?;
+        .call(koris_domain::Request::from_parts(metadata, extensions, ()))?;
     let (metadata, extensions, ()) = checked.into_parts();
-    Ok(tonic::Request::from_parts(metadata, extensions, msg))
+    Ok(koris_domain::Request::from_parts(metadata, extensions, msg))
 }
 
 /// A bidi stream (`/v3/watch`, `/v3/lease/keepalive`), as etcd's gateway
@@ -295,25 +295,20 @@ async fn bidi<Req, Resp, S, F, Fut>(
     call: F,
 ) -> Response
 where
-    Req: prost::Message + DeserializeOwned + Default + Send + 'static,
+    Req: DeserializeOwned + Default + Send + 'static,
     Resp: Serialize + Send + 'static,
     S: futures::Stream<Item = Result<Resp, Status>> + Send + Unpin + 'static,
-    F: FnOnce(Arc<Gateway>, tonic::Request<tonic::Streaming<Req>>) -> Fut,
-    Fut: Future<Output = Result<tonic::Response<S>, Status>>,
+    F: FnOnce(Arc<Gateway>, koris_domain::Request<koris_domain::Streaming<Req>>) -> Fut,
+    Fut: Future<Output = Result<koris_domain::Response<S>, Status>>,
 {
-    use tonic::codec::{Codec, ProstCodec};
+
 
     let mut counted = Counted::start(&gw.traffic, service, method, "bidi_stream");
     let (parts, body) = req.into_parts();
     let (frames_tx, frames_rx) = tokio::sync::mpsc::channel(16);
     let (bad_tx, bad_rx) = tokio::sync::mpsc::channel(1);
     tokio::spawn(frame_requests::<Req>(body, frames_tx, bad_tx));
-    let inbound = tonic::Streaming::new_request(
-        ProstCodec::<Req, Req>::default().decoder(),
-        http_body_util::StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(frames_rx)),
-        None,
-        None,
-    );
+    let inbound: koris_domain::Streaming<Req> = Box::pin(tokio_stream::wrappers::ReceiverStream::new(frames_rx));
     let request = match authenticate(&gw, parts, true, inbound) {
         Ok(r) => r,
         Err(status) => {
@@ -330,14 +325,14 @@ where
     }
 }
 
-type Frames = tokio::sync::mpsc::Sender<Result<http_body::Frame<Bytes>, std::convert::Infallible>>;
+
 
 /// Decode JSON requests from `body` as they arrive, and send each on as
 /// a gRPC message frame. Invalid JSON ends the requests and is reported
 /// on `bad` (it becomes an `{"error":…}` line).
-async fn frame_requests<Req>(body: Body, frames: Frames, bad: tokio::sync::mpsc::Sender<Status>)
+async fn frame_requests<Req>(body: Body, frames: tokio::sync::mpsc::Sender<Result<Req,Status>>, bad: tokio::sync::mpsc::Sender<Status>)
 where
-    Req: prost::Message + DeserializeOwned,
+    Req: DeserializeOwned,
 {
     let mut data = body.into_data_stream();
     let mut buf: Vec<u8> = Vec::new();
@@ -374,12 +369,7 @@ where
         drop(values);
         buf.drain(..consumed);
         for msg in decoded {
-            let len = msg.encoded_len();
-            let mut frame = Vec::with_capacity(5 + len);
-            frame.push(0); // not compressed
-            frame.extend_from_slice(&(len as u32).to_be_bytes());
-            msg.encode(&mut frame).expect("encode into a Vec");
-            if frames.send(Ok(http_body::Frame::data(Bytes::from(frame)))).await.is_err() {
+            if frames.send(Ok(msg)).await.is_err() {
                 return;
             }
         }
@@ -514,7 +504,7 @@ mod tests {
     fn messages_are_etcd_gateway_json() {
         let resp = pb::RangeResponse {
             header: Some(pb::ResponseHeader { cluster_id: 7, member_id: 1, revision: 2, raft_term: 3 }),
-            kvs: vec![koris_proto::mvccpb::KeyValue {
+            kvs: vec![koris_domain::records::KeyValue {
                 key: b"foo".to_vec(),
                 value: b"bar".to_vec(),
                 create_revision: 2,
