@@ -44,10 +44,18 @@ def scenario(index):
                         time.sleep(.05)
                     if profile == "session":
                         # Cross one probe timeout but remain inside the 8s lease.
-                        time.sleep(1.3)
+                        # Stop shortly before the first probe (8s / 3). Resume on
+                        # actual retry, independent of runner speed after startup.
+                        time.sleep(2.0)
+                        offset = os.fstat(log.fileno()).st_size
                         driver.send_signal(signal.SIGSTOP)
                         try:
-                            time.sleep(3.8)
+                            deadline = time.monotonic() + 3.95
+                            while b"retrying missed session probe" not in os.pread(
+                                    log.fileno(), 65536, offset):
+                                if time.monotonic() >= deadline:
+                                    raise RuntimeError("no probe retry observed before resume deadline")
+                                time.sleep(.01)
                         finally:
                             driver.send_signal(signal.SIGCONT)
                     else:
