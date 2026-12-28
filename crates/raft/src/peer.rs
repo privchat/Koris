@@ -264,6 +264,13 @@ impl PeerClient {
             )
             .await
             .map_err(|e| {
+                let timeout = matches!(e, msgtrans::TransportError::Timeout { .. });
+                tracing::debug!(
+                    op = op as u8,
+                    timeout,
+                    ttl_ms = ttl.as_millis() as u64,
+                    "peer call failed"
+                );
                 self.0.dead.store(true, Ordering::Release);
                 PeerError::unavailable(e.to_string())
             })?;
@@ -282,13 +289,19 @@ impl PeerClient {
         }
     }
 }
+// Charge at least one slot per forwarded write, and more for large frames.
+// All connections share one extra MAX of admitted payloads.
+const WRITE_SLOTS: usize = 128;
+const PER_SESSION: usize = 32;
+
 enum State {
     New(Option<u64>),
-    Ready(u64),
+    Ready(u64, tokio::task::JoinSet<()>),
 }
 struct Handler {
     cfg: PeerConfig,
     sessions: Mutex<HashMap<SessionId, State>>,
+    writes: Arc<tokio::sync::Semaphore>,
     service: std::sync::Weak<dyn RaftPeer>,
 }
 impl Handler {
@@ -296,7 +309,7 @@ impl Handler {
         let mut sessions = self.sessions.lock().unwrap();
         let invalid = || PeerError::invalid_argument("invalid peer handshake");
         let state = sessions.get_mut(&sid).ok_or_else(invalid)?;
-        if let State::Ready(_) = state {
+        if let State::Ready(..) = state {
             return Err(invalid());
         }
         if op != 1 || data.len() != 52 {
@@ -313,7 +326,7 @@ impl Handler {
         if data != hello(sender, target, self.cfg.cluster) {
             return Err(invalid());
         }
-        *state = State::Ready(sender);
+        *state = State::Ready(sender, tokio::task::JoinSet::new());
         Ok(hello(target, sender, self.cfg.cluster))
     }
 }
@@ -335,7 +348,7 @@ impl SessionHandler for Handler {
         let op = p.biz_type();
         let data = p.payload();
         let sender = match self.sessions.lock().unwrap().get(&id) {
-            Some(State::Ready(n)) => Some(*n),
+            Some(State::Ready(n, _)) => Some(*n),
             _ => None,
         };
         let reply = if data.len() > MAX {
@@ -344,7 +357,30 @@ impl SessionHandler for Handler {
             if !self.cfg.permits(from).await {
                 Err(PeerError::invalid_argument("unknown cluster member"))
             } else if let Some(service) = self.service.upgrade() {
-                dispatch(&*service, from, op, data).await
+                if op == Op::Write as u8 {
+                    // msgtrans awaits callbacks in session order. Awaiting WAL/apply
+                    // here prevents the proposer batching independent clients and
+                    // blocks the next lease renewal behind every queued write.
+                    let units = data.len().max(1).div_ceil(MAX / WRITE_SLOTS);
+                    if let Ok(permit) = self.writes.clone().try_acquire_many_owned(units as u32) {
+                        let mut sessions = self.sessions.lock().unwrap();
+                        let Some(State::Ready(_, jobs)) = sessions.get_mut(&id) else {
+                            return;
+                        };
+                        while jobs.try_join_next().is_some() {}
+                        if jobs.len() < PER_SESSION {
+                            jobs.spawn(async move {
+                                let _permit = permit;
+                                let reply = dispatch(&*service, from, op, p.payload()).await;
+                                respond(r, reply).await;
+                            });
+                            return;
+                        }
+                    }
+                    Err(PeerError::unavailable("forwarded write capacity exhausted"))
+                } else {
+                    dispatch(&*service, from, op, data).await
+                }
             } else {
                 Err(PeerError::unavailable("shutdown"))
             }
@@ -355,17 +391,22 @@ impl SessionHandler for Handler {
             }
             result
         };
-        let (code, data) = match reply {
-            Ok(d) if d.len() < MAX => (0, d),
-            Ok(_) => (Code::Internal as u8, b"oversized reply".to_vec()),
-            Err(e) => (e.0 as u8, e.1.into_bytes().into_iter().take(4096).collect()),
-        };
-        let mut buf = Vec::with_capacity(1 + data.len());
-        buf.push(code);
-        buf.extend_from_slice(&data);
-        let _ = r.respond(buf).await;
+        respond(r, reply).await;
     }
 }
+
+async fn respond(r: Responder, reply: Reply) {
+    let (code, data) = match reply {
+        Ok(d) if d.len() < MAX => (0, d),
+        Ok(_) => (Code::Internal as u8, b"oversized reply".to_vec()),
+        Err(e) => (e.0 as u8, e.1.into_bytes().into_iter().take(4096).collect()),
+    };
+    let mut buf = Vec::with_capacity(1 + data.len());
+    buf.push(code);
+    buf.extend_from_slice(&data);
+    let _ = r.respond(buf).await;
+}
+
 pub async fn serve_peer(addr: SocketAddr, cfg: PeerConfig, service: impl RaftPeer) -> Result<()> {
     ensure!(cfg.node != 0, "peer listener requires a local node ID");
     let mut tcp = TcpServerConfig::new(&addr.to_string())?;
@@ -384,6 +425,7 @@ pub async fn serve_peer(addr: SocketAddr, cfg: PeerConfig, service: impl RaftPee
     let h = Handler {
         cfg,
         sessions: Mutex::default(),
+        writes: Arc::new(tokio::sync::Semaphore::new(WRITE_SLOTS)),
         service: Arc::downgrade(&service),
     };
     let server = TransportServerBuilder::new()
@@ -429,6 +471,7 @@ mod tests {
                 })),
             },
             sessions: Mutex::default(),
+            writes: Arc::new(tokio::sync::Semaphore::new(WRITE_SLOTS)),
             service: Arc::downgrade(&service),
         };
         let sid = SessionId::new(1);
@@ -467,3 +510,7 @@ mod tests {
         assert!(dispatch(&Stub, 3, 2, &[]).await.unwrap().is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "peer_pressure.rs"]
+mod pressure;

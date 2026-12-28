@@ -1,6 +1,8 @@
 """Run the Kotlin/Native soak against three disposable Linux Koris processes over mutual TLS.
 
 Usage: python3 tools/peer-soak.py <release/koris> <koris-kotlin/tools/koris-interop.py> <test.kexe> [seconds]
+For disposable Linux tests only, set KORIS_TEST_SYNC_LIB to the compiled
+peer-sync-delay.so and KORIS_TEST_SYNC_MS to 350 or 450. Use >= 30 seconds.
 Compare: python3 tools/peer-soak.py --compare BEFORE AFTER koris-interop.py put_cost
 """
 from contextlib import ExitStack
@@ -88,6 +90,15 @@ def run(server, interop, test, seconds, *, benchmark=False):
         root = Path(tmp)
         certificates(root, names)
         nodes = []
+        node_env = dict(os.environ, TOKIO_WORKER_THREADS="2")
+        inject = os.environ.get("KORIS_TEST_SYNC_LIB")
+        gate = root / "sync-delay"
+        if inject:
+            delay = int(os.environ["KORIS_TEST_SYNC_MS"])
+            if benchmark or seconds < 30 or not 1 <= delay <= 1000:
+                raise ValueError("sync delay requires a >=30s soak and 1..1000 ms")
+            node_env.update(LD_PRELOAD=str(Path(inject).resolve(strict=True)),
+                            KORIS_TEST_SYNC_GATE=str(gate))
         for i, name in enumerate(names):
             args = [server, "--name", name, "--data-dir", name, "--client-addr", f"127.0.0.1:{ports[i]}",
                     "--listen-metrics-url", f"127.0.0.1:{ports[6+i]}", "--listen-peer-urls", urls[i],
@@ -95,7 +106,7 @@ def run(server, interop, test, seconds, *, benchmark=False):
                     "--initial-cluster-token", token, "--peer-client-cert-auth", "--peer-cert-file", name+".crt",
                     "--peer-key-file", name+".key", "--peer-trusted-ca-file", "ca.crt",
                     "--auto-compaction-retention", "1000"]
-            node = subprocess.Popen(args, cwd=tmp, env=dict(os.environ, TOKIO_WORKER_THREADS="2"),
+            node = subprocess.Popen(args, cwd=tmp, env=node_env,
                                     stdout=sys.stderr if os.getenv("KORIS_SOAK_LOG") else subprocess.DEVNULL)
             stack.callback(stop, node)
             nodes.append(node)
@@ -146,12 +157,24 @@ def run(server, interop, test, seconds, *, benchmark=False):
                 raise RuntimeError("leader moved or replication incomplete")
             print(json.dumps(dict(binary=server.name, result=result)), flush=True)
             return
-        env = dict(os.environ, KORIS_PORT=str(ports[0]), KORIS_DISPOSABLE="1", KORIS_PROFILE="watch",
+        client_index = 0
+        if inject:
+            # A direct leader write bypasses the shared ForwardWrite session.
+            while sum(v["leader"] for v in baseline) != 1:
+                if time.monotonic() - start > 30:
+                    raise RuntimeError("expected one leader before injection")
+                time.sleep(0.25)
+                baseline = measure()
+            client_index = next(i for i, v in enumerate(baseline) if not v["leader"])
+        env = dict(os.environ, KORIS_PORT=str(ports[client_index]), KORIS_DISPOSABLE="1", KORIS_PROFILE="watch",
                    KORIS_MODE="soak", KORIS_WORKERS="8", KORIS_SECONDS=str(seconds), K07_VERIFY_RELEASE="1")
         env.pop("KORIS_ROUNDS", None)
         output = stack.enter_context(tempfile.TemporaryFile())
         child = subprocess.Popen([test], cwd=tmp, env=env, stdout=output, stderr=subprocess.STDOUT)
         stack.callback(stop, child)
+        if inject:
+            time.sleep(6)
+            gate.touch()
         while child.poll() is None:
             try:
                 child.wait(timeout=15)
@@ -168,8 +191,12 @@ def run(server, interop, test, seconds, *, benchmark=False):
             measure()
         if child.returncode or "KORIS_SOAK_OK workers=8" not in result:
             raise RuntimeError("soak did not complete")
+        if inject:
+            gate.unlink()
         time.sleep(15)
         final = measure()
+        if inject and any(v["fsync_max_ms"] < delay for v in final):
+            raise RuntimeError("WAL sync delay not observed on every member")
         if len({v["revision"] for v in final}) != 1 or any(
                 v["revision"] <= old["revision"] or v["watches"] or v["fd"] > old["fd"]+2
                 for v, old in zip(final, baseline)):

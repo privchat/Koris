@@ -142,6 +142,10 @@ impl Handler {
             let result = self
                 .call("kv.range", json!({"key":key}), lease.token.clone())
                 .await;
+            if let Some(code) = result["error"]["code"].as_i64() {
+                tracing::debug!(code, "session marker lookup failed");
+                return false;
+            }
             let kv = &result["result"]["kvs"][0];
             if kv["lease"] != lease.id || kv["value"] != lease.digest() {
                 return false;
@@ -153,8 +157,12 @@ impl Handler {
             lease.token.clone(),
         );
         let Ok(reply) = tokio::time::timeout(Duration::from_secs(2), renewal).await else {
+            tracing::debug!("session keepalive timed out");
             return false;
         };
+        if let Some(code) = reply["error"]["code"].as_i64() {
+            tracing::debug!(code, "session keepalive failed");
+        }
         reply["result"]["TTL"]
             .as_str()
             .and_then(|s| s.parse::<i64>().ok())
@@ -238,12 +246,16 @@ impl Handler {
                     .biz_type(crate::protocol::SESSION_PROBE)
                     .timeout(period);
                 let check = server.request_with_options(sid, Vec::new().into(), options);
-                if !matches!(tokio::time::timeout(period,check).await,Ok(Ok(v)) if v.as_ref()==[0,0])
-                    || !handler.refresh(&live).await
-                {
-                    let _ = server.close_session(sid).await;
-                    break;
-                }
+                let cause = match tokio::time::timeout(period, check).await {
+                    Err(_) => "probe_timeout",
+                    Ok(Err(_)) => "probe_transport",
+                    Ok(Ok(v)) if v.as_ref() != [0, 0] => "probe_invalid",
+                    Ok(Ok(_)) if !handler.refresh(&live).await => "refresh_failed",
+                    Ok(Ok(_)) => continue,
+                };
+                tracing::debug!(?sid, cause, "closing bound session");
+                let _ = server.close_session(sid).await;
+                break;
             }
         });
         self.hub

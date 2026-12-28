@@ -38,3 +38,59 @@ jobs:
       - name: Guard single-member flush bookkeeping in the vendored patch
         run: cargo test --manifest-path vendor/openraft/Cargo.toml --locked --lib leader_flush_tests
       - run: cargo test --locked --workspace --no-fail-fast
+
+  peer-pressure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PROTOC: /no-protoc-in-koris
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: privchat/koris-kotlin
+          ref: 9d259907c5bbc6989ebe5541d14975dd24cebd58
+          path: sdk
+          persist-credentials: false
+      - uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build Release server and test-only sync delay
+        run: |
+          cargo build --locked --release -p koris --bin koris
+          cc -Wall -Werror -O2 -shared -fPIC tools/peer-sync-delay.c -o "$RUNNER_TEMP/peer-sync-delay.so"
+      - name: Link Linux Native client
+        working-directory: sdk
+        run: ./gradlew --no-daemon linkDebugTestLinuxX64
+      - name: Exercise three concurrent mTLS clusters with delayed WAL sync
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          export KORIS_TEST_SYNC_LIB="$RUNNER_TEMP/peer-sync-delay.so"
+          export KORIS_SOAK_LOG=1 RUST_LOG=koris_raft::peer=debug,koris::server::wire=debug
+          arms=(350 450 450b)
+          pids=()
+          for arm in "${arms[@]}"; do
+            KORIS_TEST_SYNC_MS="${arm%b}" python3 -Bu tools/peer-soak.py \
+              target/release/koris sdk/tools/koris-interop.py sdk/build/bin/linuxX64/debugTest/test.kexe 60 \
+              >"$RUNNER_TEMP/$arm.out" 2>"$RUNNER_TEMP/$arm.log" &
+            pids+=("$!")
+            sleep 1
+          done
+          result=0
+          for i in "${!pids[@]}"; do
+            arm=${arms[i]}
+            echo "::group::WAL delay $arm"
+            if wait "${pids[i]}"; then
+              grep KORIS_SOAK_OK "$RUNNER_TEMP/$arm.log"
+            else
+              result=1
+              tail -n 160 "$RUNNER_TEMP/$arm.log"
+            fi
+            cat "$RUNNER_TEMP/$arm.out"
+            echo "::endgroup::"
+          done
+          exit "$result"

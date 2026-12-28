@@ -192,7 +192,15 @@ impl Handler {
 #[async_trait::async_trait]
 impl SessionHandler for Handler {
     async fn on_message(&self, _: SessionId, _: Packet, _: SessionSender) {}
-    async fn on_disconnected(&self, sid: SessionId, _: msgtrans::CloseReason) {
+    async fn on_disconnected(&self, sid: SessionId, reason: msgtrans::CloseReason) {
+        let reason = match reason {
+            msgtrans::CloseReason::Normal => "normal",
+            msgtrans::CloseReason::Forced => "forced",
+            msgtrans::CloseReason::Timeout => "timeout",
+            msgtrans::CloseReason::Error(_) => "error",
+            _ => "other",
+        };
+        tracing::debug!(?sid, reason, "client disconnected");
         self.hub.peers.lock().unwrap().remove(&sid);
         if let Some(admission) = &self.admission {
             if let Some(listeners) = admission.listeners.lock().unwrap().as_mut() {
@@ -233,15 +241,19 @@ impl SessionHandler for Handler {
             }
         }
         let op = packet.biz_type();
+        let mid = packet.message_id();
+        let started = std::time::Instant::now();
         let result = tokio::time::timeout(Duration::from_secs(4), self.dispatch(sid, packet))
             .await
             .unwrap_or_else(|_| error(4, "deadline exceeded"));
         if let Some(code @ (4 | 14)) = result.get("error").and_then(|e| e.get("code")).and_then(Value::as_i64) {
-            tracing::debug!(op, code, "request unavailable or deadline exceeded");
+            tracing::debug!(?sid, mid, op, code, elapsed_ms = started.elapsed().as_millis() as u64, "request unavailable or deadline exceeded");
         }
         let bytes = protocol::response(&result)
             .unwrap_or_else(|_| protocol::response(&error(8, "response too large")).unwrap());
-        let _ = r.respond(bytes).await;
+        if r.respond(bytes).await.is_err() {
+            tracing::debug!(?sid, mid, op, "client reply failed");
+        }
     }
 }
 pub async fn server(
