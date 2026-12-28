@@ -412,9 +412,27 @@ async fn a_member_far_behind_on_big_batches_catches_up() {
                     let mut kv = kv.clone();
                     let key = format!("{prefix}/{i:04}").into_bytes();
                     tokio::spawn(async move {
-                        kv.put(pb::PutRequest { key, value: vec![b'x'; bytes], ..Default::default() })
-                            .await
-                            .expect("put")
+                        // Build the entire backlog despite transient pre-Raft admission
+                        // refusal. Never replay ambiguous failures or storage alarms.
+                        let mut retries = 0;
+                        loop {
+                            let request = pb::PutRequest {
+                                key: key.clone(),
+                                value: vec![b'x'; bytes],
+                                ..Default::default()
+                            };
+                            match kv.put(request).await {
+                                Ok(reply) => break reply,
+                                Err(err) if retries < 3
+                                    && err.code() == koris_domain::Code::ResourceExhausted
+                                    && err.message() == "proposal queue saturated" =>
+                                {
+                                    sleep(Duration::from_millis((50 << retries) + i as u64 % 47)).await;
+                                    retries += 1;
+                                }
+                                Err(err) => panic!("put after {retries} retries: {err:?}"),
+                            }
+                        }
                     })
                 })
                 .collect();
