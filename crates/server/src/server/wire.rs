@@ -232,9 +232,13 @@ impl SessionHandler for Handler {
                 }
             }
         }
+        let op = packet.biz_type();
         let result = tokio::time::timeout(Duration::from_secs(4), self.dispatch(sid, packet))
             .await
             .unwrap_or_else(|_| error(4, "deadline exceeded"));
+        if let Some(code @ (4 | 14)) = result.get("error").and_then(|e| e.get("code")).and_then(Value::as_i64) {
+            tracing::debug!(op, code, "request unavailable or deadline exceeded");
+        }
         let bytes = protocol::response(&result)
             .unwrap_or_else(|_| protocol::response(&error(8, "response too large")).unwrap());
         let _ = r.respond(bytes).await;

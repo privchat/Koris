@@ -1,6 +1,7 @@
 """Run the Kotlin/Native soak against three disposable Linux Koris processes over mutual TLS.
 
 Usage: python3 tools/peer-soak.py <release/koris> <koris-kotlin/tools/koris-interop.py> <test.kexe> [seconds]
+Compare: python3 tools/peer-soak.py --compare BEFORE AFTER koris-interop.py put_cost
 """
 from contextlib import ExitStack
 import json
@@ -56,11 +57,18 @@ def sample(port, node):
             f"http://127.0.0.1:{port}/metrics", timeout=5) as response:
         metrics = response.read().decode()
 
+    def metric(name):
+        return float(re.search(rf"^{name}\s+([0-9.e+-]+)", metrics, re.M)[1])
+
     def gauge(name):
-        return int(float(re.search(rf"^{name}\s+([0-9.e+-]+)", metrics, re.M)[1]))
+        return int(metric(name))
 
     proc = Path(f"/proc/{node.pid}")
-    return dict(revision=gauge("etcd_debugging_mvcc_current_revision"),
+    return dict(leader=gauge("etcd_server_is_leader"),
+                fsync_max_ms=1000*metric("fastetcd_wal_fsync_max_seconds"),
+                fsync_inflight_ms=1000*metric("fastetcd_wal_fsync_inflight_seconds"),
+                elections=gauge("etcd_server_leader_changes_seen_total(?:_total)?"),
+                revision=gauge("etcd_debugging_mvcc_current_revision"),
                 applied=gauge("etcd_server_proposals_applied_total"),
                 snapshot=gauge("koris_raft_snapshot_index"),
                 purge=gauge("koris_wal_synced_purge_index"),
@@ -69,7 +77,7 @@ def sample(port, node):
                 rss=int(re.search(r"VmRSS:\s+(\d+)", (proc / "status").read_text())[1]))
 
 
-def run(server, interop, test, seconds):
+def run(server, interop, test, seconds, *, benchmark=False):
     helpers = runpy.run_path(str(interop))
     ports = helpers["ports"](9)
     names = ["n0", "n1", "n2"]
@@ -88,7 +96,7 @@ def run(server, interop, test, seconds):
                     "--peer-key-file", name+".key", "--peer-trusted-ca-file", "ca.crt",
                     "--auto-compaction-retention", "1000"]
             node = subprocess.Popen(args, cwd=tmp, env=dict(os.environ, TOKIO_WORKER_THREADS="2"),
-                                    stdout=subprocess.DEVNULL)
+                                    stdout=sys.stderr if os.getenv("KORIS_SOAK_LOG") else subprocess.DEVNULL)
             stack.callback(stop, node)
             nodes.append(node)
         for port, node in zip(ports[6:], nodes):
@@ -97,10 +105,47 @@ def run(server, interop, test, seconds):
 
         def measure():
             values = [sample(p, n) for p, n in zip(ports[6:], nodes)]
-            print(json.dumps(dict(seconds=round(time.monotonic()-start), members=values)), flush=True)
+            pressure = Path("/proc/pressure/io")
+            print(json.dumps(dict(seconds=round(time.monotonic()-start), members=values,
+                                  io=pressure.read_text().splitlines() if pressure.exists() else [])), flush=True)
             return values
 
         baseline = measure()
+        if benchmark:
+            # A new database applies its start revision asynchronously.
+            while any(v["revision"] == 0 for v in baseline):
+                if time.monotonic() - start > 30:
+                    raise TimeoutError("start revision not applied")
+                time.sleep(0.25)
+                baseline = measure()
+            leaders = [i for i, v in enumerate(baseline) if v["leader"]]
+            if len(leaders) != 1:
+                raise RuntimeError("expected one leader")
+            leader = leaders[0]
+            env = dict(os.environ, KORIS_DISPOSABLE_PORT=str(ports[leader]))
+            with subprocess.Popen([test], cwd=tmp, env=env, stdout=subprocess.PIPE,
+                                  text=True) as driver:
+                try:
+                    while driver.poll() is None:
+                        try:
+                            driver.wait(timeout=1)
+                        except subprocess.TimeoutExpired:
+                            measure()
+                            if time.monotonic()-start > 600:
+                                raise TimeoutError("put_cost exceeded 600s")
+                finally:
+                    if driver.poll() is None:
+                        driver.kill()
+                if driver.returncode:
+                    raise RuntimeError("put_cost failed")
+                result = driver.stdout.read().strip()
+            time.sleep(2)
+            final = measure()
+            if any(v["revision"] != baseline[leader]["revision"] + 10200
+                   or v["elections"] != baseline[i]["elections"] or v["leader"] != int(i == leader) for i, v in enumerate(final)):
+                raise RuntimeError("leader moved or replication incomplete")
+            print(json.dumps(dict(binary=server.name, result=result)), flush=True)
+            return
         env = dict(os.environ, KORIS_PORT=str(ports[0]), KORIS_DISPOSABLE="1", KORIS_PROFILE="watch",
                    KORIS_MODE="soak", KORIS_WORKERS="8", KORIS_SECONDS=str(seconds), K07_VERIFY_RELEASE="1")
         env.pop("KORIS_ROUNDS", None)
@@ -119,6 +164,8 @@ def run(server, interop, test, seconds):
         # Kotlin/Native prints the cause before its long worker stack.
         # Bound diagnostics but retain the exception and final test summary.
         print(result if len(result) <= 32768 else result[:16384] + "\n…\n" + result[-16384:], file=sys.stderr)
+        if child.returncode:
+            measure()
         if child.returncode or "KORIS_SOAK_OK workers=8" not in result:
             raise RuntimeError("soak did not complete")
         time.sleep(15)
@@ -134,4 +181,9 @@ def run(server, interop, test, seconds):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--compare":
+        before, after, interop, driver = (Path(p).resolve(strict=True) for p in sys.argv[2:])
+        for binary in (before, after, after, before):
+            run(binary, interop, driver, 0, benchmark=True)
+        sys.exit(0)
     run(*(Path(p).resolve(strict=True) for p in sys.argv[1:4]), int(sys.argv[4]) if len(sys.argv)>4 else 1800)

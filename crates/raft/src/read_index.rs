@@ -287,5 +287,60 @@ pub async fn read_barrier(
         }
         local.stats.raft.fetch_add(1, Ordering::Relaxed);
     }
-    raft.ensure_linearizable().await.map(|_| ())
+    confirm_read(|| async { raft.ensure_linearizable().await.map(|_| ()) }).await
+}
+
+// A missed heartbeat round is not evidence that a read is safe. Start
+// one fresh quorum round, never replay the operation behind the barrier.
+async fn confirm_read<F, Fut>(mut confirm: F) -> Result<(), ReadBarrierError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), ReadBarrierError>>,
+{
+    match confirm().await {
+        Err(RaftError::APIError(CheckIsLeaderError::QuorumNotEnough(first))) => {
+            tracing::debug!("read barrier missed quorum; confirming once more");
+            tokio::time::timeout(CONFIRM_TIMEOUT, confirm())
+                .await
+                .unwrap_or_else(|_| Err(RaftError::APIError(CheckIsLeaderError::QuorumNotEnough(first))))
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    fn miss() -> Result<(), ReadBarrierError> {
+        Err(RaftError::APIError(CheckIsLeaderError::QuorumNotEnough(
+            openraft::error::QuorumNotEnough { cluster: String::new(), got: Default::default() },
+        )))
+    }
+
+    #[tokio::test]
+    async fn fresh_quorum_is_required_and_retry_is_bounded() {
+        for success in [true, false] {
+            let mut attempts = 0;
+            let result = confirm_read(|| {
+                attempts += 1;
+                std::future::ready(if attempts == 2 && success { Ok(()) } else { miss() })
+            }).await;
+            assert_eq!(attempts, 2);
+            assert_eq!(result.is_ok(), success);
+        }
+    }
+
+    #[tokio::test]
+    async fn leadership_change_is_returned_immediately() {
+        let mut attempts = 0;
+        let result = confirm_read(|| {
+            attempts += 1;
+            std::future::ready(Err(RaftError::APIError(CheckIsLeaderError::ForwardToLeader(
+                openraft::error::ForwardToLeader::empty(),
+            ))))
+        }).await;
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+    }
 }

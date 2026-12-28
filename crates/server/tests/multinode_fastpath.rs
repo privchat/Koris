@@ -34,6 +34,7 @@ use koris_storage::mvcc::MvccStore;
 use koris_storage::redb_engine::RedbEngine;
 
 struct Node {
+    reject_appends: Arc<Mutex<usize>>,
     _dir: TempDir,
     id: NodeId,
     peer_url: String,
@@ -61,6 +62,7 @@ const HARNESS_TIMING: Timing = Timing { heartbeat: 100, election_min: 1500, elec
 /// A member's peer service; `older` makes it a member older than #75
 /// (no `ConfirmLeader`), everything else real.
 struct Peer {
+    reject_appends: Arc<Mutex<usize>>,
     inner: RaftPeerService,
     older: bool,
 }
@@ -71,6 +73,13 @@ type R = Result<Vec<u8>, PeerError>;
 #[async_trait::async_trait]
 impl RaftPeer for Peer {
     async fn append_entries(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
+        {
+            let mut remaining = self.reject_appends.lock().unwrap();
+            if *remaining > 0 {
+                *remaining -= 1;
+                return Err(PeerError::unavailable("injected missed quorum round"));
+            }
+        }
         self.inner.append_entries(r).await
     }
     async fn vote(&self, r: koris_raft::peer::PeerRequest<'_>) -> R {
@@ -172,7 +181,8 @@ async fn start_node_with(id: NodeId, older: bool, timing: Timing) -> Node {
     let peer_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let peer_url = format!("http://{}", peer_listener.local_addr().unwrap());
     let rpc_addr=peer_listener.local_addr().unwrap(); drop(peer_listener);
-    let peer = Peer { inner: peer_service, older };
+    let reject_appends = Arc::new(Mutex::new(0));
+    let peer = Peer { reject_appends: reject_appends.clone(), inner: peer_service, older };
     tokio::spawn(async move {
         koris_raft::serve_peer(rpc_addr,koris_raft::PeerConfig::local(id),peer)
             .await
@@ -188,7 +198,7 @@ async fn start_node_with(id: NodeId, older: bool, timing: Timing) -> Node {
     let client=crate::domain::register(services);
 
 
-    Node { _dir: dir, id, peer_url, client, peers, raft, state, log: log_handle }
+    Node { reject_appends, _dir: dir, id, peer_url, client, peers, raft, state, log: log_handle }
 }
 
 async fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
@@ -1097,3 +1107,26 @@ async fn move_leader_with_an_older_member() {
 
 mod domain;
 #[allow(unused_imports)] use domain::ReadMessage;
+
+// Suppress periodic heartbeats so only the explicit read probes consume the faults.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missed_read_round_recovers_only_with_a_fresh_majority() {
+    let nodes = cluster(0).await;
+    let leader = leader_of(&nodes);
+    leader.raft.runtime_config().heartbeat(false);
+    sleep(Duration::from_millis(200)).await;
+    let inject = |count| {
+        for peer in nodes.iter().filter(|n| n.id != leader.id) {
+            *peer.reject_appends.lock().unwrap() = count;
+        }
+    };
+    inject(1);
+    assert!(leader.raft.ensure_linearizable().await.is_err());
+    inject(1);
+    koris_raft::read_barrier(&leader.raft, None).await.unwrap();
+    inject(8);
+    assert!(koris_raft::read_barrier(&leader.raft, None).await.is_err());
+    for n in &nodes {
+        n.raft.shutdown().await.unwrap();
+    }
+}

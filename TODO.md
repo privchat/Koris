@@ -112,4 +112,14 @@ RT-06、08 已在 macOS ARM64 验证回环 TLS、错误 CA 拒绝、鉴权写入
 - [x] RP-11  主工作区 normal、build、dev 依赖及锁文件清除 prost、tonic、pbjson、etcd-client 和代码生成器；无 protoc 构建。
 - [ ] RP-12  完整工作区及跨 SDK 回归，Linux Release 真实长稳。比较吞吐、尾延迟、复制滞后、RSS 与恢复；独占物理机 NVMe 另验。
 
-[RP-07～11 本地验收](docs/benchmarks/rp-domain.md) 工作区 585 通过，Linux ARM64 Release 六组与三节点复验通过。RP-12 继续补同环境前后对照、并行多集群超时复现和独占 NVMe 验证。
+[RP-07～11 本地验收](docs/benchmarks/rp-domain.md) 工作区 585 通过，Linux ARM64 Release 六组与三节点复验通过。
+
+### RP-12 [Linux Release 与多集群验收](docs/benchmarks/rp12.md)
+
+- [x] e5f94c5 与 d5a064f 两版同机 mTLS 三节点串行写 3 组 ABBA、滚动恢复、RSS 和采样 revision 差。候选版另测。
+- [x] 复现并行中断。新增多数派确认一次重试、持续失联拒读、换主立即返回和真实三节点故障注入。工作区 588 通过、0 失败、2 默认忽略。
+- [x] 三套独立集群两轮并发长稳，分别完成 321100、335800 批。九个节点每轮均收敛、Watch 归零。
+- [ ] 首次三组连接中断的因果定位。复验未观察到重试命中，WAL 峰值低于失败轮。需用相同调度与磁盘压力对照，关联断连两端原因和请求阶段，排除客户端协程取消产生的附带异常。
+- [ ] 独占 Linux 物理机与 NVMe 性能验证继续待验。
+
+- [x] 全候选版 Linux ARM64 Release 六组 K-07 均完成 8 周期和资源回收检查。
