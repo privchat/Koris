@@ -80,7 +80,7 @@ def sample(port, node):
                 rss=int(re.search(r"VmRSS:\s+(\d+)", (proc / "status").read_text())[1]))
 
 
-def run(server, interop, test, seconds, *, benchmark=False):
+def run(server, interop, test, seconds, *, benchmark=False, deployment=None):
     helpers = runpy.run_path(str(interop))
     ports = helpers["ports"](9)
     names = ["n0", "n1", "n2"]
@@ -94,6 +94,8 @@ def run(server, interop, test, seconds, *, benchmark=False):
         node_env = dict(os.environ, TOKIO_WORKER_THREADS="2")
         inject = os.environ.get("KORIS_TEST_SYNC_LIB")
         gate = root / "sync-delay"
+        if deployment and not inject:
+            raise ValueError("deployment needs KORIS_TEST_SYNC_LIB")
         if inject:
             delay = int(os.environ["KORIS_TEST_SYNC_MS"])
             if benchmark or seconds < 30 or not 1 <= delay <= 1000:
@@ -107,8 +109,13 @@ def run(server, interop, test, seconds, *, benchmark=False):
                     "--initial-cluster-token", token, "--peer-client-cert-auth", "--peer-cert-file", name+".crt",
                     "--peer-key-file", name+".key", "--peer-trusted-ca-file", "ca.crt",
                     "--auto-compaction-retention", "1000"]
-            node = subprocess.Popen(args, cwd=tmp, env=node_env,
-                                    stdout=sys.stderr if os.getenv("KORIS_SOAK_LOG") else subprocess.DEVNULL)
+            output = sys.stderr if os.getenv("KORIS_SOAK_LOG") else subprocess.DEVNULL
+            if deployment:
+                args.extend(["--handoff-on-term", "--withdraw-ms", "500"])
+                output = stack.enter_context((root / f"{i}.log").open("wb"))
+                node_env.update(RUST_LOG="info", KORIS_TEST_WAL_ONLY="1",
+                                KORIS_TEST_SYNC_GATE=str(root / f"{i}.delay"))
+            node = subprocess.Popen(args, cwd=tmp, env=node_env, stdout=output)
             stack.callback(stop, node)
             nodes.append(node)
         for port, node in zip(ports[6:], nodes):
@@ -123,6 +130,8 @@ def run(server, interop, test, seconds, *, benchmark=False):
             return values
 
         baseline = measure()
+        if deployment:
+            return deployment(root, nodes, ports, test, baseline, sample)
         if benchmark:
             # A new database applies its start revision asynchronously.
             while any(v["revision"] == 0 for v in baseline):

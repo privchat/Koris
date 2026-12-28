@@ -19,6 +19,8 @@ jobs:
           persist-credentials: false
       - name: Validate capacity model and invalid samples
         run: python3 -B tools/test_capacity.py
+      - name: Check trace alignment and incomplete evidence
+        run: python3 -B tools/test_pressure.py
       - name: Reject generated RPC stacks in all dependency scopes
         run: |
           cargo tree --locked --workspace --target all -e normal,build,dev --prefix none > /tmp/domain-tree
@@ -62,8 +64,13 @@ jobs:
           java-version: '17'
       - name: Build Release server and test-only sync delay
         run: |
-          cargo build --locked --release -p koris --bin koris
+          cargo build --locked --release -p koris --bin koris --example deploy_probe
           cc -Wall -Werror -O2 -shared -fPIC tools/peer-sync-delay.c -o "$RUNNER_TEMP/peer-sync-delay.so"
+      - name: Verify readiness withdrawal and draining an in-flight write
+        timeout-minutes: 3
+        run: |
+          KORIS_TEST_SYNC_LIB="$RUNNER_TEMP/peer-sync-delay.so" python3 -Bu tools/deployment.py \
+            target/release/koris sdk/tools/koris-interop.py target/release/examples/deploy_probe
       - name: Link Linux Native client
         working-directory: sdk
         run: ./gradlew --no-daemon linkDebugTestLinuxX64

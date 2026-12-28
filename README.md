@@ -123,3 +123,9 @@ Port 2380 speaks msgtrans Peer Binary 1 exclusively. Stored peer URL schemes sel
 Configure `--peer-cert-file`, `--peer-key-file`, `--peer-trusted-ca-file`, `--peer-client-cert-auth` and the same deployment-specific `--initial-cluster-token` on every TLS member, including restarts. Set listen, advertised and initial peer URLs consistently. A token identifies the deployment. The certificates authenticate its members.
 
 Switch from older peer transports during a coordinated outage. Stop writes, wait for replication, back up each store, stop all members, then upgrade together. Resume writes only after quorum, a leader and matching revisions are verified. Never mix transports or restore a stale backup over newer commits. See [the peer contract](SPEC.md#peer-binary-1).
+
+### Readiness-driven maintenance
+
+For a router that probes members automatically, use e.g. `--handoff-on-term --withdraw-ms 2000`. Route new client connections only to members returning HTTP 200 on `/readyz`. Use `/livez` for liveness. Keep both probes on a private management network. On SIGTERM, readiness changes to 503 before maintenance notices go out. Existing connections do not move with the router. Clients receiving a notice should switch destinations for new work.
+
+Choose the withdrawal interval from measured probe and propagation delays (0–30000 ms, default 0). It includes notification time. Add this interval to the shutdown allowance above, with room for session close and durable flush. Check the drain, handoff and durability logs before proceeding. The [deployment test and shared-host trace guide](docs/benchmarks/rp17.md) explains how to verify this locally.

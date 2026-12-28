@@ -291,6 +291,11 @@ struct Args {
     #[arg(long)]
     handoff_on_term: bool,
 
+    /// Minimum time from readiness withdrawal to fencing established connections.
+    /// Includes the notification interval. Set above the load balancer removal time.
+    #[arg(long, requires = "handoff_on_term", value_parser = clap::value_parser!(u64).range(0..=30000))]
+    withdraw_ms: Option<u64>,
+
     /// Peak revision advances per second, paired with --replay-window-secs.
     #[arg(long, requires="replay_window_secs", conflicts_with="auto_compaction_retention",
           value_parser=clap::value_parser!(i64).range(1..))]
@@ -1648,7 +1653,12 @@ async fn main() -> anyhow::Result<()> {
         _ = sigterm.recv() => {
             tracing::info!("SIGTERM received, shutting down");
             if let Some(gate) = server_state.traffic.admission.get() {
+                let started = tokio::time::Instant::now();
                 gate.announce(&server).await;
+                if let Some(ms) = args.withdraw_ms {
+                    tokio::time::sleep_until(started + std::time::Duration::from_millis(ms)).await;
+                }
+                tracing::info!(withdraw_ms = started.elapsed().as_millis() as u64, "fencing client requests");
                 let drained = drain_requests(&gate.gate, std::time::Duration::from_secs(5)).await;
                 if drained {
                     handoff(&server_state).await;
@@ -1819,6 +1829,14 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Args, clap::Error> {
         Args::try_parse_from(std::iter::once("fastetcd").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn withdrawal_requires_handoff_and_is_bounded() {
+        assert!(parse(&["--withdraw-ms", "100"]).is_err());
+        assert!(parse(&["--handoff-on-term", "--withdraw-ms", "30001"]).is_err());
+        assert_eq!(parse(&["--handoff-on-term", "--withdraw-ms", "500"]).unwrap().withdraw_ms, Some(500));
+        assert_eq!(parse(&[]).unwrap().withdraw_ms, None);
     }
 
     #[test]

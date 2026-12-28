@@ -20,7 +20,12 @@ with open("crates/raft/src/lib.rs","a") as lib:
     lib.write("""
 pub fn put_stamp(name: &str) {
     static ZERO: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let ns = ZERO.get_or_init(std::time::Instant::now).elapsed().as_nanos();
+    let ns = ZERO.get_or_init(|| {
+        let now = std::time::Instant::now();
+        let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        eprintln!("KP_ORIGIN {epoch}");
+        now
+    }).elapsed().as_nanos();
     eprintln!("KP {ns} {name}");
 }
 """)
@@ -33,14 +38,24 @@ inject("raft/src/wal_log_store.rs","            if let Err(e) = wal.sync() {","s
 inject("raft/src/wal_log_store.rs","            stats.fsync_inflight_since.store(0, Ordering::Relaxed);","synced")
 inject("raft/src/state_machine.rs","progress.wait_durable(log_id.index).await;","apply",True)
 inject("raft/src/proposer.rs","let r = raft.client_write(p.entry).await.map(|w| w.data).map_err(ProposeError::from);","reply",True)
-inject(wire,"let _ = r.respond(bytes).await;","out")
+inject(wire,"if r.respond(bytes).await.is_err() {","out")
 p=Path("crates/server/examples/put_cost.rs")
 s=p.read_text().replace("times.sort_unstable();",'std::fs::write("client.csv",times.iter().map(|v|format!("{v}\\n")).collect::<String>())?; times.sort_unstable();')
+s=s.replace("let start = Instant::now();", """
+    let mut spans = Vec::with_capacity(10000);
+    let origin = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let start = Instant::now();""").replace("times.push(t.elapsed().as_micros());", """
+        let duration = t.elapsed();
+        times.push(duration.as_micros());
+        spans.push((origin + t.duration_since(start).as_nanos(), duration.as_nanos()));""")
+s=s.replace("client.disconnect().await?;", """client.disconnect().await?;
+    std::fs::write("spans.csv",spans.iter().map(|(begin, dur)|format!("{begin},{dur}\\n")).collect::<String>())?;""")
 p.write_text(s)
 p = Path("tools/put-cost.py")
 s = p.read_text().replace("tempfile.TemporaryFile()", 'tempfile.NamedTemporaryFile(dir="/dev/shm")')
 s = s.replace("stdout=log", "stdout=subprocess.DEVNULL")
 s = s.replace("                http =", """                Path("client.csv").write_bytes(Path(wd, "client.csv").read_bytes())
+                Path("spans.csv").write_bytes(Path(wd, "spans.csv").read_bytes())
                 http =""")
 s = s.replace("                    node.kill()", """                    node.kill()
                     node.wait()

@@ -76,3 +76,7 @@ required-features = ["client"]
 [[example]]
 name = "put_cost"
 required-features = ["client"]
+
+[[example]]
+name = "deploy_probe"
+required-features = ["client"]
