@@ -1640,7 +1640,7 @@ dependencies = [
 [[package]]
 name = "koris-client"
 version = "0.1.0"
-source = "git+https://github.com/privchat/koris-client.git?rev=c08df2d0ca01a159cd83c5c73095ac2b5036863d#c08df2d0ca01a159cd83c5c73095ac2b5036863d"
+source = "git+https://github.com/privchat/koris-client.git?rev=ca6240aaf4f30f2a723aa32f497f2a852d48c33a#ca6240aaf4f30f2a723aa32f497f2a852d48c33a"
 dependencies = [
  "anyhow",
  "base64",
