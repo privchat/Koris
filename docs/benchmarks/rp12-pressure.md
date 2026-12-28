@@ -65,3 +65,20 @@ exit "$result"
 ## 持续集成
 
 Koris Linux 的 peer-pressure 作业在 main 推送和手动触发时构建当前 Release 服务端，使用固定提交的 Kotlin/Native 客户端。三个集群分别施加 350、450、450 ms 延迟。脚本选择 follower 作为连接入口，核对所有成员的实际同步耗时、最终 revision、Watch 和 FD。任何一组失败都会使作业失败。测试库仅对临时服务端进程加载。
+
+## RP-13 共享宿主故障分离实验
+
+在一次性 Linux 环境中准备 Release 服务端、同版本 Kotlin/Native 测试可执行文件与 SDK 工具目录。通过只加载到测试子进程的 shim 延迟 raft-wal 线程，始终调用真实 fsync/fdatasync。
+
+```sh
+cc -Wall -Werror -O2 -shared -fPIC tools/peer-sync-delay.c -o /tmp/peer-delay.so
+python3 -Bu tools/instance-pressure.py target/release/koris \
+  ../koris-kotlin/tools/koris-interop.py \
+  ../koris-kotlin/build/bin/linuxArm64/debugTest/test.kexe /tmp/peer-delay.so
+```
+
+三个进程的目录和端口独立。每个进程使用两条 Tokio worker 线程，客户端各八个 worker。基线为 496d6dd。历史 K-07 只有 15 秒粒度的采样，没有同期的每请求跟踪。以下实验能够分别复现两个机制，不能证明先前每一次失败都是同一个物理资源引起。
+
+1. 暂停 SDK 进程 3.65 秒，未暂停服务端。基线普通 Put 成功，绑定 8 秒租约的 Session 和 Watch 在第一次探测超时后被服务端关闭，日志为 probe_transport 或 probe_timeout。修改后 Session 在同连接恢复。若 Watch 本身在等待事件，暂停超过测试调用方的 3 秒期限仍会产生等待超时。这个边界不由租约补探测覆盖。
+2. 将测试 WAL 线程每次同步额外延迟 2250 ms。原先一批写入等待前批完成再刷自身 WAL，两轮串行已超过 4 秒。直连 Put、Session 和 Watch 的写请求都可看到 4。达到排队预算的操作现在在提交前被拒绝。故障注入校验明确拒绝与撤除故障后的可用性，不能把拒绝计作成功吞吐。
+3. 修复版 Linux ARM64 连跑三轮。Session 暂停 3.8 秒后确认实际发出补探测、连接未关闭、800 次业务写入完成。Watch 的 750 ms 延迟组完成 800 次写入。Put 的 2250 ms 延迟组返回 8，解除后新批次 800 次写入和 revision 增量一致。另跑三组三节点并发延迟 350 / 450 / 450 ms，每组 2400 次操作。网络隔离复验多数派 3.551 秒选出新 Leader，重连后收敛到 601。

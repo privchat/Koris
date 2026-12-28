@@ -98,3 +98,8 @@ jobs:
         timeout-minutes: 7
         run: |
           sudo python3 -Bu tools/peer-partition.py target/release/koris sdk/build/bin/linuxX64/debugTest/test.kexe
+      - name: Isolate probe starvation and WAL admission across three stores
+        timeout-minutes: 4
+        run: |
+          python3 -Bu tools/instance-pressure.py target/release/koris sdk/tools/koris-interop.py \
+            sdk/build/bin/linuxX64/debugTest/test.kexe "$RUNNER_TEMP/peer-sync-delay.so"

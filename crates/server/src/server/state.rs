@@ -314,6 +314,7 @@ impl ServerState {
         };
         let response = match result {
             Ok(r) => r,
+            Err(ProposeError::Overloaded) => return Err(Status::resource_exhausted("proposal queue saturated")),
             Err(ProposeError::ForwardToLeader { leader_id: Some(leader_id), .. }) => {
                 self.forwarder.forward(leader_id, &entry).await.map_err(|msg| {
                     if msg == precheck::LEASE_NOT_FOUND {

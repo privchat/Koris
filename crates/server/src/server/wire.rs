@@ -246,8 +246,8 @@ impl SessionHandler for Handler {
         let result = tokio::time::timeout(Duration::from_secs(4), self.dispatch(sid, packet))
             .await
             .unwrap_or_else(|_| error(4, "deadline exceeded"));
-        if let Some(code @ (4 | 14)) = result.get("error").and_then(|e| e.get("code")).and_then(Value::as_i64) {
-            tracing::debug!(?sid, mid, op, code, elapsed_ms = started.elapsed().as_millis() as u64, "request unavailable or deadline exceeded");
+        if let Some(code @ (4 | 8 | 14)) = result.get("error").and_then(|e| e.get("code")).and_then(Value::as_i64) {
+            tracing::debug!(?sid, mid, op, code, elapsed_ms = started.elapsed().as_millis() as u64, "request rejected or deadline exceeded");
         }
         let bytes = protocol::response(&result)
             .unwrap_or_else(|_| protocol::response(&error(8, "response too large")).unwrap());

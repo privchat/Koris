@@ -65,12 +65,15 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub enum ProposeError {
     /// This member is not the leader; `leader_id` is, if known.
     ForwardToLeader { leader_id: Option<NodeId>, message: String },
+    /// Refused before handing the command to Raft.
+    Overloaded,
     Failed(String),
 }
 
 impl std::fmt::Display for ProposeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            ProposeError::Overloaded => f.write_str("proposal queue saturated"),
             ProposeError::ForwardToLeader { message, .. } | ProposeError::Failed(message) => {
                 f.write_str(message)
             }
@@ -80,10 +83,21 @@ impl std::fmt::Display for ProposeError {
 
 type Reply = oneshot::Sender<Result<FastetcdLogResponse, ProposeError>>;
 
+// Reserve half of the wire deadline for replication, application and reply.
+// Only queued user mutations can expire. Never abandon an openraft write.
+const QUEUE_BUDGET: Duration = Duration::from_secs(2);
+
 struct Pending {
+    queued: Instant,
     entry: FastetcdLogEntry,
     bytes: u64,
     reply: Reply,
+}
+
+impl Pending {
+    fn is_mutation(&self) -> bool {
+        matches!(self.entry, FastetcdLogEntry::Apply { .. } | FastetcdLogEntry::Txn { .. })
+    }
 }
 
 /// Whether every member can decode a `Batch` entry.
@@ -193,7 +207,7 @@ pub struct ProposerStats {
 /// Queues proposals and proposes them in batches. Cheap to clone.
 #[derive(Clone)]
 pub struct Proposer {
-    tx: mpsc::UnboundedSender<Pending>,
+    tx: mpsc::Sender<Pending>,
     stats: Arc<ProposerStats>,
     /// Held (write) while a leader transfer waits for its target to catch
     /// up (#57): nothing new is proposed meanwhile.
@@ -204,7 +218,7 @@ impl Proposer {
     /// Start the proposer's task. `progress` is the node's log store
     /// progress; `forwarder` reaches the other members.
     pub fn spawn(raft: Raft<TypeConfig>, progress: LogProgress, forwarder: WriteForwarder) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(MAX_BATCH);
         let gate = Arc::new(BatchGate {
             raft: raft.clone(),
             progress,
@@ -236,9 +250,17 @@ impl Proposer {
     pub async fn propose(&self, entry: FastetcdLogEntry) -> Result<FastetcdLogResponse, ProposeError> {
         let bytes = bincode::serialized_size(&entry).unwrap_or(u64::MAX);
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(Pending { entry, bytes, reply })
-            .map_err(|_| ProposeError::Failed("proposer stopped".into()))?;
+        let pending = Pending { queued: Instant::now(), entry, bytes, reply };
+        let stopped = || ProposeError::Failed("proposer stopped".into());
+        if pending.is_mutation() {
+            self.tx.try_send(pending).map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => ProposeError::Overloaded,
+                mpsc::error::TrySendError::Closed(_) => stopped(),
+            })?;
+        } else {
+            // Do not discard internal maintenance work when the data queue fills.
+            self.tx.send(pending).await.map_err(|_| stopped())?;
+        }
         rx.await
             .unwrap_or_else(|_| Err(ProposeError::Failed("proposer dropped the proposal".into())))
     }
@@ -246,12 +268,15 @@ impl Proposer {
 
 async fn run(
     raft: Raft<TypeConfig>,
-    mut rx: mpsc::UnboundedReceiver<Pending>,
+    mut rx: mpsc::Receiver<Pending>,
     gate: Arc<BatchGate>,
     stats: Arc<ProposerStats>,
     hold: Arc<tokio::sync::RwLock<()>>,
 ) {
     let permits = Arc::new(Semaphore::new(IN_FLIGHT));
+    // Before all members support batches the fallback spawns one task per
+    // command. Bound those tasks as well as the input channel.
+    let singles = Arc::new(Semaphore::new(MAX_BATCH));
     let mut carry: Option<Pending> = None;
     loop {
         let first = match carry.take() {
@@ -267,11 +292,15 @@ async fn run(
             // right before the proposal goes to openraft and kept until
             // it is answered, so a transfer that holds the lock has none
             // in flight and none starts after it (#237).
+            let Ok(slot) = singles.clone().acquire_owned().await else {
+                return;
+            };
             let guard = hold.clone().read_owned().await;
             stats.single.fetch_add(1, Ordering::Relaxed);
             let raft = raft.clone();
             tokio::spawn(async move {
                 submit(&raft, vec![first]).await;
+                drop(slot);
                 drop(guard);
             });
             continue;
@@ -329,7 +358,30 @@ impl From<ClientWriteError> for ProposeError {
     }
 }
 
+fn admit(batch: &mut Vec<Pending>, now: Instant) {
+    let stale = |p: &Pending| {
+        p.is_mutation()
+            && (p.reply.is_closed() || now.duration_since(p.queued) >= QUEUE_BUDGET)
+    };
+    if !batch.iter().any(stale) {
+        return;
+    }
+    // Keep the relative order of survivors and their response channels.
+    *batch = std::mem::take(batch).into_iter().filter_map(|p| {
+        if stale(&p) {
+            let _ = p.reply.send(Err(ProposeError::Overloaded));
+            None
+        } else {
+            Some(p)
+        }
+    }).collect();
+}
+
 async fn submit(raft: &Raft<TypeConfig>, mut batch: Vec<Pending>) {
+    admit(&mut batch, Instant::now());
+    if batch.is_empty() {
+        return;
+    }
     if batch.len() == 1 {
         let p = batch.pop().unwrap();
         let r = raft.client_write(p.entry).await.map(|w| w.data).map_err(ProposeError::from);
@@ -358,5 +410,34 @@ async fn submit(raft: &Raft<TypeConfig>, mut batch: Vec<Pending>) {
                 let _ = reply.send(Err(err.clone()));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn drop_only_unsubmitted_stale_mutations_in_order() {
+        let now = Instant::now();
+        let mut receivers = Vec::new();
+        let mut batch: Vec<_> = (0..5).map(|i| {
+            let (reply, rx) = oneshot::channel();
+            receivers.push(rx);
+            Pending {
+                entry: if i == 2 {
+                    FastetcdLogEntry::StartRevision
+                } else {
+                    FastetcdLogEntry::Apply { mutations: vec![] }
+                },
+                bytes: i,
+                queued: if i == 1 || i == 2 { now - QUEUE_BUDGET } else { now },
+                reply,
+            }
+        }).collect();
+        receivers[3].close();
+        admit(&mut batch, now);
+        assert_eq!(batch.iter().map(|p| p.bytes).collect::<Vec<_>>(), [0, 2, 4]);
+        assert!(matches!(receivers[1].try_recv(), Ok(Err(ProposeError::Overloaded))));
     }
 }

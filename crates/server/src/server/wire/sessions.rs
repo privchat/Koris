@@ -237,21 +237,36 @@ impl Handler {
         let live = lease.clone();
         let task = tokio::spawn(async move {
             let period = Duration::from_secs(live.grace) / 3;
-            loop {
+            'renew: loop {
                 tokio::time::sleep(period).await;
                 let Some(server) = handler.transport() else {
                     break;
                 };
-                let options = RequestOptions::default()
-                    .biz_type(crate::protocol::SESSION_PROBE)
-                    .timeout(period);
-                let check = server.request_with_options(sid, Vec::new().into(), options);
-                let cause = match tokio::time::timeout(period, check).await {
-                    Err(_) => "probe_timeout",
-                    Ok(Err(_)) => "probe_transport",
-                    Ok(Ok(v)) if v.as_ref() != [0, 0] => "probe_invalid",
-                    Ok(Ok(_)) if !handler.refresh(&live).await => "refresh_failed",
-                    Ok(Ok(_)) => continue,
+                // A missed probe is not a failed renewal. Spend at most half
+                // of the remaining period on one fresh challenge. Never retry
+                // a malformed response, marker mismatch or lease mutation.
+                let deadline = tokio::time::Instant::now() + period + period / 2;
+                let mut retry = false;
+                let cause = loop {
+                    let budget = period.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+                    if budget.is_zero() {
+                        break "probe_timeout";
+                    }
+                    let options = RequestOptions::default()
+                        .biz_type(crate::protocol::SESSION_PROBE)
+                        .timeout(budget);
+                    let check = server.request_with_options(sid, Vec::new().into(), options);
+                    match tokio::time::timeout(budget, check).await {
+                        Err(_) | Ok(Err(msgtrans::TransportError::Timeout { .. })) if !retry => {
+                            retry = true;
+                            tracing::debug!(?sid, "retrying missed session probe");
+                        }
+                        Err(_) | Ok(Err(msgtrans::TransportError::Timeout { .. })) => break "probe_timeout",
+                        Ok(Err(_)) => break "probe_transport",
+                        Ok(Ok(v)) if v.as_ref() != [0, 0] => break "probe_invalid",
+                        Ok(Ok(_)) if !handler.refresh(&live).await => break "refresh_failed",
+                        Ok(Ok(_)) => continue 'renew,
+                    }
                 };
                 tracing::debug!(?sid, cause, "closing bound session");
                 let _ = server.close_session(sid).await;
