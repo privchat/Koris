@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -63,11 +64,11 @@ def cluster_drill(root, server, ctl, probe, env):
         raise TimeoutError(f"voters did not converge at revision {revision}")
 
     @contextmanager
-    def voters(prefix):
+    def voters(prefix, binary=server):
         with ExitStack() as cleanup:
             nodes = []
             for i, n in enumerate(names):
-                args = [os.environ.get("KORIS_PREVIOUS_SERVER", server) if prefix == "source-" else server, "--name", n, "--data-dir", prefix+n, "--client-addr", f"127.0.0.1:{ports[i]}",
+                args = [binary, "--name", n, "--data-dir", prefix+n, "--client-addr", f"127.0.0.1:{ports[i]}",
                         "--listen-metrics-url", f"127.0.0.1:{ports[i+6]}", "--listen-peer-urls", urls[i],
                         "--initial-advertise-peer-urls", urls[i], "--initial-cluster", group,
                         "--initial-cluster-token", token, "--peer-client-cert-auth", "--peer-cert-file", n+".crt",
@@ -77,16 +78,67 @@ def cluster_drill(root, server, ctl, probe, env):
                 nodes.append(node)
             for i, node in enumerate(nodes):
                 fixture["ready"](node, ports[6+i])
-            yield
+            yield nodes
             for node in nodes:
                 node.terminate()
             for node in nodes:
                 check(node.wait(timeout=30) == 0, "unclean voter stop")
 
-    with voters("source-"):
+    previous = Path(os.environ.get("KORIS_PREVIOUS_SERVER", server)).resolve(strict=True)
+    rollback = None
+    with voters("source-", previous):
         leader, identity = observe(1)
         call(probe, stdin="put 10\nget 10\n", port=ports[leader])
         observe(2)
+    if "KORIS_PREVIOUS_SERVER" in os.environ:
+        check(digest(previous) != digest(server), "previous and candidate binaries are identical")
+
+        def manifest(prefix):
+            return {(n, str(f.relative_to(root / (prefix+n)))): digest(f)
+                    for n in names for f in sorted((root / (prefix+n)).rglob("*")) if f.is_file()}
+
+        # source- stays offline throughout. Never reopen an upgraded store with v1.
+        cold = manifest("source-")
+        def verify_cold(prefix):
+            check(manifest(prefix) == cold, "cold copy integrity failure")
+
+        def copy_cold(prefix):
+            for n in names:
+                shutil.copytree(root / ("source-"+n), root / (prefix+n))
+            verify_cold(prefix)
+
+        copy_cold("upgrade-")
+        with voters("upgrade-") as nodes:
+            leader, actual = observe(2)
+            check(actual == identity, "upgrade changed cluster identity")
+            call(probe, stdin="get 10\n", port=ports[leader])
+            failed = nodes.pop(leader)
+            failed.kill()
+            check(failed.wait(timeout=10) != 0, "leader failure injection failed")
+            # Fail the release gate before admitting business writes. A direct
+            # cold rollback after a new acknowledgement is unsafe.
+            check(manifest("source-") == cold, "upgrade mutated rollback point")
+        # Simulate a damaged restore set and reject it before starting any peer.
+        copy_cold("damaged-")
+        key = next(k for k in cold if k[1].endswith(".redb"))
+        (root / ("damaged-"+key[0]) / key[1]).write_bytes(b"invalid")
+        try:
+            verify_cold("damaged-")
+        except RuntimeError as error:
+            check(str(error) == "cold copy integrity failure", "unexpected verification failure")
+        else:
+            raise RuntimeError("corrupt member not detected")
+        started = time.monotonic()
+        copy_cold("rollback-")
+        with voters("rollback-", previous):
+            leader, actual = observe(2)
+            check(actual == identity, "rollback changed cluster identity")
+            call(probe, stdin="get 10\nput 12\nget 12\n", port=ports[leader])
+            observe(3)
+            rollback = dict(previous_sha256=digest(previous), restored_revision=2,
+                            confirmed_revision=3, rollback_ms=round((time.monotonic()-started)*1000))
+        check(manifest("source-") == cold, "rollback mutated cold source")
+
     images = []
     for n, node_id in zip(names, ids):
         image = root / (n + ".redb")
@@ -102,7 +154,7 @@ def cluster_drill(root, server, ctl, probe, env):
         call(probe, stdin="get 10\nput 11\nget 11\n", port=ports[leader])
         observe(3)
         elapsed = round((time.monotonic()-start)*1000)
-    return dict(voters=3, restored_revision=2, confirmed_revision=3, recovery_ms=elapsed)
+    return dict(rollback=rollback, voters=3, restored_revision=2, confirmed_revision=3, recovery_ms=elapsed)
 
 
 def drill(root, server, ctl, probe, version):
@@ -174,7 +226,6 @@ def drill(root, server, ctl, probe, version):
         node.wait()
 
     # No intervening backup, restart or fsck: those can checkpoint the WAL.
-    import shutil
     crash = root / "crash-copy"
     shutil.copytree(src, crash)
     def wal_hashes():

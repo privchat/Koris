@@ -523,3 +523,23 @@ CLI、启动摘要、备份生成版本和认证状态报告产品版本。Confi
 - Linux ARM64 共享虚拟机 Release，Kotlin/Native 客户端，8 workers，每场景 8 个 epoch。先运行 history 6 组（25 rounds），再运行 cache 9 组（15 rounds）。两轮使用不同的 0.10.2 本地构建，第一轮启动后补了离线恢复、节点 RPC 和新 Leader 确认处理，第二轮包含这些修复。不能据此做同一二进制性能对比。
 - 15 组全通过。每组最终 watcher_total、proposal_queue_depth 和相对初始 FD 增量均为 0。8 个开启压缩的场景均保留 1000 个修订，trim 后活跃堆 5141～6779 KiB，RSS 31744～63376 KiB。第一轮无压缩 Watch 最终活跃堆 59968 KiB、RSS 166944 KiB，保留 1000 个修订的 Watch 分别为 6779、46696 KiB。活跃堆由 glibc mallinfo2 采样，RSS 包含分配器保留页和文件映射。结果支持限制历史窗口，不能外推到无限期无泄漏或独占硬件延迟。
 - 最终 cargo test --locked --workspace --no-fail-fast 通过 603 项，失败 0，默认忽略 2。quick_repair_child 由父用例调用，two_phase_commit_cost 另以 Release 显式通过。Raft 专项 111 项通过，含错误偏移恢复及拒绝重放不确定写入。迁移尚未推送，不能引用基线 CI 代替新版本 CI。
+
+## 0.1.0 发布门槛 P0-01～06
+
+1. **传输层**。msgtrans 2.1.0 以 bc3f58e 为候选。d921f67 保留过渡访问器，bc3f58e 移除 Rust 与 UniFFI 旧名。使用 metadata、metadata_length、set_metadata。v1 字节样本保持不变。源码迁移与 KRP 升级分开验收。
+2. **依赖**。日常构建保留可取得的 Git 提交，发布清单使用精确版本。联合演练以相邻工作树作为候选，检查八个规范化清单，逐个生成 SHA-256，再从解包内容离线构建。禁止把联合工作树通过当成远端锁文件通过。
+3. **编译器**。发布的 Rust 库及服务用 1.88.0 验收。请求编号使用 checked_add 与 fetch_update，溢出拒绝分配。快照锁用 fs2 独占文件锁，持有文件至读改写结束。非发布 FFI 及多包打包工具使用当前稳定工具链。
+4. **发行**。单包提交、版本、依赖及 dry-run 必须一致。注册表名称可用性、发布权限及从公共仓库全新安装独立验收。详见 [发布操作](docs/deployment/dependencies.md)。
+5. **Kotlin**。签名、独立验签及三目标离线消费独立验收。签名文件存在不能代替验签。上传前另验命名空间与公钥。
+6. **KRP v2**。禁止跨版本混跑。先隔离写入，确认三成员收敛并停机，保存所有成员完整目录含 WAL、身份、配置及旧可执行文件。升级只用副本。校验三节点身份、term、revision 和读值后注入 Leader 崩溃。停掉全部新版进程，校验原始清单及每个恢复副本，损坏则禁止启动。以旧程序从全新冷备副本恢复，确认原值并提交下一笔写入。旧程序不得打开升级目录。开放新写入后，严禁回挂旧冷备，须在新版前向修复或另行证明完整重放全部已确认写入。演练的回退计时仅覆盖恢复复制到确认新写入。
+
+### msgtrans 2.0.0 ↔ 2.1.0 发布互通记录
+
+本次以 v2.0.0（036c491）和 2.1.0 候选（bc3f58e）为互通边界。直接编译两端 packet.rs，三种包型 × 三个 ID（1、0x12345678、u32::MAX）× 两种元数据（空、00 ff 03）× 两种载荷（空、2a 00 e9 ff），biz_type 固定 201。36 组逐字节相同并双向解码成功。使用两端完整 Rust crate，互换客户端与服务端，TCP、WebSocket、TLS/TCP、QUIC 共八种组合均完成文本字节与二进制回显。加密连接使用临时 localhost 证书与其 SPKI pin。结果仅覆盖共同功能，新增 mTLS 配置能力不能反推至旧版。KRP v1 与 v2 的 Raft 节点仍需停机切换。
+
+### P0 本地验收记录
+
+- 依赖锁为 2f1d4a1 / 06b8d7e / bc3f58e。1.88.0 对工作区和单独源码目录进行全目标锁定检查，使用本地 Cargo 缓存。原始 d9a4699 的两项 E0658 已消除。两个新依赖提交已推送，远端 CI 单独验收。
+- 八包 SHA256SUMS 复核通过。msgtrans、koris-protocol 各自的 cargo publish --dry-run 均在上传前退出。KRP v1 旧程序 SHA-256 为 2491fe42a66e01096074c3136f32b939fa442f53bd7910db5a1ebc690917cd28。最终演练冷回退从 revision 2 读回并写至 3，耗时 476 ms，新版三节点恢复耗时 921 ms，仅代表本机。
+- 非计划强停 Leader 观测到 2 次请求失败，恢复 6.842 s。计划移交该轮无失败，恢复 1.382 s。维护流量两轮分别核验 1188 和 1234 笔，未知结果与读失败均为零，最大间隙分别 442 ms、3559 ms。不能承诺零中断。
+- Rust 1.88 联合工作区排除单独验收的 msgtrans，614 通过、0 失败、4 默认忽略。maintenance_routes 与 real_server 指向 Release 服务另跑通过，two_phase_commit_cost 以 Release 单跑通过，quick_repair_child 由父进程指定 --ignored 调起。Kotlin macOS ARM64 7 项通过，跨 SDK 契约、轮换、错误 SAN、滚动故障、维护流量与无多数派停机通过。

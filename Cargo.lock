@@ -962,6 +962,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs2"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
+dependencies = [
+ "libc",
+ "winapi",
+]
+
+[[package]]
 name = "fs4"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1539,10 +1549,11 @@ dependencies = [
 [[package]]
 name = "koris-client"
 version = "0.1.0"
-source = "git+https://github.com/privchat/koris-client.git?rev=d9a4699dab0a9c5b11b0f73c68af791ffb93e22f#d9a4699dab0a9c5b11b0f73c68af791ffb93e22f"
+source = "git+https://github.com/privchat/koris-client.git?rev=06b8d7e2bf08cc6e2ebd9c0748758d9c09118392#06b8d7e2bf08cc6e2ebd9c0748758d9c09118392"
 dependencies = [
  "anyhow",
  "base64",
+ "fs2",
  "futures-util",
  "koris-protocol",
  "msgtrans",
@@ -1586,7 +1597,7 @@ dependencies = [
 [[package]]
 name = "koris-protocol"
 version = "0.1.0"
-source = "git+https://github.com/privchat/koris-protocol.git?rev=38644287a903299c8d115683055342930dfe5a7d#38644287a903299c8d115683055342930dfe5a7d"
+source = "git+https://github.com/privchat/koris-protocol.git?rev=2f1d4a10977f0807b70c5c4e5ba42451960d0e4d#2f1d4a10977f0807b70c5c4e5ba42451960d0e4d"
 dependencies = [
  "base64",
  "serde",
@@ -1764,7 +1775,7 @@ checksum = "8e287095830c160a80cbc51832911150becf84904ca78824daa872af780dfb66"
 [[package]]
 name = "msgtrans"
 version = "2.1.0"
-source = "git+https://github.com/zoujiaqing/msgtrans.git?rev=abb941de37de57fba7745cc1c95b67fbc330e739#abb941de37de57fba7745cc1c95b67fbc330e739"
+source = "git+https://github.com/zoujiaqing/msgtrans.git?rev=bc3f58e79c26f5b31164aa55a0aed323d2d302b7#bc3f58e79c26f5b31164aa55a0aed323d2d302b7"
 dependencies = [
  "async-trait",
  "bytes",
