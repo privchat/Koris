@@ -1144,20 +1144,25 @@ async fn keep_alives_through_a_follower_renew_in_the_leaders_ram() {
     // A new leader: the old leader's RAM renewals are gone with it, and
     // the lease's persisted deadline passed long ago.
     let old = leader.id;
-    follower.raft.trigger().elect(false).await.unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while nodes[0]
-        .raft
-        .metrics()
-        .borrow_watched()
-        .current_leader
-        .is_none_or(|l| l == old)
-    {
-        assert!(Instant::now() < deadline, "no new leader");
-        sleep(Duration::from_millis(100)).await;
-    }
+    // A manual campaign cannot guarantee a different winner while the
+    // incumbent remains live. Stop it and require the surviving quorum
+    // to agree, without consulting the stopped node's frozen metrics.
+    leader.raft.shutdown().await.unwrap();
+    let survivors: Vec<_> = nodes.iter().filter(|n| n.id != old).collect();
+    wait_for("surviving majority to elect a new leader", || {
+        survivors.iter().any(|candidate| {
+            candidate.raft.metrics().borrow_watched().state == openraft::ServerState::Leader
+                && survivors
+                    .iter()
+                    .all(|n| n.raft.metrics().borrow_watched().current_leader == Some(candidate.id))
+        })
+    })
+    .await;
     let changed = Instant::now();
-    let leader = leader_of(&nodes);
+    let leader = survivors
+        .iter()
+        .find(|n| n.raft.metrics().borrow_watched().state == openraft::ServerState::Leader)
+        .unwrap();
     sleep(Duration::from_secs(2)).await;
     assert!(
         key_exists(&leader.client, b"ka/k").await,
