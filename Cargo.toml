@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 # openraft 0.9.24 with fastetcd's patch (#97, vendor/openraft/FASTETCD.md),
-# used through [patch.crates-io] below; not a member of this workspace.
+# published separately as koris-openraft; not a member of this workspace.
 exclude = ["vendor/openraft"]
 members = [
     "crates/domain",
@@ -21,13 +21,13 @@ default-members = [
 [workspace.package]
 version = "1.45.2"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.88"
 license = "Apache-2.0"
 authors = ["Koris contributors", "fastetcd contributors"]
 repository = "https://github.com/privchat/Koris"
 
 [workspace.dependencies]
-msgtrans = { git = "https://github.com/zoujiaqing/msgtrans.git", rev = "533505f5e04561aa70d4af054667aeaeff52dd34", default-features = false, features = ["tcp-tls"] }
+msgtrans = { version = "=2.1.0", git = "https://github.com/zoujiaqing/msgtrans.git", rev = "abb941de37de57fba7745cc1c95b67fbc330e739", default-features = false, features = ["tcp-tls"] }
 criterion = { version = "0.5", features = ["async_tokio"] }
 argon2 = "0.5"
 rand = "0.8"
@@ -44,7 +44,7 @@ async-trait = "0.1"
 redb = "2.2"
 
 # Consensus
-openraft = { version = "0.9", features = ["serde", "storage-v2", "tracing-log"] }
+openraft = { package = "koris-openraft", path = "vendor/openraft", version = "=0.9.24", features = ["serde", "storage-v2", "tracing-log"] }
 
 # Serde
 serde = { version = "1", features = ["derive"] }
@@ -81,7 +81,3 @@ strip = "debuginfo"
 [profile.bench]
 lto = "thin"
 codegen-units = 1
-
-[patch.crates-io]
-# The leader replicates without waiting for its own log fsync (#97).
-openraft = { path = "vendor/openraft" }

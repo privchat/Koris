@@ -22,7 +22,7 @@ path = "src/main.rs"
 [dependencies]
 tempfile = { version = "3.13", optional = true }
 koris-protocol = { version = "=0.1.0", git = "https://github.com/privchat/koris-protocol.git", rev = "38644287a903299c8d115683055342930dfe5a7d" }
-koris-client = { version = "=0.1.0", git = "https://github.com/privchat/koris-client.git", rev = "876929b45eb698b19b47ea29e211080826d1c6a9", optional = true }
+koris-client = { version = "=0.1.0", git = "https://github.com/privchat/koris-client.git", rev = "d9a4699dab0a9c5b11b0f73c68af791ffb93e22f", optional = true }
 msgtrans = { workspace = true, optional = true }
 async-trait = { version = "0.1", optional = true }
 tower = { version = "0.5", features = ["util"], optional = true }

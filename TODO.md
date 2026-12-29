@@ -160,8 +160,18 @@ RT-06、08 已在 macOS ARM64 验证回环 TLS、错误 CA 拒绝、鉴权写入
 ### 备份与发布验收
 - [x] 防止离线备份覆盖已有文件，拒绝在运行中覆盖数据库，暂存恢复并防止中断后误启动。
 - [x] [灾备手册](docs/deployment/recovery.md) 与 macOS、Linux ARM64 本地 Release 演练。周期恢复、强杀后 WAL 补放、三成员分别恢复、版本不符拒绝。详情见 SPEC。
-- [ ] 新增恢复步骤随下一次推送验证 Linux x64 CI。正式发布前在候选提交复核产物、版本、校验清单和升级回退，记录实际数据量下的恢复点和服务恢复时间。
+- [x] DR 基线 4e33f8a 恢复步骤已通过 Linux x64 CI。
+- [ ] 正式发布前在候选提交复核产物、版本、校验清单和升级回退，记录实际数据量下的恢复点和服务恢复时间。
 - [ ] 跨故障域备份、真实多主机演练、独占物理机 NVMe 继续待验。
 - [x] DR-01 在目标独占期间检查 WAL 与持久化进度，强杀后直接覆盖及 --force 均拒绝，核对 WAL 摘要和重启读回。
 - [x] DR-02 七阶段进程退出注入、标记保护、独立目录恢复、残尾拒绝，接入 Linux 工作流。
-- [ ] 按[依赖核对与发布顺序](docs/deployment/dependencies.md)解除 msgtrans 和 OpenRaft 阻断，复验无本地补丁的消费端。
+- [ ] 正式上传前按[依赖核对与发布顺序](docs/deployment/dependencies.md)解除真实 registry 解析阻断并复验。
+
+### REL 本地发布演练
+- [x] REL-01 更新撤回的 pin-project-lite、validit、serde 系列锁定版本。
+- [x] REL-02 msgtrans 2.1.0 本地候选，Rust 与 FFI 全量测试、独立打包。
+- [x] REL-03 分发独立的 koris-openraft 候选，保留 0.9.24 修复与库名，移除根 patch，独立运行 192 项测试。
+- [x] REL-04 联合打包 protocol、client、domain、storage、raft、migrate、koris、msgtrans、koris-openraft。
+- [x] REL-05 Kotlin 本地 Maven 签名和独立消费。详见 SDK SPEC。
+- [ ] 正式上传、真实多主机和独占物理机 NVMe 仍待验。
+- [x] REL-06 已推送 DR 基线六个工作流成功，本地候选全量回归与 Release 灾备通过。详见 SPEC 的 REL-06 验收记录。后续候选推送后需独立复验 CI。

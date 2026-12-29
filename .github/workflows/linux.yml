@@ -33,7 +33,7 @@ jobs:
           cargo check --locked -p koris --no-default-features --features client --bin korisctl
           cargo check --locked -p koris --no-default-features --features server --bin koris
           cargo tree --locked -p koris --no-default-features --features client -e normal --prefix none > /tmp/client-tree
-          if grep -E '^(koris-(raft|storage|domain|proto)|openraft|redb|prost|tonic) ' /tmp/client-tree; then exit 1; fi
+          if grep -E '^(koris-(raft|storage|domain|proto)|openraft|koris-openraft|redb|prost|tonic) ' /tmp/client-tree; then exit 1; fi
       - name: Keep the Raft transport independent of protobuf and gRPC
         run: |
           cargo tree --locked -p koris-raft -e normal,build --prefix none > /tmp/peer-tree
@@ -56,7 +56,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           repository: privchat/koris-kotlin
-          ref: ed6e355eb483afb608874e2c1aa394391b140521
+          ref: 15bf6b7ae7c17df6bdd23be777ba313705402835
           path: sdk
           persist-credentials: false
       - uses: actions/setup-java@v6.3.0

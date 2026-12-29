@@ -463,3 +463,19 @@ python3 tools/capacity.py build/k07 --peak-revisions-per-sec 250 \
 - Linux 工作流执行 workspace 故障测试和 Release 恢复演练。拒绝覆盖前后逐文件核对 WAL 摘要，再启动核对业务值。残尾样本必须原样保留。周期备份仍可能落后于最后确认写入，空目录恢复不提供零数据损失承诺。
 
 本轮 Release 演练（小样本、同宿主三进程）记录如下。macOS ARM64 周期/离线/集群分别耗时 998/943/1532 ms，Linux ARM64 虚拟机为 670/819/1252 ms。两端周期镜像 revision 2、最后确认 3、离线缺口 0，集群恢复后新写确认 3。数字仅为回归证据，不作为生产 RTO 或 RPO。
+
+### REL-01 ～ REL-06 · 发布验收
+
+- 锁文件与声明分别验证。候选构建不允许已撤回包警告。受控升级依赖，存储和共识升级单独验收。
+- 开发期保留已推送的 Git 固定引用。本地在隔离工作区模拟 msgtrans 2.1.0 发布，包内声明必须保留 tcp-tls 与实际版本。客户端依赖树禁止引入任一种 OpenRaft 包。
+- 服务端显式依赖独立包 koris-openraft 0.9.24，Rust 源码继续使用 openraft。禁止通过下游不可继承的根 patch 交付一致性修复。打包验证应脱离原工作区，检查归一化清单。
+- Maven 本地候选独立验签并通过三目标消费编译。GitHub CI 按实际提交记账，后续未推送的候选不沿用基线绿灯。详见[发布顺序](docs/deployment/dependencies.md)。
+
+#### REL-06 验收记录
+
+已推送的 DR 基线共六个工作流成功。
+
+- [协议 3864428](https://github.com/privchat/koris-protocol/actions/runs/52565817507)、[客户端 876929b](https://github.com/privchat/koris-client/actions/runs/52565888275)、[Koris 4e33f8a Linux](https://github.com/privchat/koris/actions/runs/52565909193)。
+- Kotlin 15bf6b7 的 [Native 契约](https://github.com/privchat/koris-kotlin/actions/runs/52565924045)、[Linux Release 内存](https://github.com/privchat/koris-kotlin/actions/runs/52565923937)、[分配调用栈](https://github.com/privchat/koris-kotlin/actions/runs/52565924128)。
+
+本地 REL 候选使用更新后的锁。工作区 598 通过、2 默认忽略（子进程入口与单独通过的磁盘成本），独立 OpenRaft 192、msgtrans 工作区 241、协议 4、Rust SDK 9、容量和压力工具 9 通过。跨 SDK 维护与断连分别核对 1004、918 次写入，均无不确定写入或读失败。签名演练核验 22 份签名，三目标独立消费编译通过。九包联合验证通过。临时工作区采用 msgtrans 2.1.0 的 macOS ARM64 Release 周期、离线、三成员恢复耗时 827、728、795 ms，离线缺口 0，三项 Rust SDK 实连通过。尚未上传或在真实多主机、独占物理机 NVMe 上复验。

@@ -3,9 +3,11 @@
 This directory is openraft 0.9.24 as published on crates.io
 (`openraft-0.9.24.crate` from static.crates.io, sha256
 `80d35e2f60cdf9bcfc39a020966091017c6dc2a4b43b355a22ca3e76106f4a0a`, the
-checksum Cargo.lock recorded for it), with three changes. The workspace uses
-it through `[patch.crates-io]` in the top-level `Cargo.toml`; it is not a
-workspace member (`exclude`). Licence: MIT OR Apache-2.0, unchanged.
+checksum Cargo.lock recorded for it), with three changes. Koris packages this fork as
+`koris-openraft` with library name `openraft`. Consumers use an exact version
+and package alias, so the fixes survive registry packaging without a root
+patch table. Cargo.toml.orig and .cargo_vcs_info.json describe upstream
+and are excluded from the new archive. Licence: MIT OR Apache-2.0, unchanged.
 
 The unchanged copy is commit `f7473ba`; `git diff f7473ba -- vendor/openraft`
 is the whole patch (`src/core/raft_core.rs`, `src/core/notify.rs`,
@@ -108,7 +110,9 @@ target. Tests: `src/engine/tests/accept_leader_transfer_test.rs`.
 
 Offered to openraft's `release-0.9` as
 https://github.com/databendlabs/openraft/pull/2163 (2026-10-13), the same
-change with fastetcd's references taken out of its comments.
+change with fastetcd's references taken out of its comments. The maintainer
+closed it without merging because 0.10 already supports overlapping flushes
+and the pipeline will not be backported to 0.9 (issuecomment-6732728761).
 
 The #167 and #57 changes are not offered upstream yet (0.10 has its own
 transfer_leader).
@@ -124,7 +128,6 @@ Run the excluded crate's leader_flush_tests in addition to the workspace suite.
 
 ## Dropping it
 
-When an openraft release does this itself (0.10's IO pipeline separates
-submitting from flushing), remove `vendor/openraft`, the `exclude` and the
-`[patch.crates-io]` entry, and restore openraft's `source` and `checksum`
-lines in Cargo.lock (`cargo update -p openraft --precise <version>`).
+Compare 0.10 against the timeout, transfer and single-voter tests before
+migrating. Once verified, replace the package alias and path with the
+upstream release, remove the vendor exclusion, then regenerate Cargo.lock.

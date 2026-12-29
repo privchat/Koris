@@ -41,13 +41,11 @@
 | tracing-subscriber | 0.3.23 |  |  | 0.3.24 |
 | x509-parser | 0.16.0, 0.18.1 |  |  | 0.18.1 |
 
-## Rust 验收顺序
+## 本地候选包
 
-1. 优先更新已撤回的 pin-project-lite 0.2.17 锁定项，复查 Koris 和 msgtrans。其他升级分批验证，尤其保留存储格式、重启和选主回归。
-2. 单独打包 koris-protocol。Rust msgtrans 固定 533505f，已发布的 2.0.0 缺少所需 CA 和双向 TLS 改动。先发布包含这些改动的新版本，再给 client、raft 和 server 指定可解析的 registry 版本。禁止用同名旧版本代替。
-3. 处理 vendor/openraft/FASTETCD.md 所列补丁。工作区 patch 无法保证外部消费方使用相同修复。先上游合入或发布独立补丁包，脱离工作区复验 leader flush、崩溃恢复和滚动维护。
-4. 本地 cargo package --offline --locked --allow-dirty 已验证 protocol、domain、storage。client、raft 和 server 被 msgtrans 阻断，migrate 无法离线解析 registry 中的 domain。按依赖顺序复核 protocol → client 和 domain → storage → raft → koris，migrate 在依赖就绪后单独验收。最终从干净提交执行 cargo publish --dry-run，逐包核对所有权、版本和下游安装。
-
-## Kotlin 验收
-
-Maven Central 元数据核对时，Kotlin 插件 2.5.0、coroutines 1.11.0、serialization-json 1.13.0、com.netonstream 的 io 0.5.0、tls 0.4.0、openssl 4.1.0-1 和 msgtrans 0.5.1 未发现更新稳定版。koris-kotlin 默认 0.1.0-SNAPSHOT，本地 staging 仅验证构建，正式签名、命名空间和上传另验。
+- REL-01 更新 Koris、独立 OpenRaft 和 msgtrans 锁中的 pin-project-lite 到 0.2.19，前两者的 validit 到 0.2.6，msgtrans 的 serde、serde_core、serde_derive 到 1.0.230。按照 msgtrans、validit、time 的最低要求声明 Rust 1.88。实际演练使用 stable，最低工具链另验。
+- REL-02 msgtrans 2.1.0 候选包含 533505f 的 CA 与 mTLS 能力。msgtrans-ffi 跟随版本且不发布。线上 2.0.0 缺少所需 API。日常开发仍使用已推送的 Git SHA。
+- REL-03 保持 OpenRaft 0.9.24 的代码、许可证和库名。包名改为 koris-openraft，固定精确版本，移除根工作区 patch。不要把带修复的依赖换回同版本上游。补丁来源见 vendor/openraft/FASTETCD.md。
+- REL-04 在同一父目录准备 koris、koris-client、koris-protocol 和 msgtrans 的候选工作树。执行 `python3 tools/package-rehearsal.py --recovery`。脚本将候选源码复制进临时工作区，用精确版本的路径依赖替换三处 Git 来源，交给 Cargo 的临时 registry 联合打包并验证。检查归一化 manifest，再用临时工作区源码编译 Release 执行恢复演练。归档输出在 target/rehearsal/package，仅供本地验证，不可直接上传。
+- REL-05 Kotlin 2.5.0、coroutines 1.11.0、serialization-json 1.13.0、io 0.5.0、tls 0.4.0、openssl 4.1.0-1、msgtrans 0.5.1。签名演练见 koris-kotlin/SPEC.md。
+- REL-06 区分已推送的 DR 基线与本地候选。正式上传前在干净提交核对所有权、名称、版本、许可、签名与校验清单，确认真实 registry 可解析。先发 msgtrans、koris-protocol、koris-openraft、koris-domain，再发 koris-client、koris-storage，最后发 koris-raft、koris-migrate、koris。每一步等待上游可解析，再替换实际清单中的 Git 来源并更新锁，运行 cargo publish --dry-run 和新项目安装测试。Maven Central 另验 org.privchat 权限与公钥可发现性。
