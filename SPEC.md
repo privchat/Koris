@@ -453,3 +453,13 @@ python3 tools/capacity.py build/k07 --peak-revisions-per-sec 250 \
 - tools/release-recovery.py 校验服务端、CLI 名称和版本，记录两个产物的 SHA-256。korisctl --version 原先误用包名 koris，现按二进制名称返回。错误版本 0.0.0 验证失败符合预期。单节点在线周期备份取 revision 2，再确认一笔写至 3 后强杀。拒绝锁定目标、较旧镜像覆盖和截断镜像。周期恢复至 2，离线 WAL 补放恢复至 3，分别执行 fsck、读写和重启复验。三节点 mTLS 同机隔离演练先停写追平，全部停机后逐成员备份和恢复，保留集群与成员身份，从 2 完成新写并收敛到 3。
 - 1.45.2 本地 Release 实测（周期、离线、三节点，毫秒）为 macOS ARM64 816 / 627 / 1323，Linux ARM64 虚拟机 321 / 263 / 578。小数据单次结果仅验证路径，不能当作生产 RTO 或跨机实测。该轮未发布版本。
 - 已推基线 [Rust SDK 0af0b0d](https://github.com/privchat/koris-client/actions/runs/52458709741)、[Koris 8adf125](https://github.com/privchat/koris/actions/runs/52458724192)、Kotlin a5b587b 的 [Native](https://github.com/privchat/koris-kotlin/actions/runs/52458732378)、[K-07](https://github.com/privchat/koris-kotlin/actions/runs/52458732455)、[K-07B](https://github.com/privchat/koris-kotlin/actions/runs/52458732278) 全部成功。后续恢复改动本地工作区 597 通过、2 默认忽略，Release 磁盘成本另跑通过，OpenRaft 192、协议 4、Rust SDK 9、跨 SDK 7、容量与诊断 9 通过。Native、TLS 轮换与维护场景通过，计划与异常退出分别读回 1280 和 1251 笔，最大间隔 305 和 3358 ms。
+
+### DR-01 / DR-02 · 离线恢复
+
+旧实现只比较 redb 的 MVCC revision，强杀后已确认的写入仍可能只在 WAL 中。先执行离线备份会触发重放，掩盖此故障。因此在首次重新打开前复制崩溃目录，直接尝试用 revision 2 覆盖已确认 revision 3 的目录。
+
+- DR-01 在持有目标库独占锁、保存旧库之前复用只读 WAL 扫描。比较 entry、purge 和 committed 记录的最高 Raft index 与持久化 last-applied index。任一领先、残尾、校验失败或非空 WAL 无法确定位置均拒绝，包括 --force。该上界可能包含已截断或未提交的日志，允许保守拒绝。仅在此检查通过后才比较 MVCC revision。禁止将 Raft index 与业务 revision 互比。
+- DR-02 用子进程在 staged、saved、marked、retired、installed、wal-installed、cleared 后分别退出。标记存在时禁止启动和原地重试。检验旧库、已保存副本、快照及 WAL 路径、目标数据和 revision，并从原备份在新目录再次恢复。进程退出测试不证明物理断电耐久性。
+- Linux 工作流执行 workspace 故障测试和 Release 恢复演练。拒绝覆盖前后逐文件核对 WAL 摘要，再启动核对业务值。残尾样本必须原样保留。周期备份仍可能落后于最后确认写入，空目录恢复不提供零数据损失承诺。
+
+本轮 Release 演练（小样本、同宿主三进程）记录如下。macOS ARM64 周期/离线/集群分别耗时 998/943/1532 ms，Linux ARM64 虚拟机为 670/819/1252 ms。两端周期镜像 revision 2、最后确认 3、离线缺口 0，集群恢复后新写确认 3。数字仅为回归证据，不作为生产 RTO 或 RPO。

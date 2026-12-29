@@ -41,7 +41,8 @@ jobs:
           if grep -E '^(koris-proto|prost(-build|-types)?|tonic(-build)?|protobuf) ' /tmp/peer-tree; then exit 1; fi
       - name: Guard single-member flush bookkeeping in the vendored patch
         run: cargo test --manifest-path vendor/openraft/Cargo.toml --locked --lib leader_flush_tests
-      - run: cargo test --locked --workspace --no-fail-fast
+      - name: Run workspace including DR-02 restore crash boundaries
+        run: cargo test --locked --workspace --no-fail-fast
 
   peer-pressure:
     runs-on: ubuntu-24.04
@@ -66,7 +67,7 @@ jobs:
         run: |
           cargo build --locked --release -p koris --bin koris --bin korisctl --example deploy_probe
           cc -Wall -Werror -O2 -shared -fPIC tools/peer-sync-delay.c -o "$RUNNER_TEMP/peer-sync-delay.so"
-      - name: Verify Release binaries and recovery boundaries
+      - name: Verify DR-01 crash WAL protection and Release recovery
         timeout-minutes: 5
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')

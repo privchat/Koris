@@ -484,8 +484,44 @@ fn sync_install_dir(dir: &Path) -> std::io::Result<()> {
 /// Do not boot from a mixture of two histories after an interrupted install.
 pub const RESTORE_PENDING: &str = ".koris-restore-pending";
 
+// Never replay, truncate or elect on the target while deciding whether to replace it.
+// A local tail may include uncommitted entries. Refuse ambiguous histories too.
+async fn check_restore_wal(dir: &Path, mvcc: MvccStore) -> anyhow::Result<()> {
+    use koris_storage::raft_wal::{scan_records, KIND_COMMITTED, KIND_ENTRY, KIND_PURGE};
+    let wal = wal_dir(dir);
+    if !wal.try_exists()? {
+        return Ok(());
+    }
+    let (bytes, _) = mvcc.read_raft_meta().await?;
+    let applied = bytes.as_deref().map(bincode::deserialize::<Option<LogId<NodeId>>>)
+        .transpose()?.flatten().map(|id| id.index);
+    let mut high = None;
+    let torn = scan_records(&wal, |kind, index, payload| {
+        let seen = match kind {
+            KIND_ENTRY | KIND_PURGE => Some(index),
+            KIND_COMMITTED => bincode::deserialize::<Option<LogId<NodeId>>>(payload)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
+                .map(|id| id.index),
+            _ => None,
+        };
+        high = high.max(seen);
+        Ok(())
+    })?;
+    anyhow::ensure!(!torn, "torn WAL tail; preserve the store and recover separately");
+    anyhow::ensure!(high <= applied,
+        "WAL ahead of checkpoint (highest {high:?}, applied {applied:?}); recover before restoring");
+    anyhow::ensure!(high.is_some() || std::fs::read_dir(&wal)?.next().is_none(),
+        "cannot establish WAL position; use a fresh directory");
+    Ok(())
+}
+
 /// `koris restore <backup> [--force]`.
 pub async fn cmd_restore(data_dir: &Path, backup: &Path, force: bool) -> anyhow::Result<()> {
+    restore_inner(data_dir, backup, force, |_| Ok(())).await
+}
+
+async fn restore_inner(data_dir: &Path, backup: &Path, force: bool,
+    step: impl Fn(&str) -> anyhow::Result<()>) -> anyhow::Result<()> {
     if !backup.exists() {
         anyhow::bail!("backup file {} does not exist", backup.display());
     }
@@ -499,6 +535,7 @@ pub async fn cmd_restore(data_dir: &Path, backup: &Path, force: bool) -> anyhow:
     if dst.try_exists()? {
         anyhow::ensure!(dst.canonicalize()? != backup.canonicalize()?, "backup is the target data file");
     }
+    anyhow::ensure!(!data_dir.join(RESTORE_PENDING).try_exists()?, "interrupted restore");
     let staged = tempfile::tempdir_in(data_dir)?;
     let image = data_file(staged.path());
     let wal = backup_wal(backup);
@@ -526,12 +563,15 @@ pub async fn cmd_restore(data_dir: &Path, backup: &Path, force: bool) -> anyhow:
         std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o600))?;
     }
     std::fs::File::open(&image)?.sync_all()?;
+    step("staged")?;
     let tag = format!("replaced-{}-{}", unix_secs(), staged.path().file_name().unwrap().to_string_lossy());
     // An open failure may mean a live node. --force only authorizes revision rollback.
     let _guard = if dst.try_exists()? {
         anyhow::ensure!(dst.is_file() && dst.metadata()?.len() > 0, "unreadable target; restore into a fresh directory");
         let engine: Arc<dyn KvStore> = Arc::new(open_or_hint(&dst)?);
-        let cur_rev = MvccStore::open(engine.clone()).await?.current_revision().await;
+        let mvcc = MvccStore::open(engine.clone()).await?;
+        let cur_rev = mvcc.current_revision().await;
+        check_restore_wal(data_dir, mvcc).await?;
         if cur_rev > backup_rev && !force {
             anyhow::bail!(
                 "refusing to restore: current data dir is at revision {cur_rev}, newer than \
@@ -552,17 +592,23 @@ pub async fn cmd_restore(data_dir: &Path, backup: &Path, force: bool) -> anyhow:
     };
     // Installing the database and a possible WAL is not a single rename.
     // On any interruption preserve the marker and require a fresh destination.
+    step("saved")?;
     let pending = data_dir.join(RESTORE_PENDING);
     std::fs::File::create_new(&pending)?.sync_all()?;
+    step("marked")?;
     sync_install_dir(data_dir)?;
     crate::server::recovery::move_raft_state_aside(data_dir, &tag)?;
+    step("retired")?;
     std::fs::rename(&image, &dst)?;
+    step("installed")?;
     if sidecar {
         std::fs::rename(wal_dir(staged.path()), wal_dir(data_dir))?;
         println!("restore: {} -> {}", wal.display(), wal_dir(data_dir).display());
     }
     sync_install_dir(data_dir)?;
+    step("wal-installed")?;
     std::fs::remove_file(pending)?;
+    step("cleared")?;
     sync_install_dir(data_dir)?;
     println!("restore: {} (rev {}) -> {}", backup.display(), backup_rev, dst.display());
     Ok(())
@@ -860,4 +906,66 @@ async fn revision_of(file: &Path) -> anyhow::Result<i64> {
     let engine: Arc<dyn KvStore> = Arc::new(open_or_hint(file)?);
     let mvcc = MvccStore::open(engine).await?;
     Ok(mvcc.current_revision().await)
+}
+
+#[cfg(test)]
+mod restore_faults {
+    use super::*;
+    use koris_storage::mvcc::Mutation;
+
+    async fn seed(path: &Path, value: u8) {
+        let db = MvccStore::open(Arc::new(RedbEngine::open(path).unwrap())).await.unwrap();
+        db.apply(&[Mutation::Put {
+            key: b"sentinel".to_vec(), value: vec![value], lease: 0,
+            ignore_value: false, ignore_lease: false, prev_kv: false,
+        }]).await.unwrap();
+    }
+
+    async fn verify(path: &Path, value: u8) {
+        let db = MvccStore::open(Arc::new(RedbEngine::open(path).unwrap())).await.unwrap();
+        let rows = db.range(b"sentinel", b"", 1, 0, false, false).await.unwrap();
+        assert_eq!(rows.kvs[0].value, [value]);
+        assert_eq!(db.current_revision().await, 1);
+    }
+
+    #[tokio::test]
+    async fn crash_boundaries() {
+        if let Ok(point) = std::env::var("KORIS_UNIT_RESTORE_CHILD") {
+            restore_inner(Path::new("dst"), Path::new("image.redb"), false, |stage| {
+                if stage == point { std::process::exit(73); }
+                Ok(())
+            }).await.unwrap();
+            panic!("fault point not reached");
+        }
+        for (i, point) in ["staged", "saved", "marked", "retired", "installed", "wal-installed", "cleared"]
+            .iter().enumerate() {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let dst = root.join("dst");
+            std::fs::create_dir_all(dst.join("snapshots")).unwrap();
+            std::fs::write(dst.join("snapshots/old"), b"old").unwrap();
+            let image = root.join("image.redb");
+            seed(&image, 2).await;
+            seed(&data_file(&dst), 1).await;
+            std::fs::create_dir(root.join("image.wal")).unwrap();
+            std::fs::write(root.join("image.wal/part"), b"new").unwrap();
+            let code = std::process::Command::new(std::env::current_exe().unwrap())
+                .current_dir(root).arg("restore_faults::crash_boundaries")
+                .env("KORIS_UNIT_RESTORE_CHILD", point).status().unwrap();
+            assert_eq!(code.code(), Some(73), "{point}");
+            assert_eq!(dst.join(RESTORE_PENDING).exists(), (2..6).contains(&i));
+            verify(&data_file(&dst), if i < 4 { 1 } else { 2 }).await;
+            let old = std::fs::read_dir(&dst).unwrap().flatten().find(|e|
+                e.file_name().to_string_lossy().starts_with("fastetcd.redb.replaced-"));
+            assert_eq!(old.is_some(), i > 0);
+            if let Some(old) = old { verify(&old.path(), 1).await; }
+            assert_eq!(dst.join("snapshots/old").exists(), i < 3);
+            assert_eq!(dst.join("wal/part").exists(), i >= 5);
+            if i >= 5 { assert_eq!(std::fs::read(dst.join("wal/part")).unwrap(), b"new"); }
+            if (2..6).contains(&i) { assert!(cmd_restore(&dst, &image, true).await.is_err()); }
+            let fresh = root.join("fresh");
+            cmd_restore(&fresh, &image, false).await.unwrap();
+            verify(&data_file(&fresh), 2).await;
+        }
+    }
 }

@@ -162,3 +162,6 @@ RT-06、08 已在 macOS ARM64 验证回环 TLS、错误 CA 拒绝、鉴权写入
 - [x] [灾备手册](docs/deployment/recovery.md) 与 macOS、Linux ARM64 本地 Release 演练。周期恢复、强杀后 WAL 补放、三成员分别恢复、版本不符拒绝。详情见 SPEC。
 - [ ] 新增恢复步骤随下一次推送验证 Linux x64 CI。正式发布前在候选提交复核产物、版本、校验清单和升级回退，记录实际数据量下的恢复点和服务恢复时间。
 - [ ] 跨故障域备份、真实多主机演练、独占物理机 NVMe 继续待验。
+- [x] DR-01 在目标独占期间检查 WAL 与持久化进度，强杀后直接覆盖及 --force 均拒绝，核对 WAL 摘要和重启读回。
+- [x] DR-02 七阶段进程退出注入、标记保护、独立目录恢复、残尾拒绝，接入 Linux 工作流。
+- [ ] 按[依赖核对与发布顺序](docs/deployment/dependencies.md)解除 msgtrans 和 OpenRaft 阻断，复验无本地补丁的消费端。

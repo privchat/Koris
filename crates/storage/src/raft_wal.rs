@@ -383,8 +383,23 @@ pub struct History {
 /// `fastetcd persisted-requests` (fastetcd#195), as etcd's robustness
 /// suite reads etcd's WAL.
 pub fn read_history(dir: &Path) -> io::Result<History> {
-    let seqs = list_segments(dir)?;
     let mut history = History::default();
+    history.torn_tail = scan_records(dir, |kind, index, payload| {
+        if matches!(kind, KIND_ENTRY | KIND_TRUNCATE) {
+            let _ = history.entries.split_off(&index);
+        }
+        if kind == KIND_ENTRY {
+            history.entries.insert(index, payload.to_vec());
+        }
+        Ok(())
+    })?;
+    Ok(history)
+}
+
+/// Visit records without repairing or retaining the log. True means a torn final record.
+pub fn scan_records(dir: &Path, mut visit: impl FnMut(u8, u64, &[u8]) -> io::Result<()>) -> io::Result<bool> {
+    let seqs = list_segments(dir)?;
+
     for (n, &seq) in seqs.iter().enumerate() {
         let last = n + 1 == seqs.len();
         let path = segment_path(dir, seq);
@@ -393,22 +408,12 @@ pub fn read_history(dir: &Path) -> io::Result<History> {
         loop {
             match parse(&buf, at) {
                 Parsed::Record { kind, index, payload, next } => {
-                    match kind {
-                        KIND_ENTRY => {
-                            let _ = history.entries.split_off(&index);
-                            history.entries.insert(index, payload.to_vec());
-                        }
-                        KIND_TRUNCATE => {
-                            let _ = history.entries.split_off(&index);
-                        }
-                        _ => {}
-                    }
+                    visit(kind, index, payload)?;
                     at = next;
                 }
                 Parsed::End => break,
                 Parsed::Bad(_) if last => {
-                    history.torn_tail = true;
-                    break;
+                    return Ok(true);
                 }
                 Parsed::Bad(why) => {
                     return Err(io::Error::new(
@@ -419,7 +424,7 @@ pub fn read_history(dir: &Path) -> io::Result<History> {
             }
         }
     }
-    Ok(history)
+    Ok(false)
 }
 
 struct Segment {

@@ -67,9 +67,9 @@ clap = { version = "4.5", features = ["derive", "env"] }
 sha2 = "0.10"
 
 # Internal crates
-koris-domain = { path = "crates/domain" }
-koris-storage = { path = "crates/storage" }
-koris-raft = { path = "crates/raft" }
+koris-domain = { version = "=1.45.2", path = "crates/domain" }
+koris-storage = { version = "=1.45.2", path = "crates/storage" }
+koris-raft = { version = "=1.45.2", path = "crates/raft" }
 
 [profile.release]
 lto = "thin"

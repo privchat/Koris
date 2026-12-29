@@ -135,7 +135,7 @@ def drill(root, server, ctl, probe, version):
                 "--listen-peer-urls", url, "--initial-advertise-peer-urls", url,
                 "--initial-cluster", "default=" + url, "--listen-metrics-url", f"127.0.0.1:{metrics}"]
         if directory == src:
-            args.extend(["--backup-dir", copies, "--backup-interval-secs", "1"])
+            args.extend(["--wal-checkpoint-interval-ms", "600000", "--backup-dir", copies, "--backup-interval-secs", "1"])
         with subprocess.Popen(args, cwd=root, env=env, stdout=subprocess.DEVNULL) as node:
             try:
                 fixture["ready"](node, metrics)
@@ -172,6 +172,27 @@ def drill(root, server, ctl, probe, version):
         check(latest == cut + 1, "unexpected recovery gap")
         node.kill()
         node.wait()
+
+    # No intervening backup, restart or fsck: those can checkpoint the WAL.
+    import shutil
+    crash = root / "crash-copy"
+    shutil.copytree(src, crash)
+    def wal_hashes():
+        return {p.name: digest(p) for p in (crash / "wal").glob("*.wal")}
+    before = wal_hashes()
+    check(before, "missing crash WAL")
+    offline(crash, "restore", image, reject="WAL ahead of checkpoint")
+    offline(crash, "restore", image, "--force", reject="WAL ahead of checkpoint")
+    check(before == wal_hashes() and not (crash / ".koris-restore-pending").exists(),
+          "refused rollback modified WAL or blocked startup")
+    damaged = root / "torn-copy"
+    shutil.copytree(crash, damaged)
+    segment = sorted((damaged / "wal").glob("*.wal"))[-1]
+    segment.write_bytes(b"\x01")
+    offline(damaged, "restore", image, "--force", reject="torn WAL tail")
+    check(segment.read_bytes() == b"\x01", "restore repaired a damaged target WAL")
+    with member(crash):
+        check(get(1) == latest and get(2) == latest, "rejected rollback lost acknowledged data")
 
     raw = root / "offline.redb"
     offline(src, "backup", "--out", raw)
