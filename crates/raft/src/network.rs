@@ -835,7 +835,7 @@ impl RaftPeer for RaftPeerService {
             .map_err(|e| PeerError::invalid_argument(format!("decode ConfirmLeader: {e}")))?;
         let resp = crate::types::ConfirmLeaderResponse {
             saved_term: progress.saved_vote_term(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            version: crate::version_gate::RAFT_FORMAT_VERSION.to_string(),
         };
         let data = bincode::serialize(&resp)
             .map_err(|e| PeerError::internal(format!("encode response: {e}")))?;

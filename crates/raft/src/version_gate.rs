@@ -15,6 +15,10 @@ use openraft::Raft;
 use crate::network::{ConfirmError, WriteForwarder};
 use crate::types::{NodeId, TypeConfig};
 
+/// Persisted Raft feature level inherited at the Koris version reset.
+/// Advance only when the log compatibility contract changes.
+pub const RAFT_FORMAT_VERSION: &str = "1.45.2";
+
 const PROBE: Duration = Duration::from_secs(3);
 
 /// A semver version, ordered by semver precedence (2.0.0, §11): a

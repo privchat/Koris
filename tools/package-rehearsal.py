@@ -44,11 +44,15 @@ def rehearse(out, recovery):
                 continue
             replace(path, rf'^({name} = \{{ .*?)git = "[^"]+", rev = "[a-f0-9]{{40}}"',
                     rf'\g<1>path = "{prefix}{name}"')
+    version = re.search(r'^version = "([^"]+)"', (out / "Cargo.toml").read_text(), re.M).group(1)
+    for module in ("koris-client", "koris-protocol"):
+        if f'version = "{version}"' not in (out / module / "Cargo.toml").read_text().splitlines():
+            raise ValueError(f"{module} must match Koris {version}")
     target = ROOT / "target/rehearsal"
     env = dict(os.environ, CARGO_TARGET_DIR=str(target))
     subprocess.run(["cargo", "package", "--workspace", "--allow-dirty"], cwd=out, env=env, check=True)
     for name in ("koris-raft", "koris"):
-        manifest = target / f"package/{name}-1.45.2/Cargo.toml"
+        manifest = target / f"package/{name}-{version}/Cargo.toml"
         text = manifest.read_text()
         if 'package = "koris-openraft"' not in text or re.search(r"^(git|path) = ", text[text.index("[dependencies."):], re.M):
             raise ValueError(f"unexpected registry dependencies in {manifest}")
@@ -56,7 +60,7 @@ def rehearse(out, recovery):
         subprocess.run(["cargo", "build", "--locked", "--release", "-p", "koris", "--bin",
                         "koris", "--bin", "korisctl", "--example", "deploy_probe"], cwd=out, env=env, check=True)
         subprocess.run([sys.executable, "-B", str(ROOT / "tools/release-recovery.py"),
-                        str(target / "release"), "1.45.2"], cwd=ROOT, check=True)
+                        str(target / "release"), version], cwd=ROOT, check=True)
 
 
 if __name__ == "__main__":

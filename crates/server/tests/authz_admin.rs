@@ -276,7 +276,7 @@ async fn maintenance_admin_calls_are_root_only() {
     let validate = |v: &str| pb::DowngradeRequest { action: 0, version: v.into() };
     denied("Downgrade", m.downgrade(as_user(validate("1.33"), t)).await);
     let ok = m.downgrade(as_user(validate("1.33"), &e.root)).await.expect("root validates").into_inner();
-    assert_eq!(ok.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(ok.version, koris_raft::version_gate::RAFT_FORMAT_VERSION);
     let err = m.downgrade(as_user(validate("1.22"), &e.root)).await.unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
     assert!(err.message().contains("below 1.23.0"), "{err:?}");

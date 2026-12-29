@@ -479,3 +479,19 @@ python3 tools/capacity.py build/k07 --peak-revisions-per-sec 250 \
 - Kotlin 15bf6b7 的 [Native 契约](https://github.com/privchat/koris-kotlin/actions/runs/52565924045)、[Linux Release 内存](https://github.com/privchat/koris-kotlin/actions/runs/52565923937)、[分配调用栈](https://github.com/privchat/koris-kotlin/actions/runs/52565924128)。
 
 本地 REL 候选使用更新后的锁。工作区 598 通过、2 默认忽略（子进程入口与单独通过的磁盘成本），独立 OpenRaft 192、msgtrans 工作区 241、协议 4、Rust SDK 9、容量和压力工具 9 通过。跨 SDK 维护与断连分别核对 1004、918 次写入，均无不确定写入或读失败。签名演练核验 22 份签名，三目标独立消费编译通过。九包联合验证通过。临时工作区采用 msgtrans 2.1.0 的 macOS ARM64 Release 周期、离线、三成员恢复耗时 827、728、795 ms，离线缺口 0，三项 Rust SDK 实连通过。尚未上传或在真实多主机、独占物理机 NVMe 上复验。
+
+### 0.1.0 版本边界
+
+Koris 自有 Rust 包（koris、koris-domain、koris-storage、koris-raft、koris-migrate、koris-protocol、koris-client）及 org.privchat:koris-kotlin 统一为 0.1.0。korisctl 随服务端发布。两个上游来源独立计版，msgtrans 2.1.0、koris-openraft 0.9.24。联合打包从工作区读取实际版本，协议和 Rust 客户端必须与工作区一致。
+
+CLI、启动摘要、备份生成版本和认证状态报告产品版本。ConfirmLeader 与原有 Downgrade 接口比较日志能力，使用独立 RAFT_FORMAT_VERSION（1.45.2）。这个编号保留对已有日志条目、成员门槛和降级目标的解释，不随产品版本重置。磁盘格式标识和二进制协议不改。产品版本改变仍按现有规则触发启动前安全备份。不得以产品版本号证明跨版本滚动升级安全。
+
+### OpenRaft 上游跟踪
+
+对照已校验 SHA-256 的上游 0.9.24 crate，仅比较 src 共 10 文件、+583/-9，包含选主与刷盘测试。第一组修改见 [PR 2163](https://github.com/databendlabs/openraft/pull/2163)，上游已明确不向 0.9 回移 0.10 的 I/O 管线。K-07B 单选民时间戳回收针对本地实现。0.10.2 已有 transfer_leader，需要按目标追赶、租约与故障测试复验。复制超时应先对照 0.10 流式传输复现慢盘问题，若仍存在再独立提案。替换前保留定制包和许可。
+
+#### 版本统一验收记录
+
+推送的 REL 基线通过 7 个工作流。[msgtrans abb941d](https://github.com/zoujiaqing/msgtrans/actions/runs/52577612113) 和[扫描](https://github.com/zoujiaqing/msgtrans/actions/runs/52577612202)、[Rust SDK d9a4699](https://github.com/privchat/koris-client/actions/runs/52577695532)、[Koris 7edeed5](https://github.com/privchat/koris/actions/runs/52577752611)、Kotlin c02e892 的 [Native](https://github.com/privchat/koris-kotlin/actions/runs/52577763325)、[内存](https://github.com/privchat/koris-kotlin/actions/runs/52577763288)及[分配栈](https://github.com/privchat/koris-kotlin/actions/runs/52577763332)。
+
+后续本地 0.1.0 验收通过。工作区 598 通过、2 默认忽略（子进程入口及单独通过的磁盘测试），OpenRaft 192，msgtrans 243，SDK 和协议 13。计划维护和断连分别核验 1157、1109 次写入，均无未知写入和读失败。九个包联合打包通过，Release 周期、离线、三成员恢复分别为 854、1750、1607 ms，离线缺口 0。Kotlin 四组本地产物 22 份签名验签和独立项目三目标消费编译通过。未上传。

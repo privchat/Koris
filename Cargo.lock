@@ -1598,7 +1598,7 @@ dependencies = [
 
 [[package]]
 name = "koris"
-version = "1.45.2"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1656,7 +1656,7 @@ dependencies = [
 
 [[package]]
 name = "koris-domain"
-version = "1.45.2"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -1668,7 +1668,7 @@ dependencies = [
 
 [[package]]
 name = "koris-migrate"
-version = "1.45.2"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "bbolt-rs",
@@ -1717,7 +1717,7 @@ dependencies = [
 
 [[package]]
 name = "koris-raft"
-version = "1.45.2"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1737,7 +1737,7 @@ dependencies = [
 
 [[package]]
 name = "koris-storage"
-version = "1.45.2"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "bincode",

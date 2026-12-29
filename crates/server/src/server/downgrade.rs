@@ -40,8 +40,8 @@ use koris_domain::Status;
 use crate::server::state::ServerState;
 use crate::server::version_gate::{parse_version, Version};
 
-/// This binary's fastetcd version.
-pub const THIS_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Log compatibility level used by the inherited downgrade API.
+pub const THIS_VERSION: &str = koris_raft::version_gate::RAFT_FORMAT_VERSION;
 
 /// The first version that decodes a `DowngradeTarget` entry: the oldest
 /// target ENABLE accepts, and every member must run it or later.
