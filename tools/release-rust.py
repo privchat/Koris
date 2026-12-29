@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -74,9 +75,16 @@ def main():
                     f"dirty prerequisite {sibling}")
         check_index(dep["name"], expected)
     cmd = ["cargo", "publish", "--locked", "--registry", "crates-io", "-p", name]
-    subprocess.run(cmd + ["--dry-run"], cwd=path, check=True)
-    archive = Path(metadata(path)["target_directory"]) / "package" / f"{name}-{version}.crate"
-    print(sha, archive.name, hashlib.sha256(archive.read_bytes()).hexdigest(), flush=True)
+    # A dry run can leave a pre-existing target/package/*.crate untouched.
+    # Only hash archives produced by this invocation, regardless of Cargo layout.
+    with tempfile.TemporaryDirectory(prefix="koris-dry-run-") as target:
+        subprocess.run(cmd + ["--dry-run", "--target-dir", target], cwd=path, check=True)
+        filename = f"{name}-{version}.crate"
+        hashes = {hashlib.sha256(file.read_bytes()).hexdigest()
+                  for file in (Path(target) / "package").rglob(filename) if file.is_file()}
+        require(len(hashes) == 1, f"missing or conflicting dry-run archives for {filename}")
+        clean()
+        print(sha, filename, hashes.pop(), flush=True)
     if options.publish_at:
         clean()
         subprocess.run(cmd, cwd=path, check=True)

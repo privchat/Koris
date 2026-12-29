@@ -543,3 +543,5 @@ CLI、启动摘要、备份生成版本和认证状态报告产品版本。Confi
 - 八包 SHA256SUMS 复核通过。msgtrans、koris-protocol 各自的 cargo publish --dry-run 均在上传前退出。KRP v1 旧程序 SHA-256 为 2491fe42a66e01096074c3136f32b939fa442f53bd7910db5a1ebc690917cd28。最终演练冷回退从 revision 2 读回并写至 3，耗时 476 ms，新版三节点恢复耗时 921 ms，仅代表本机。
 - 非计划强停 Leader 观测到 2 次请求失败，恢复 6.842 s。计划移交该轮无失败，恢复 1.382 s。维护流量两轮分别核验 1188 和 1234 笔，未知结果与读失败均为零，最大间隙分别 442 ms、3559 ms。不能承诺零中断。
 - Rust 1.88 联合工作区排除单独验收的 msgtrans，614 通过、0 失败、4 默认忽略。maintenance_routes 与 real_server 指向 Release 服务另跑通过，two_phase_commit_cost 以 Release 单跑通过，quick_repair_child 由父进程指定 --ignored 调起。Kotlin macOS ARM64 7 项通过，跨 SDK 契约、轮换、错误 SAN、滚动故障、维护流量与无多数派停机通过。
+
+单包预演在全新的临时 target 目录运行。只采信本次产生的同名 .crate，多个副本须具有相同 SHA-256，缺失或冲突直接失败。先前从共享 target/package 根目录取得的单包摘要作废，联合演练的 SHA256SUMS 独立核对。
