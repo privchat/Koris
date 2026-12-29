@@ -271,3 +271,74 @@ async fn an_upgrade_backup_that_would_cross_the_high_water_mark_is_skipped() {
     assert!(made.as_ref().is_some_and(|p| p.exists()), "the backup was not written with room");
     assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 2);
 }
+
+#[tokio::test]
+async fn backup_never_clobbers_source_or_previous_image() {
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    let rev = seed(path, 3).await;
+    let out = path.join("existing.redb");
+    std::fs::write(&out, b"previous").unwrap();
+    for target in [&out, &admin::data_file(path)] {
+        assert!(admin::cmd_backup(path, 1, target).await.is_err());
+    }
+    assert_eq!(std::fs::read(out).unwrap(), b"previous");
+    assert_eq!(revision(path).await, rev);
+}
+
+#[tokio::test]
+async fn rollback_permission_cannot_replace_an_open_store() {
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    let rev = seed(path, 3).await;
+    let backup = path.join("good.redb");
+    admin::cmd_backup(path, 1, &backup).await.unwrap();
+    let held = RedbEngine::open(admin::data_file(path)).unwrap();
+    let wal = path.join("wal");
+    std::fs::create_dir_all(&wal).unwrap();
+    std::fs::write(wal.join("marker"), b"keep").unwrap();
+    for force in [false, true] {
+        let error = admin::cmd_restore(path, &backup, force).await.unwrap_err();
+        assert!(error.to_string().contains("exclusively"), "{error}");
+        assert_eq!(std::fs::read(wal.join("marker")).unwrap(), b"keep");
+    }
+    drop(held);
+    assert_eq!(revision(path).await, rev);
+}
+
+#[tokio::test]
+async fn restore_refuses_empty_images_and_orphan_wal() {
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    seed(path, 3).await;
+    let backup = path.join("offline.redb");
+    let dst = path.join("destination");
+    std::fs::write(&backup, []).unwrap();
+    assert!(admin::cmd_restore(&dst, &backup, false).await.is_err());
+    assert_eq!(backup.metadata().unwrap().len(), 0);
+    std::fs::remove_file(&backup).unwrap();
+    admin::cmd_backup(path, 1, &backup).await.unwrap();
+    let original = std::fs::read(&backup).unwrap();
+    std::fs::create_dir_all(dst.join("wal")).unwrap();
+    assert!(admin::cmd_restore(&dst, &backup, true).await.is_err());
+    assert!(!admin::data_file(&dst).exists());
+    assert!(dst.join("wal").is_dir());
+    assert_eq!(std::fs::read(&backup).unwrap(), original);
+}
+
+#[test]
+fn interrupted_restore_cannot_boot_or_mutate_the_directory() {
+    let dir = tempdir().unwrap();
+    let marker = dir.path().join(admin::RESTORE_PENDING);
+    std::fs::write(&marker, []).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_koris"))
+        .arg("--data-dir")
+        .arg(dir.path())
+        .arg("fsck")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("interrupted restore"));
+    assert!(marker.exists());
+    assert!(!admin::data_file(dir.path()).exists());
+}

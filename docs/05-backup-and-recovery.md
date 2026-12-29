@@ -1,5 +1,7 @@
 # Backups and recovering from a corrupt data file
 
+> Koris 当前命令、离线恢复限制与验收步骤见 [灾备手册](deployment/recovery.md)。本页历史版本中的旧命令不能作为 Koris 的操作入口。
+
 fastetcd's durability is only as good as the device under it. A drive,
 or a virtual block device, that acknowledges an fsync and then loses the
 write can leave the redb data file unopenable after a power cut:

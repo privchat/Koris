@@ -10,6 +10,7 @@ use std::net::SocketAddr;
 
 #[derive(Parser)]
 #[command(
+    name = env!("CARGO_BIN_NAME"),
     version,
     about = "Inspect a Koris node over msgtrans. Set KORIS_TOKEN for authenticated requests."
 )]

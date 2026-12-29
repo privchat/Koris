@@ -856,6 +856,10 @@ async fn main() -> anyhow::Result<()> {
     // Each phase of a start logs how long it took (#165).
     let mut startup = koris::server::startup::Startup::new();
     let args = Args::parse();
+    anyhow::ensure!(
+        !args.data_dir.join(koris::server::admin::RESTORE_PENDING).try_exists()?,
+        "interrupted restore: preserve this directory and restore into a fresh one"
+    );
     let (page_budget, value, wal) = args.cache_targets(koris::server::ram_cache::usable_memory_bytes());
     let derived_compaction = args.retention()?;
 

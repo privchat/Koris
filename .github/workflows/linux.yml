@@ -64,8 +64,13 @@ jobs:
           java-version: '17'
       - name: Build Release server and test-only sync delay
         run: |
-          cargo build --locked --release -p koris --bin koris --example deploy_probe
+          cargo build --locked --release -p koris --bin koris --bin korisctl --example deploy_probe
           cc -Wall -Werror -O2 -shared -fPIC tools/peer-sync-delay.c -o "$RUNNER_TEMP/peer-sync-delay.so"
+      - name: Verify Release binaries and recovery boundaries
+        timeout-minutes: 5
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          python3 -Bu tools/release-recovery.py target/release "$version"
       - name: Verify readiness withdrawal and draining an in-flight write
         timeout-minutes: 3
         run: |

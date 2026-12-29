@@ -445,3 +445,11 @@ python3 tools/capacity.py build/k07 --peak-revisions-per-sec 250 \
 - maintenance_routes 在同机四组并发冷启动中，原判断第一次运行 120 次有 3 次首次写入返回 Unavailable。第二轮 120 次有 2 次，Raft 明确返回 ForwardToLeader 且无可转发目标。失败均发生在发出 SIGTERM 前。单成员 status 的 Leader 观察与后续提案之间可能发生选举变化。仅对该成员再查一次同任期与日志应用进度仍有 1/120 失败，未保留此 SDK 改动。
 - 冷启动测试的前置条件调整为三个投票成员均已有非零 revision 与应用进度，跨一个默认心跳周期两次报告同一 Leader 和任期，且该 Leader 在成员集中。等待受 20 秒预算约束。之后仍使用原始 Routes 发现，写入只发一次。各阶段附带失败上下文。四组并发各 60 次，240 次全部通过。该约束仅用于建立健康的测试起点，生产发现不强制全员在线。发现后仍可能失去 Leader，14 仍按结果未知处理。
 - 远端基线 c2f1ee2 / d5300f2 的 4 个工作流全部成功，链接见 TODO。后续本地预检及测试改动另验，工作区 593 通过、2 默认忽略，磁盘成本测试单独 Release 通过。OpenRaft 192、协议 4、Rust SDK 含文档 9、跨 SDK 7、容量与压力工具 9 通过。Native 测试、TLS 滚动换证和错误 SAN 复验通过。计划停机演练 verified=741、readFailed=2、unknown=0，异常断连 verified=885、unknown=4、found=1，最大成功间隔分别 1176、3881 ms。无多数派停止用时 4.178 秒。故障注入有可观测业务中断，不承诺无损切换。
+
+### 备份恢复、灾备演练及版本验收
+
+- [恢复规程](docs/deployment/recovery.md)。离线 backup 先写同目录临时文件并同步，以不覆盖方式发布。已有文件、源文件自身和被占用的源均应拒绝。现有脚本每次须使用新路径。原始镜像在临时副本中打开校验，周期镜像在暂存目录完成校验和重建。升级备份的同名 WAL 一并暂存。
+- restore 遇到被占用、不可读、空目标库或缺少数据文件但残留 WAL/快照时拒绝。--force 仅放开当前库 revision 更高的限制，不可用于绕过独占检查。原库与 Raft 状态按同一唯一后缀保留。安装跨多个文件，无法整体原子替换，写入 .koris-restore-pending 后才开始切换，中断标记未清除时 CLI 拒绝继续操作。必须先停服务并隔离目录，标记不替代运维互斥。自动损坏恢复沿用原有单投票者保护。
+- tools/release-recovery.py 校验服务端、CLI 名称和版本，记录两个产物的 SHA-256。korisctl --version 原先误用包名 koris，现按二进制名称返回。错误版本 0.0.0 验证失败符合预期。单节点在线周期备份取 revision 2，再确认一笔写至 3 后强杀。拒绝锁定目标、较旧镜像覆盖和截断镜像。周期恢复至 2，离线 WAL 补放恢复至 3，分别执行 fsck、读写和重启复验。三节点 mTLS 同机隔离演练先停写追平，全部停机后逐成员备份和恢复，保留集群与成员身份，从 2 完成新写并收敛到 3。
+- 1.45.2 本地 Release 实测（周期、离线、三节点，毫秒）为 macOS ARM64 816 / 627 / 1323，Linux ARM64 虚拟机 321 / 263 / 578。小数据单次结果仅验证路径，不能当作生产 RTO 或跨机实测。该轮未发布版本。
+- 已推基线 [Rust SDK 0af0b0d](https://github.com/privchat/koris-client/actions/runs/52458709741)、[Koris 8adf125](https://github.com/privchat/koris/actions/runs/52458724192)、Kotlin a5b587b 的 [Native](https://github.com/privchat/koris-kotlin/actions/runs/52458732378)、[K-07](https://github.com/privchat/koris-kotlin/actions/runs/52458732455)、[K-07B](https://github.com/privchat/koris-kotlin/actions/runs/52458732278) 全部成功。后续恢复改动本地工作区 597 通过、2 默认忽略，Release 磁盘成本另跑通过，OpenRaft 192、协议 4、Rust SDK 9、跨 SDK 7、容量与诊断 9 通过。Native、TLS 轮换与维护场景通过，计划与异常退出分别读回 1280 和 1251 笔，最大间隔 305 和 3358 ms。

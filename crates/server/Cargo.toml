@@ -12,7 +12,7 @@ description = "Koris: msgtrans frontend, OpenRaft and MVCC storage."
 [features]
 default = ["server", "client"]
 client = ["dep:koris-client", "dep:tokio", "dep:clap", "dep:anyhow", "dep:base64"]
-server = ["dep:msgtrans", "dep:async-trait", "dep:tower", "dep:tokio", "dep:tokio-stream", "dep:futures", "dep:clap", "dep:anyhow", "dep:thiserror", "dep:tracing", "dep:tracing-subscriber", "dep:openraft", "dep:koris-domain", "dep:koris-storage", "dep:koris-raft", "dep:sha2", "dep:bcrypt", "dep:bincode", "dep:argon2", "dep:rand", "dep:rustls", "dep:rustls-pemfile", "dep:x509-parser", "dep:prometheus-client", "dep:hyper", "dep:hyper-util", "dep:axum", "dep:base64"]
+server = ["dep:tempfile", "dep:msgtrans", "dep:async-trait", "dep:tower", "dep:tokio", "dep:tokio-stream", "dep:futures", "dep:clap", "dep:anyhow", "dep:thiserror", "dep:tracing", "dep:tracing-subscriber", "dep:openraft", "dep:koris-domain", "dep:koris-storage", "dep:koris-raft", "dep:sha2", "dep:bcrypt", "dep:bincode", "dep:argon2", "dep:rand", "dep:rustls", "dep:rustls-pemfile", "dep:x509-parser", "dep:prometheus-client", "dep:hyper", "dep:hyper-util", "dep:axum", "dep:base64"]
 
 [[bin]]
 required-features = ["server"]
@@ -20,6 +20,7 @@ name = "koris"
 path = "src/main.rs"
 
 [dependencies]
+tempfile = { version = "3.13", optional = true }
 koris-protocol = { git = "https://github.com/privchat/koris-protocol.git", rev = "e5677ed1080e120d5edaf899ddace8f2df065f60" }
 koris-client = { git = "https://github.com/privchat/koris-client.git", rev = "0af0b0df76343ef9eb94f8d32af5a5e46f5243fc", optional = true }
 msgtrans = { workspace = true, optional = true }

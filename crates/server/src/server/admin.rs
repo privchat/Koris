@@ -399,7 +399,13 @@ pub async fn cmd_backup(data_dir: &Path, node_id: NodeId, out: &Path) -> anyhow:
             );
         }
     }
-    let bytes = std::fs::copy(&src, out)?;
+    // Never truncate a prior backup, a symlink target or the source itself.
+    let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    let bytes = std::io::copy(&mut std::fs::File::open(&src)?, &mut tmp)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(out)?;
+    sync_install_dir(parent)?;
     drop(engine);
     println!(
         "backup: copied {} ({} bytes) -> {}",
@@ -467,6 +473,17 @@ pub async fn cmd_defrag(data_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn sync_install_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Do not boot from a mixture of two histories after an interrupted install.
+pub const RESTORE_PENDING: &str = ".koris-restore-pending";
+
 /// `koris restore <backup> [--force]`.
 pub async fn cmd_restore(data_dir: &Path, backup: &Path, force: bool) -> anyhow::Result<()> {
     if !backup.exists() {
@@ -475,34 +492,46 @@ pub async fn cmd_restore(data_dir: &Path, backup: &Path, force: bool) -> anyhow:
     // A backup file — periodic from `--backup-dir` (fastetcd#37), or a
     // live one from `Maintenance.Snapshot` (#61) — or a raw copy of the
     // data file from `koris backup`.
+    anyhow::ensure!(backup.is_file() && backup.metadata()?.len() > 0, "empty or invalid backup");
     let periodic = crate::server::backup::is_backup_file(backup);
-    let backup_rev = if periodic {
-        crate::server::backup::verify(backup)
-            .map_err(|e| anyhow::anyhow!("{} is not a usable backup: {e}", backup.display()))?
-            .revision
-    } else {
-        revision_of(backup).await.map_err(|e| {
-            anyhow::anyhow!(
-                "{} is neither a fastetcd backup nor a fastetcd data file ({e}). A \
-                 `fastetcd-ctl snapshot-save` / `etcdctl snapshot save` file from fastetcd \
-                 1.14.1 or earlier holds a raft snapshot, which cannot be restored: take a \
-                 new one with a later fastetcd (fastetcd#61). An upstream etcd snapshot \
-                 (BoltDB) is imported with `koris-migrate` instead.",
-                backup.display()
-            )
-        })?
-    };
-
     let dst = data_file(data_dir);
-    if dst.exists() {
-        // A corrupt current file cannot be read; it is kept, not compared.
-        let cur_rev = match revision_of(&dst).await {
-            Ok(rev) => rev,
-            Err(e) => {
-                println!("restore: the current data file is unreadable ({e}); keeping it aside");
-                0
-            }
-        };
+    std::fs::create_dir_all(data_dir)?;
+    if dst.try_exists()? {
+        anyhow::ensure!(dst.canonicalize()? != backup.canonicalize()?, "backup is the target data file");
+    }
+    let staged = tempfile::tempdir_in(data_dir)?;
+    let image = data_file(staged.path());
+    let wal = backup_wal(backup);
+    let sidecar = !periodic && wal.is_dir();
+    let backup_rev = if periodic {
+        crate::server::backup::restore_to(backup, &image).await?.revision
+    } else {
+        // Opening redb can perform recovery. Never open the operator's only copy.
+        let mut file = std::fs::File::create(&image)?;
+        std::io::copy(&mut std::fs::File::open(backup)?, &mut file)?;
+        file.sync_all()?;
+        drop(file);
+        let rev = revision_of(&image).await.map_err(|e| anyhow::anyhow!(
+            "invalid Koris backup ({e}). Legacy Raft snapshots (fastetcd#61) cannot be restored. \
+             Import upstream BoltDB snapshots with koris-migrate."
+        ))?;
+        if sidecar {
+            copy_dir(&wal, &wal_dir(staged.path()))?;
+        }
+        rev
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::File::open(&image)?.sync_all()?;
+    let tag = format!("replaced-{}-{}", unix_secs(), staged.path().file_name().unwrap().to_string_lossy());
+    // An open failure may mean a live node. --force only authorizes revision rollback.
+    let _guard = if dst.try_exists()? {
+        anyhow::ensure!(dst.is_file() && dst.metadata()?.len() > 0, "unreadable target; restore into a fresh directory");
+        let engine: Arc<dyn KvStore> = Arc::new(open_or_hint(&dst)?);
+        let cur_rev = MvccStore::open(engine.clone()).await?.current_revision().await;
         if cur_rev > backup_rev && !force {
             anyhow::bail!(
                 "refusing to restore: current data dir is at revision {cur_rev}, newer than \
@@ -511,41 +540,31 @@ pub async fn cmd_restore(data_dir: &Path, backup: &Path, force: bool) -> anyhow:
             );
         }
         // Keep the pre-restore file so restore itself is reversible.
-        let saved = data_dir.join(format!("{DATA_FILE}.replaced-{}", unix_secs()));
+        let saved = data_dir.join(format!("{DATA_FILE}.{tag}"));
         std::fs::copy(&dst, &saved)?;
+        std::fs::File::open(&saved)?.sync_all()?;
         println!("restore: saved current data as {}", saved.display());
+        Some(engine)
     } else {
-        std::fs::create_dir_all(data_dir)?;
-    }
-    // The raft WAL and snapshots belong to the data being replaced: a
-    // log purged past the backup could not be replayed onto it. The
-    // next start builds a new WAL from the backup's log state (#85).
-    crate::server::recovery::move_raft_state_aside(data_dir, &format!("replaced-{}", unix_secs()))?;
-    if periodic {
-        crate::server::backup::restore_to(backup, &dst).await?;
-        println!(
-            "restore: {} (rev {}) -> {}",
-            backup.display(),
-            backup_rev,
-            dst.display()
-        );
-        return Ok(());
-    }
-    let bytes = std::fs::copy(backup, &dst)?;
-    println!(
-        "restore: {} (rev {}) -> {} ({} bytes)",
-        backup.display(),
-        backup_rev,
-        dst.display(),
-        bytes
-    );
-    // An upgrade safety backup's WAL (#231): put back with it, so the
-    // next start replays the writes it held beyond the data file.
-    let wal = backup_wal(backup);
-    if wal.is_dir() {
-        copy_dir(&wal, &wal_dir(data_dir))?;
+        anyhow::ensure!(!wal_dir(data_dir).try_exists()? && !data_dir.join("snapshots").try_exists()?,
+            "orphan Raft state; restore into a fresh directory");
+        None
+    };
+    // Installing the database and a possible WAL is not a single rename.
+    // On any interruption preserve the marker and require a fresh destination.
+    let pending = data_dir.join(RESTORE_PENDING);
+    std::fs::File::create_new(&pending)?.sync_all()?;
+    sync_install_dir(data_dir)?;
+    crate::server::recovery::move_raft_state_aside(data_dir, &tag)?;
+    std::fs::rename(&image, &dst)?;
+    if sidecar {
+        std::fs::rename(wal_dir(staged.path()), wal_dir(data_dir))?;
         println!("restore: {} -> {}", wal.display(), wal_dir(data_dir).display());
     }
+    sync_install_dir(data_dir)?;
+    std::fs::remove_file(pending)?;
+    sync_install_dir(data_dir)?;
+    println!("restore: {} (rev {}) -> {}", backup.display(), backup_rev, dst.display());
     Ok(())
 }
 

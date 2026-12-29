@@ -131,3 +131,5 @@ For a router that probes members automatically, use e.g. `--handoff-on-term --wi
 Choose the withdrawal interval from measured probe and propagation delays (0–30000 ms, default 0). It includes notification time. Add this interval to the shutdown allowance above, with room for session close and durable flush. Check the drain, handoff and durability logs before proceeding. The [deployment test and shared-host trace guide](docs/benchmarks/rp17.md) explains how to verify this locally.
 
 See the [production rollout and capacity preflight](docs/deployment/production.md) for per-member limits and rollback checks.
+
+See [backup, recovery and release acceptance](docs/deployment/recovery.md) before restoring a member or validating a candidate.
