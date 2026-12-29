@@ -34,10 +34,7 @@ pub fn spawn(state: Arc<ServerState>) -> tokio::task::JoinHandle<()> {
     spawn_with_tick(state, DEFAULT_TICK)
 }
 
-pub fn spawn_with_tick(
-    state: Arc<ServerState>,
-    interval: Duration,
-) -> tokio::task::JoinHandle<()> {
+pub fn spawn_with_tick(state: Arc<ServerState>, interval: Duration) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -52,7 +49,7 @@ pub fn spawn_with_tick(
 }
 
 async fn sweep_once(state: &ServerState) -> anyhow::Result<()> {
-    let metrics = state.raft.metrics().borrow().clone();
+    let metrics = state.raft.metrics().borrow_watched().clone();
     if metrics.current_leader != Some(state.member_id) {
         return Ok(());
     }
@@ -93,3 +90,5 @@ async fn sweep_once(state: &ServerState) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+use openraft::async_runtime::WatchReceiver as _;

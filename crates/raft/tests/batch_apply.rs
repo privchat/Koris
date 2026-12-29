@@ -4,7 +4,6 @@
 //! of a batch that was partly on disk skips exactly the part that was;
 //! and the proposer turns concurrent proposals into few log entries.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +13,7 @@ use openraft::{Config, Entry, EntryPayload, LogId, Raft, RaftMetrics};
 use tempfile::tempdir;
 
 use koris_raft::kv_log_store::KvLogStore;
-use koris_raft::types::{FastetcdLogEntry, FastetcdLogResponse, NodeId, TypeConfig};
+use koris_raft::types::{FastetcdLogEntry, FastetcdLogResponse, TypeConfig};
 use koris_raft::{empty_peers, FastetcdStateMachine, Proposer, WriteForwarder};
 use koris_storage::mvcc::{Mutation, MvccStore};
 use koris_storage::redb_engine::RedbEngine;
@@ -51,71 +50,12 @@ impl KvStore for SlowSync {
 
 /// Minimal in-process "network" that errors on any peer message. A
 /// single-node cluster never sends peer messages once it's elected.
-#[derive(Clone)]
-struct NopNetwork;
-
-impl openraft::network::RaftNetworkFactory<TypeConfig> for NopNetwork {
-    type Network = NopNet;
-    async fn new_client(&mut self, _target: NodeId, _node: &openraft::BasicNode) -> Self::Network {
-        NopNet
-    }
-}
-
-struct NopNet;
-
-impl openraft::network::RaftNetwork<TypeConfig> for NopNet {
-    async fn append_entries(
-        &mut self,
-        _rpc: openraft::raft::AppendEntriesRequest<TypeConfig>,
-        _option: openraft::network::RPCOption,
-    ) -> Result<
-        openraft::raft::AppendEntriesResponse<NodeId>,
-        openraft::error::RPCError<NodeId, openraft::BasicNode, openraft::error::RaftError<NodeId>>,
-    > {
-        Err(openraft::error::RPCError::Network(
-            openraft::error::NetworkError::new(&std::io::Error::other(
-                "no network in single-node test",
-            )),
-        ))
-    }
-
-    async fn install_snapshot(
-        &mut self,
-        _rpc: openraft::raft::InstallSnapshotRequest<TypeConfig>,
-        _option: openraft::network::RPCOption,
-    ) -> Result<
-        openraft::raft::InstallSnapshotResponse<NodeId>,
-        openraft::error::RPCError<
-            NodeId,
-            openraft::BasicNode,
-            openraft::error::RaftError<NodeId, openraft::error::InstallSnapshotError>,
-        >,
-    > {
-        Err(openraft::error::RPCError::Network(
-            openraft::error::NetworkError::new(&std::io::Error::other(
-                "no network in single-node test",
-            )),
-        ))
-    }
-
-    async fn vote(
-        &mut self,
-        _rpc: openraft::raft::VoteRequest<NodeId>,
-        _option: openraft::network::RPCOption,
-    ) -> Result<
-        openraft::raft::VoteResponse<NodeId>,
-        openraft::error::RPCError<NodeId, openraft::BasicNode, openraft::error::RaftError<NodeId>>,
-    > {
-        Err(openraft::error::RPCError::Network(
-            openraft::error::NetworkError::new(&std::io::Error::other(
-                "no network in single-node test",
-            )),
-        ))
-    }
-}
+use koris_raft::network::OfflinePeers as NopNetwork;
 
 fn put(key: &str) -> FastetcdLogEntry {
-    FastetcdLogEntry::Apply { mutations: vec![put_mutation(key)] }
+    FastetcdLogEntry::Apply {
+        mutations: vec![put_mutation(key)],
+    }
 }
 
 fn put_mutation(key: &str) -> Mutation {
@@ -129,9 +69,18 @@ fn put_mutation(key: &str) -> Mutation {
     }
 }
 
-fn entry(index: u64, data: FastetcdLogEntry) -> Entry<TypeConfig> {
+fn entry(
+    index: u64,
+    data: FastetcdLogEntry,
+) -> openraft::alias::EntryOf<koris_raft::types::TypeConfig> {
     Entry {
-        log_id: LogId { leader_id: Default::default(), index },
+        log_id: LogId {
+            leader_id: openraft::impls::leader_id_adv::LeaderId {
+                term: 0,
+                node_id: 0,
+            },
+            index,
+        },
         payload: EntryPayload::Normal(data),
     }
 }
@@ -144,7 +93,10 @@ fn progress(index: u64, done: u64) -> Vec<u8> {
 }
 
 async fn mod_revision(mvcc: &MvccStore, key: &str) -> i64 {
-    let r = mvcc.range(key.as_bytes(), b"", 0, 0, false, false).await.unwrap();
+    let r = mvcc
+        .range(key.as_bytes(), b"", 0, 0, false, false)
+        .await
+        .unwrap();
     assert_eq!(r.kvs.len(), 1, "{key} missing");
     r.kvs[0].mod_revision
 }
@@ -160,19 +112,27 @@ async fn a_batch_applies_each_proposal_at_its_own_revision() {
     let applied = sm.applied_index();
 
     let out = sm
-        .apply(vec![entry(1, FastetcdLogEntry::Batch(vec![put("a"), put("b"), put("c")]))])
+        .apply_entries(vec![entry(
+            1,
+            FastetcdLogEntry::Batch(vec![put("a"), put("b"), put("c")]),
+        )])
         .await
         .unwrap();
-    let FastetcdLogResponse::Batch(rs) = &out[0] else { panic!("{out:?}") };
+    let FastetcdLogResponse::Batch(rs) = &out[0] else {
+        panic!("{out:?}")
+    };
     let revs: Vec<i64> = rs.iter().map(|r| r.header_revision()).collect();
     assert_eq!(revs, vec![1, 2, 3]);
     assert_eq!(*applied.borrow(), 2, "applied index 1 (+1)");
     assert_eq!(mod_revision(&mvcc, "c").await, 3);
-    assert_eq!(mvcc.read_batch_progress().await.unwrap(), Some(progress(1, 3)));
+    assert_eq!(
+        mvcc.read_batch_progress().await.unwrap(),
+        Some(progress(1, 3))
+    );
 
     // A nested batch is refused, never applied.
     let nested = FastetcdLogEntry::Batch(vec![FastetcdLogEntry::Batch(vec![put("x")])]);
-    assert!(sm.apply(vec![entry(2, nested)]).await.is_err());
+    assert!(sm.apply_entries(vec![entry(2, nested)]).await.is_err());
 }
 
 #[tokio::test]
@@ -194,10 +154,15 @@ async fn a_replayed_batch_skips_what_reached_disk() {
         .await
         .unwrap();
     let out = sm
-        .apply(vec![entry(1, FastetcdLogEntry::Batch(vec![put("a"), put("b"), put("c")]))])
+        .apply_entries(vec![entry(
+            1,
+            FastetcdLogEntry::Batch(vec![put("a"), put("b"), put("c")]),
+        )])
         .await
         .unwrap();
-    let FastetcdLogResponse::Batch(rs) = &out[0] else { panic!("{out:?}") };
+    let FastetcdLogResponse::Batch(rs) = &out[0] else {
+        panic!("{out:?}")
+    };
     assert!(matches!(rs[0], FastetcdLogResponse::Noop { .. }), "{rs:?}");
     assert!(matches!(rs[1], FastetcdLogResponse::Noop { .. }), "{rs:?}");
     assert_eq!(rs[2].header_revision(), 3);
@@ -208,23 +173,26 @@ async fn a_replayed_batch_skips_what_reached_disk() {
     assert_eq!(mvcc.current_revision().await, 3);
 }
 
-async fn wait_for_leader(raft: &Raft<TypeConfig>) {
-    let mut rx: tokio::sync::watch::Receiver<RaftMetrics<NodeId, openraft::BasicNode>> =
-        raft.metrics();
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        rx.wait_for(|m| matches!(m.state, openraft::ServerState::Leader)),
-    )
+async fn wait_for_leader(raft: &koris_raft::KorisRaft) {
+    let mut rx: openraft::alias::WatchReceiverOf<
+        TypeConfig,
+        RaftMetrics<koris_raft::types::TypeConfig>,
+    > = raft.metrics();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !matches!(rx.borrow_watched().state, openraft::ServerState::Leader) {
+            rx.changed().await.unwrap();
+        }
+    })
     .await
-    .expect("leader within 10s")
-    .unwrap();
+    .expect("leader within 10s");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_proposer_batches_concurrent_proposals() {
     let dir = tempdir().unwrap();
-    let engine: Arc<dyn KvStore> =
-        Arc::new(SlowSync(RedbEngine::open(dir.path().join("db.redb")).unwrap()));
+    let engine: Arc<dyn KvStore> = Arc::new(SlowSync(
+        RedbEngine::open(dir.path().join("db.redb")).unwrap(),
+    ));
     let mvcc = MvccStore::open(engine.clone()).await.unwrap();
     let sm = FastetcdStateMachine::open(mvcc.clone(), dir.path().join("snapshots"))
         .await
@@ -242,12 +210,17 @@ async fn the_proposer_batches_concurrent_proposals() {
         .validate()
         .unwrap(),
     );
-    let raft = Raft::<TypeConfig>::new(1, config, NopNetwork, log, sm.clone())
+    let raft = Raft::<TypeConfig, _>::new(1, config, NopNetwork, log, sm.clone())
         .await
         .unwrap();
-    raft.initialize(BTreeSet::from([1])).await.unwrap();
+    raft.initialize(std::collections::BTreeMap::from([(
+        1u64,
+        openraft::BasicNode::default(),
+    )]))
+    .await
+    .unwrap();
     wait_for_leader(&raft).await;
-    let before = raft.metrics().borrow().last_log_index.unwrap();
+    let before = raft.metrics().borrow_watched().last_log_index.unwrap();
 
     let proposer = Proposer::spawn(raft.clone(), progress, WriteForwarder::new(empty_peers()));
     let tasks: Vec<_> = (0..40)
@@ -259,23 +232,31 @@ async fn the_proposer_batches_concurrent_proposals() {
     let mut revs = Vec::new();
     for t in tasks {
         let r = t.await.unwrap().expect("proposal applied");
-        let FastetcdLogResponse::Apply { revision, .. } = r else { panic!("{r:?}") };
+        let FastetcdLogResponse::Apply { revision, .. } = r else {
+            panic!("{r:?}")
+        };
         revs.push(revision);
     }
     revs.sort();
-    assert_eq!(revs, (1..=40).collect::<Vec<i64>>(), "each proposal its own revision");
+    assert_eq!(
+        revs,
+        (1..=40).collect::<Vec<i64>>(),
+        "each proposal its own revision"
+    );
     for i in 0..40 {
         mod_revision(&mvcc, &format!("k{i:02}")).await;
     }
 
-    let entries = raft.metrics().borrow().last_log_index.unwrap() - before;
+    let entries = raft.metrics().borrow_watched().last_log_index.unwrap() - before;
     let s = proposer.stats();
     let (batches, batched, single) = (
         s.batches.load(std::sync::atomic::Ordering::Relaxed),
         s.batched.load(std::sync::atomic::Ordering::Relaxed),
         s.single.load(std::sync::atomic::Ordering::Relaxed),
     );
-    eprintln!("40 proposals → {entries} log entries ({batches} batches of {batched}, {single} alone)");
+    eprintln!(
+        "40 proposals → {entries} log entries ({batches} batches of {batched}, {single} alone)"
+    );
     assert_eq!(batched + single, 40);
     assert!(batches >= 1);
     assert!(entries <= 10, "40 proposals took {entries} log entries");
@@ -292,22 +273,42 @@ async fn a_batch_marks_the_store_and_the_mark_lasts() {
     {
         let engine = Arc::new(RedbEngine::open(&path).unwrap());
         let mvcc = MvccStore::open(engine).await.unwrap();
-        let mut sm = FastetcdStateMachine::open(mvcc.clone(), dir.path().join("snapshots")).await.unwrap();
-        sm.apply(vec![entry(1, put("plain"))]).await.unwrap();
+        let mut sm = FastetcdStateMachine::open(mvcc.clone(), dir.path().join("snapshots"))
+            .await
+            .unwrap();
+        sm.apply_entries(vec![entry(1, put("plain"))])
+            .await
+            .unwrap();
         assert!(!mvcc.has_batched(), "a plain entry marks nothing");
-        sm.apply(vec![entry(2, FastetcdLogEntry::Batch(vec![put("a"), put("b")]))]).await.unwrap();
+        sm.apply_entries(vec![entry(
+            2,
+            FastetcdLogEntry::Batch(vec![put("a"), put("b")]),
+        )])
+        .await
+        .unwrap();
         assert!(mvcc.has_batched());
         // A learner caught up by this member's snapshot is marked too.
-        let snap = sm.get_snapshot_builder().await.build_snapshot().await.unwrap();
+        let snap = sm
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .unwrap();
         let other = tempdir().unwrap();
         let o_engine = Arc::new(RedbEngine::open(other.path().join("db.redb")).unwrap());
         let o_mvcc = MvccStore::open(o_engine).await.unwrap();
-        let mut o_sm = FastetcdStateMachine::open(o_mvcc.clone(), other.path().join("snapshots")).await.unwrap();
+        let mut o_sm = FastetcdStateMachine::open(o_mvcc.clone(), other.path().join("snapshots"))
+            .await
+            .unwrap();
         assert!(!o_mvcc.has_batched());
-        o_sm.install_snapshot(&snap.meta, snap.snapshot).await.unwrap();
+        o_sm.install_snapshot(&snap.meta, snap.snapshot)
+            .await
+            .unwrap();
         assert!(o_mvcc.has_batched(), "the mark travels with a snapshot");
     }
     let engine = Arc::new(RedbEngine::open(&path).unwrap());
     let mvcc = MvccStore::open(engine).await.unwrap();
     assert!(mvcc.has_batched(), "the mark survives a reopen");
 }
+
+use openraft::async_runtime::WatchReceiver as _;

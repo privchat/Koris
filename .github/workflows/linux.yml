@@ -39,8 +39,12 @@ jobs:
           cargo tree --locked -p koris-raft -e normal,build --prefix none > /tmp/peer-tree
           grep -q '^msgtrans ' /tmp/peer-tree
           if grep -E '^(koris-proto|prost(-build|-types)?|tonic(-build)?|protobuf) ' /tmp/peer-tree; then exit 1; fi
-      - name: Guard single-member flush bookkeeping in the vendored patch
-        run: cargo test --manifest-path vendor/openraft/Cargo.toml --locked --lib leader_flush_tests
+      - name: Require official OpenRaft
+        run: |
+          test ! -e vendor/openraft
+          if grep -q 'koris-openraft' Cargo.lock; then exit 1; fi
+          cargo tree --locked -p koris-raft --prefix none > /tmp/raft-tree
+          grep -q '^openraft v0.10.2 ' /tmp/raft-tree || grep -qx 'openraft v0.10.2' /tmp/raft-tree
       - name: Run workspace including DR-02 restore crash boundaries
         run: cargo test --locked --workspace --no-fail-fast
 

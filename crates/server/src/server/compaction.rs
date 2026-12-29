@@ -69,7 +69,7 @@ pub async fn compact_to_retention(
     retention: i64,
     why: &'static str,
 ) -> anyhow::Result<Option<i64>> {
-    if state.raft.metrics().borrow().current_leader != Some(state.member_id) {
+    if state.raft.metrics().borrow_watched().current_leader != Some(state.member_id) {
         return Ok(None); // followers don't propose
     }
     let current = state.sm.mvcc().current_revision().await;
@@ -112,3 +112,5 @@ pub async fn compact_to_retention(
         }
     }
 }
+
+use openraft::async_runtime::WatchReceiver as _;

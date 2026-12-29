@@ -23,9 +23,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use koris_domain::Status;
 use koris_raft::network::ConfirmError;
 use koris_raft::types::NodeId;
-use koris_domain::Status;
 
 use crate::server::state::ServerState;
 
@@ -101,8 +101,13 @@ pub async fn guard_voter(state: &ServerState, id: NodeId) -> Result<(), Status> 
 /// The members (but this one) that answer as older than 1.10.
 pub async fn older_members(state: &ServerState) -> Vec<NodeId> {
     let ids: Vec<NodeId> = {
-        let m = state.raft.metrics().borrow().clone();
-        m.membership_config.membership().nodes().map(|(id, _)| *id).filter(|id| *id != m.id).collect()
+        let m = state.raft.metrics().borrow_watched().clone();
+        m.membership_config
+            .membership()
+            .nodes()
+            .map(|(id, _)| *id)
+            .filter(|id| *id != m.id)
+            .collect()
     };
     let mut out = Vec::new();
     for id in ids {
@@ -119,7 +124,8 @@ pub fn spawn_watch(state: Arc<ServerState>) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
-            let leading = state.raft.metrics().borrow().current_leader == Some(state.member_id);
+            let leading =
+                state.raft.metrics().borrow_watched().current_leader == Some(state.member_id);
             if !leading || !state.sm.mvcc().has_batched() {
                 state.older_members.store(0, Ordering::Relaxed);
                 continue;
@@ -133,7 +139,11 @@ pub fn spawn_watch(state: Arc<ServerState>) {
                      stops costs the quorum (#77). Upgrade it, or remove it and add it back empty."
                 );
             }
-            state.older_members.store(older.len() as u64, Ordering::Relaxed);
+            state
+                .older_members
+                .store(older.len() as u64, Ordering::Relaxed);
         }
     });
 }
+
+use openraft::async_runtime::WatchReceiver as _;

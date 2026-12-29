@@ -12,11 +12,9 @@
 //! - **The log** is [`koris_storage::raft_wal`]: records appended to
 //!   preallocated segment files. One writer thread takes whatever
 //!   openraft appended while the previous fsync ran and makes it durable
-//!   with one `fdatasync`, then calls each `LogFlushed`. `append`
-//!   returns as soon as the entries are readable, but openraft 0.9's
-//!   RaftCore awaits that `LogFlushed` before it goes on, so it has one
-//!   append at a time in the WAL: concurrent writes share an fsync by
-//!   being proposed as one batch entry ([`crate::proposer`], #95).
+//!   with one `fdatasync`, then calls each `IOFlushed`. `append`
+//!   returns when entries are readable. Completion is reported only
+//!   after sync; the state machine also gates local apply on durability.
 //! - **The vote** is a record synced before `save_vote` returns. The
 //!   committed id is a record that rides the next sync (openraft accepts
 //!   an older committed id after a crash).
@@ -52,11 +50,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use openraft::storage::{LogFlushed, RaftLogStorage};
-use openraft::{
-    AnyError, Entry, ErrorSubject, ErrorVerb, LogId, LogState, RaftLogReader, StorageError,
-    StorageIOError, Vote,
-};
+use openraft::storage::{IOFlushed, RaftLogStorage};
+use openraft::{ErrorVerb, LogState, RaftLogReader};
 use tokio::sync::{oneshot, watch};
 
 use koris_storage::raft_wal::{
@@ -85,7 +80,9 @@ pub fn wal_dir(data_dir: &Path) -> PathBuf {
 /// naming the first index it found (fastetcd#195: etcd's robustness
 /// suite reads each member's whole WAL the same way, and counts a
 /// member whose log does not start at the beginning as unreadable).
-pub fn read_history(data_dir: &Path) -> anyhow::Result<Vec<Entry<TypeConfig>>> {
+pub fn read_history(
+    data_dir: &Path,
+) -> anyhow::Result<Vec<openraft::alias::EntryOf<crate::types::TypeConfig>>> {
     let history = koris_storage::raft_wal::read_history(&wal_dir(data_dir))?;
     let mut entries = Vec::with_capacity(history.entries.len());
     let mut expect: Option<u64> = None;
@@ -97,12 +94,15 @@ pub fn read_history(data_dir: &Path) -> anyhow::Result<Vec<Entry<TypeConfig>>> {
                 data_dir.display()
             ),
             Some(e) if *index != e => {
-                anyhow::bail!("the raft log in {} has a gap before index {index}", data_dir.display())
+                anyhow::bail!(
+                    "the raft log in {} has a gap before index {index}",
+                    data_dir.display()
+                )
             }
             _ => {}
         }
         expect = Some(index + 1);
-        let entry: Entry<TypeConfig> = bincode::deserialize(bytes)
+        let entry: openraft::alias::EntryOf<crate::types::TypeConfig> = bincode::deserialize(bytes)
             .map_err(|e| anyhow::anyhow!("raft log entry {index}: {e}"))?;
         entries.push(entry);
     }
@@ -130,8 +130,9 @@ pub fn durable_membership(
         let history = koris_storage::raft_wal::read_history(&wal)
             .map_err(|e| anyhow::anyhow!("reading the raft WAL in {}: {e}", wal.display()))?;
         for (index, bytes) in history.entries.iter().rev() {
-            let entry: Entry<TypeConfig> = bincode::deserialize(bytes)
-                .map_err(|e| anyhow::anyhow!("raft log entry {index}: {e}"))?;
+            let entry: openraft::alias::EntryOf<crate::types::TypeConfig> =
+                bincode::deserialize(bytes)
+                    .map_err(|e| anyhow::anyhow!("raft log entry {index}: {e}"))?;
             if let openraft::EntryPayload::Membership(m) = entry.payload {
                 if newest.as_ref().is_none_or(|(at, _)| *index > *at) {
                     newest = Some((*index, m));
@@ -153,10 +154,8 @@ pub struct WalLogOptions {
     /// Added to every fdatasync: tests stand in for a slow disk with
     /// it. Zero in the server.
     pub sync_delay: Duration,
-    /// The member's election timeout (zero: not known). An fdatasync
-    /// longer than it is logged as a likely leader change (#103): openraft
-    /// 0.9 sends a leader's heartbeats from RaftCore, which waits for the
-    /// fsync of every append.
+    /// Threshold for logging a stall. Heartbeats can remain healthy
+    /// while an append awaits fdatasync.
     pub election_timeout: Duration,
     /// Keep the segments a purge covers on disk
     /// ([`WalOptions::keep_purged`], `--wal-keep-purged`), so
@@ -293,11 +292,11 @@ struct State {
     cache_limit: usize,
     /// Every slot below this has been evicted or has no bytes.
     evict_cursor: u64,
-    vote: Option<Vote<NodeId>>,
-    committed: Option<LogId<NodeId>>,
-    last_purged: Option<LogId<NodeId>>,
+    vote: Option<openraft::alias::VoteOf<crate::types::TypeConfig>>,
+    committed: Option<crate::KorisLogId>,
+    last_purged: Option<crate::KorisLogId>,
     /// Purged in memory, not yet in the WAL (see the module docs).
-    pending_purge: Option<LogId<NodeId>>,
+    pending_purge: Option<crate::KorisLogId>,
 }
 
 impl State {
@@ -348,13 +347,8 @@ impl State {
     }
 }
 
-fn io_err<E: std::fmt::Display>(verb: ErrorVerb, e: E) -> StorageError<NodeId> {
-    StorageIOError::new(
-        ErrorSubject::Log(LogId { leader_id: Default::default(), index: 0 }),
-        verb,
-        AnyError::error(format!("{e}")),
-    )
-    .into()
+fn io_err<E: std::fmt::Display>(verb: ErrorVerb, e: E) -> std::io::Error {
+    std::io::Error::other(format!("{verb:?}: {e}"))
 }
 
 /// The writer thread: owns the [`Wal`], groups commands into one sync.
@@ -386,7 +380,10 @@ fn writer(
                 let appended = match cmd.records.as_slice() {
                     [(kind, index, payload)] => wal.append(&[(*kind, *index, payload.as_slice())]),
                     records => {
-                        let recs: Vec<_> = records.iter().map(|(k, i, p)| (*k, *i, p.as_slice())).collect();
+                        let recs: Vec<_> = records
+                            .iter()
+                            .map(|(k, i, p)| (*k, *i, p.as_slice()))
+                            .collect();
                         wal.append(&recs)
                     }
                 };
@@ -417,7 +414,9 @@ fn writer(
         }
         if failed.is_none() && sync {
             let t = Instant::now();
-            stats.fsync_inflight_entries.store(entries, Ordering::Relaxed);
+            stats
+                .fsync_inflight_entries
+                .store(entries, Ordering::Relaxed);
             stats.fsync_inflight_since.store(mark(), Ordering::Relaxed);
             let sync_delay = Duration::from_nanos(stats.sync_delay_nanos.load(Ordering::Relaxed));
             if !sync_delay.is_zero() {
@@ -434,15 +433,11 @@ fn writer(
             stats.fsync_max_nanos.fetch_max(took, Ordering::Relaxed);
             let election = opts.election_timeout.as_nanos() as u64;
             if election > 0 && took >= election {
-                // A leader sends no heartbeat while RaftCore waits for this
-                // fsync, so followers may have elected a new one (#103).
                 tracing::warn!(
                     took_ms = took / 1_000_000,
                     election_timeout_ms = election / 1_000_000,
                     entries,
-                    "slow raft WAL fdatasync, longer than the election timeout: \
-                     a leader sends no heartbeat meanwhile, so followers may elect \
-                     another; on this disk raise --election-timeout"
+                    "slow raft WAL fdatasync exceeded election timeout; check replication lag and heartbeat delivery"
                 );
             } else if took >= SLOW_FSYNC.as_nanos() as u64 {
                 // etcd's "slow fdatasync" warning, at its threshold: a
@@ -456,7 +451,9 @@ fn writer(
             }
             if failed.is_none() {
                 stats.entries_synced.fetch_add(entries, Ordering::Relaxed);
-                stats.proposals_synced.fetch_add(proposals, Ordering::Relaxed);
+                stats
+                    .proposals_synced
+                    .fetch_add(proposals, Ordering::Relaxed);
             }
         }
         if failed.is_none() {
@@ -469,7 +466,9 @@ fn writer(
             if !placed.is_empty() {
                 let mut st = state.lock().unwrap();
                 st.place(placed.drain(..));
-                stats.cached_bytes.store(st.cached_bytes as u64, Ordering::Relaxed);
+                stats
+                    .cached_bytes
+                    .store(st.cached_bytes as u64, Ordering::Relaxed);
             }
         }
         // Do not retain payloads after a failed append or a burst.
@@ -477,7 +476,9 @@ fn writer(
         if placed.capacity() > 4096 {
             placed = Vec::new();
         }
-        stats.segments.store(wal.segment_count() as u64, Ordering::Relaxed);
+        stats
+            .segments
+            .store(wal.segment_count() as u64, Ordering::Relaxed);
         for cmd in cmds.drain(..) {
             if let Some(done) = cmd.done {
                 done(match &failed {
@@ -509,7 +510,9 @@ impl WalLogStore {
     /// Tests: make every later fdatasync take `d` longer, as a disk that
     /// stalls (#103). Zero in the server.
     pub fn set_sync_delay(&self, d: Duration) {
-        self.stats.sync_delay_nanos.store(d.as_nanos() as u64, Ordering::Relaxed);
+        self.stats
+            .sync_delay_nanos
+            .store(d.as_nanos() as u64, Ordering::Relaxed);
     }
 }
 
@@ -551,7 +554,7 @@ async fn migrate(dir: &Path, engine: &Arc<dyn KvStore>, opts: WalOptions) -> any
         wal.append(&[(KIND_VOTE, 0, v.as_slice())])?;
     }
     if let Some(p) = &purged {
-        let id: LogId<NodeId> = bincode::deserialize(p)?;
+        let id: crate::KorisLogId = bincode::deserialize(p)?;
         wal.append(&[(KIND_PURGE, id.index, p.as_slice())])?;
     }
     if let Some(c) = &committed {
@@ -560,8 +563,12 @@ async fn migrate(dir: &Path, engine: &Arc<dyn KvStore>, opts: WalOptions) -> any
     let mut copied = 0u64;
     let mut start: Bound<Vec<u8>> = Bound::Unbounded;
     loop {
-        let rows = snap.range(TABLE_LOG, start.clone(), Bound::Unbounded, 1024).await?;
-        let Some((last_key, _)) = rows.last() else { break };
+        let rows = snap
+            .range(TABLE_LOG, start.clone(), Bound::Unbounded, 1024)
+            .await?;
+        let Some((last_key, _)) = rows.last() else {
+            break;
+        };
         let last_key = last_key.clone();
         for (k, v) in &rows {
             let index = u64::from_be_bytes(
@@ -596,8 +603,13 @@ impl WalLogStore {
     ) -> anyhow::Result<Self> {
         // The size Wal::open makes segments at: bytes_on_disk counts by
         // it, so a 0 here would count nothing (fastetcd#227).
-        let segment_bytes = opts.segment_bytes.max(koris_storage::raft_wal::MIN_SEGMENT_BYTES);
-        let wal_opts = WalOptions { segment_bytes, keep_purged: opts.keep_purged };
+        let segment_bytes = opts
+            .segment_bytes
+            .max(koris_storage::raft_wal::MIN_SEGMENT_BYTES);
+        let wal_opts = WalOptions {
+            segment_bytes,
+            keep_purged: opts.keep_purged,
+        };
         if !has_segments(dir) {
             let copied = migrate(dir, &engine, wal_opts).await?;
             if copied > 0 {
@@ -634,15 +646,16 @@ impl WalLogStore {
         let decode_meta = |kind: u8| -> anyhow::Result<Option<Vec<u8>>> {
             Ok(replay.meta.get(&kind).map(|(_, p)| p.clone()))
         };
-        let vote: Option<Vote<NodeId>> = match decode_meta(KIND_VOTE)? {
-            Some(b) => Some(bincode::deserialize(&b)?),
-            None => None,
-        };
-        let committed: Option<LogId<NodeId>> = match decode_meta(KIND_COMMITTED)? {
+        let vote: Option<openraft::alias::VoteOf<crate::types::TypeConfig>> =
+            match decode_meta(KIND_VOTE)? {
+                Some(b) => Some(bincode::deserialize(&b)?),
+                None => None,
+            };
+        let committed: Option<crate::KorisLogId> = match decode_meta(KIND_COMMITTED)? {
             Some(b) => bincode::deserialize(&b)?,
             None => None,
         };
-        let last_purged: Option<LogId<NodeId>> = match decode_meta(KIND_PURGE)? {
+        let last_purged: Option<crate::KorisLogId> = match decode_meta(KIND_PURGE)? {
             Some(b) => Some(bincode::deserialize(&b)?),
             None => None,
         };
@@ -651,7 +664,15 @@ impl WalLogStore {
         let entries: BTreeMap<u64, Slot> = replay
             .entries
             .iter()
-            .map(|(i, loc)| (*i, Slot { bytes: None, loc: Some(*loc) }))
+            .map(|(i, loc)| {
+                (
+                    *i,
+                    Slot {
+                        bytes: None,
+                        loc: Some(*loc),
+                    },
+                )
+            })
             .collect();
         let progress = LogProgress::default();
         if let Some(v) = &vote {
@@ -681,8 +702,12 @@ impl WalLogStore {
             pending_purge: None,
         }));
         let stats = Arc::new(WalStats::default());
-        stats.segments.store(wal.segment_count() as u64, Ordering::Relaxed);
-        stats.sync_delay_nanos.store(opts.sync_delay.as_nanos() as u64, Ordering::Relaxed);
+        stats
+            .segments
+            .store(wal.segment_count() as u64, Ordering::Relaxed);
+        stats
+            .sync_delay_nanos
+            .store(opts.sync_delay.as_nanos() as u64, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         {
             let state = state.clone();
@@ -691,7 +716,16 @@ impl WalLogStore {
                 .name("raft-wal".into())
                 .spawn(move || writer(wal, rx, state, stats, opts))?;
         }
-        Ok(Self { state, tx, reader, engine, stats, committed_index, progress, segment_bytes })
+        Ok(Self {
+            state,
+            tx,
+            reader,
+            engine,
+            stats,
+            committed_index,
+            progress,
+            segment_bytes,
+        })
     }
 
     /// The store's progress, for [`crate::read_index::LocalReadIndex`].
@@ -710,7 +744,10 @@ impl WalLogStore {
 
     /// What the WAL's segments hold on disk (#182).
     pub fn bytes_on_disk(&self) -> u64 {
-        self.stats.segments.load(Ordering::Relaxed).saturating_mul(self.segment_bytes)
+        self.stats
+            .segments
+            .load(Ordering::Relaxed)
+            .saturating_mul(self.segment_bytes)
     }
 
     /// Where to purge so that the log up to `upto` keeps about
@@ -744,7 +781,11 @@ impl WalLogStore {
     }
 
     /// Write records and wait for their sync.
-    async fn write_synced(&self, records: Vec<(u8, u64, Arc<Vec<u8>>)>, drop_upto: Option<u64>) -> io::Result<()> {
+    async fn write_synced(
+        &self,
+        records: Vec<(u8, u64, Arc<Vec<u8>>)>,
+        drop_upto: Option<u64>,
+    ) -> io::Result<()> {
         let (tx, rx) = oneshot::channel();
         self.send(Cmd {
             records,
@@ -765,38 +806,49 @@ impl WalLogStore {
     async fn mirror(&self, key: &[u8], value: &[u8]) {
         let mut batch = WriteBatch::new();
         batch.put(TABLE_META, key, value);
-        if let Err(e) = self.engine.commit(batch, WriteOptions { sync: false }).await {
+        if let Err(e) = self
+            .engine
+            .commit(batch, WriteOptions { sync: false })
+            .await
+        {
             tracing::warn!(error = %e, "mirroring raft metadata into the data file");
         }
     }
 
     /// A purge openraft asked for that the WAL has not recorded yet.
-    pub fn pending_purge(&self) -> Option<LogId<NodeId>> {
+    pub fn pending_purge(&self) -> Option<crate::KorisLogId> {
         self.state.lock().unwrap().pending_purge
     }
 
     /// Record `purged` in the WAL and delete the segments it covers.
     /// Only once the data file is durable past `purged` (the
     /// checkpointer calls this right after a checkpoint).
-    pub async fn complete_purge(&self, purged: LogId<NodeId>) -> io::Result<()> {
+    pub async fn complete_purge(&self, purged: crate::KorisLogId) -> io::Result<()> {
         let bytes = bincode::serialize(&purged)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        self.write_synced(vec![(KIND_PURGE, purged.index, Arc::new(bytes))], Some(purged.index))
-            .await?;
+        self.write_synced(
+            vec![(KIND_PURGE, purged.index, Arc::new(bytes))],
+            Some(purged.index),
+        )
+        .await?;
         let mut st = self.state.lock().unwrap();
-        self.stats.synced_purge_index.fetch_max(purged.index, Ordering::Relaxed);
+        self.stats
+            .synced_purge_index
+            .fetch_max(purged.index, Ordering::Relaxed);
         if st.pending_purge.is_some_and(|p| p.index <= purged.index) {
             st.pending_purge = None;
         }
         Ok(())
     }
 
-    fn decode(bytes: &[u8]) -> Result<Entry<TypeConfig>, StorageError<NodeId>> {
+    fn decode(
+        bytes: &[u8],
+    ) -> Result<openraft::alias::EntryOf<crate::types::TypeConfig>, std::io::Error> {
         bincode::deserialize(bytes).map_err(|e| io_err(ErrorVerb::Read, e))
     }
 
     /// The log id of the last entry, read back if it is not cached.
-    async fn last_log_id(&self) -> Result<Option<LogId<NodeId>>, StorageError<NodeId>> {
+    async fn last_log_id(&self) -> Result<Option<crate::KorisLogId>, std::io::Error> {
         let (bytes, loc) = {
             let st = self.state.lock().unwrap();
             match st.entries.iter().next_back() {
@@ -832,6 +884,11 @@ impl WalLogStore {
 pub const REPLICATION_BYTES: u64 = 1024 * 1024;
 
 impl RaftLogReader<TypeConfig> for WalLogStore {
+    async fn read_vote(
+        &mut self,
+    ) -> Result<Option<openraft::alias::VoteOf<crate::types::TypeConfig>>, std::io::Error> {
+        Ok(self.state.lock().unwrap().vote)
+    }
     /// Only replication calls this: the entries from `start`, stopping
     /// before the one that would take their encoded size past
     /// [`REPLICATION_BYTES`]. Never empty for a non-empty range.
@@ -839,7 +896,7 @@ impl RaftLogReader<TypeConfig> for WalLogStore {
         &mut self,
         start: u64,
         end: u64,
-    ) -> Result<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
+    ) -> Result<Vec<openraft::alias::EntryOf<crate::types::TypeConfig>>, std::io::Error> {
         let stop = {
             let st = self.state.lock().unwrap();
             let mut bytes = 0u64;
@@ -864,7 +921,7 @@ impl RaftLogReader<TypeConfig> for WalLogStore {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + std::fmt::Debug + Send>(
         &mut self,
         range: RB,
-    ) -> Result<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
+    ) -> Result<Vec<openraft::alias::EntryOf<crate::types::TypeConfig>>, std::io::Error> {
         enum Src {
             Mem(Arc<Vec<u8>>),
             Disk(Loc),
@@ -912,17 +969,23 @@ impl RaftLogReader<TypeConfig> for WalLogStore {
 impl RaftLogStorage<TypeConfig> for WalLogStore {
     type LogReader = Self;
 
-    async fn get_log_state(&mut self) -> Result<LogState<TypeConfig>, StorageError<NodeId>> {
+    async fn get_log_state(&mut self) -> Result<LogState<TypeConfig>, std::io::Error> {
         let last_purged = self.state.lock().unwrap().last_purged;
         let last = self.last_log_id().await?;
-        Ok(LogState { last_purged_log_id: last_purged, last_log_id: last.or(last_purged) })
+        Ok(LogState {
+            last_purged_log_id: last_purged,
+            last_log_id: last.or(last_purged),
+        })
     }
 
     async fn get_log_reader(&mut self) -> Self::LogReader {
         self.clone()
     }
 
-    async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), StorageError<NodeId>> {
+    async fn save_vote(
+        &mut self,
+        vote: &openraft::alias::VoteOf<crate::types::TypeConfig>,
+    ) -> Result<(), std::io::Error> {
         let bytes = bincode::serialize(vote).map_err(|e| io_err(ErrorVerb::Write, e))?;
         self.write_synced(vec![(KIND_VOTE, 0, Arc::new(bytes.clone()))], None)
             .await
@@ -935,17 +998,15 @@ impl RaftLogStorage<TypeConfig> for WalLogStore {
         Ok(())
     }
 
-    async fn read_vote(&mut self) -> Result<Option<Vote<NodeId>>, StorageError<NodeId>> {
-        Ok(self.state.lock().unwrap().vote)
-    }
-
     async fn save_committed(
         &mut self,
-        committed: Option<LogId<NodeId>>,
-    ) -> Result<(), StorageError<NodeId>> {
+        committed: Option<crate::KorisLogId>,
+    ) -> Result<(), std::io::Error> {
         if let Some(c) = &committed {
             self.committed_index.fetch_max(c.index, Ordering::Relaxed);
-            self.progress.committed.fetch_max(c.index + 1, Ordering::Release);
+            self.progress
+                .committed
+                .fetch_max(c.index + 1, Ordering::Release);
         }
         self.state.lock().unwrap().committed = committed;
         let bytes = bincode::serialize(&committed).map_err(|e| io_err(ErrorVerb::Write, e))?;
@@ -963,17 +1024,17 @@ impl RaftLogStorage<TypeConfig> for WalLogStore {
         Ok(())
     }
 
-    async fn read_committed(&mut self) -> Result<Option<LogId<NodeId>>, StorageError<NodeId>> {
+    async fn read_committed(&mut self) -> Result<Option<crate::KorisLogId>, std::io::Error> {
         Ok(self.state.lock().unwrap().committed)
     }
 
     async fn append<I>(
         &mut self,
         entries: I,
-        callback: LogFlushed<TypeConfig>,
-    ) -> Result<(), StorageError<NodeId>>
+        callback: IOFlushed<TypeConfig>,
+    ) -> Result<(), std::io::Error>
     where
-        I: IntoIterator<Item = Entry<TypeConfig>> + Send,
+        I: IntoIterator<Item = openraft::alias::EntryOf<crate::types::TypeConfig>> + Send,
         I::IntoIter: Send,
     {
         let mut records = Vec::new();
@@ -1006,11 +1067,19 @@ impl RaftLogStorage<TypeConfig> for WalLogStore {
                 // An entry replaces whatever was at its index and after.
                 st.remove_from(index);
                 st.cached_bytes += bytes.len();
-                st.entries.insert(index, Slot { bytes: Some(bytes.clone()), loc: None });
+                st.entries.insert(
+                    index,
+                    Slot {
+                        bytes: Some(bytes.clone()),
+                        loc: None,
+                    },
+                );
                 records.push((KIND_ENTRY, index, bytes));
                 last = Some(index);
             }
-            self.stats.cached_bytes.store(st.cached_bytes as u64, Ordering::Relaxed);
+            self.stats
+                .cached_bytes
+                .store(st.cached_bytes as u64, Ordering::Relaxed);
         }
         let progress = self.progress.clone();
         let entries = records.len() as u64;
@@ -1026,33 +1095,37 @@ impl RaftLogStorage<TypeConfig> for WalLogStore {
                         progress.raise_durable(last + 1);
                     }
                 }
-                callback.log_io_completed(r);
+                callback.io_completed(r);
             })),
         })
         .map_err(|e| io_err(ErrorVerb::Write, e))?;
         Ok(())
     }
 
-    async fn truncate(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
-        self.state.lock().unwrap().remove_from(log_id.index);
-        self.write_synced(vec![(KIND_TRUNCATE, log_id.index, Arc::new(Vec::new()))], None)
+    async fn truncate_after(
+        &mut self,
+        last: Option<crate::KorisLogId>,
+    ) -> Result<(), std::io::Error> {
+        let first = last.map_or(0, |id| id.index + 1);
+        self.state.lock().unwrap().remove_from(first);
+        self.write_synced(vec![(KIND_TRUNCATE, first, Arc::new(Vec::new()))], None)
             .await
             .map_err(|e| io_err(ErrorVerb::Write, e))?;
         // Only a follower truncates; the local read barrier is for a
         // leader, but keep the value true.
         self.progress
             .last_durable
-            .fetch_min(log_id.index, Ordering::Release);
+            .fetch_min(first, Ordering::Release);
         {
             let mut ts = self.progress.term_start.lock().unwrap();
-            if ts.1 > log_id.index {
+            if ts.1 > first {
                 *ts = (0, 0);
             }
         }
         Ok(())
     }
 
-    async fn purge(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
+    async fn purge(&mut self, log_id: crate::KorisLogId) -> Result<(), std::io::Error> {
         let hole = {
             let mut st = self.state.lock().unwrap();
             let last = st
@@ -1062,7 +1135,9 @@ impl RaftLogStorage<TypeConfig> for WalLogStore {
                 .copied()
                 .or(st.last_purged.map(|p| p.index));
             st.remove_upto(log_id.index);
-            self.stats.cached_bytes.store(st.cached_bytes as u64, Ordering::Relaxed);
+            self.stats
+                .cached_bytes
+                .store(st.cached_bytes as u64, Ordering::Relaxed);
             if st.last_purged.is_none_or(|p| p.index < log_id.index) {
                 st.last_purged = Some(log_id);
             }
@@ -1078,7 +1153,10 @@ impl RaftLogStorage<TypeConfig> for WalLogStore {
             // that only this purge explains (a follower that installed
             // a snapshot). Make the data file durable at the snapshot,
             // then the purge, before anything is appended after it.
-            self.engine.sync().await.map_err(|e| io_err(ErrorVerb::Write, e))?;
+            self.engine
+                .sync()
+                .await
+                .map_err(|e| io_err(ErrorVerb::Write, e))?;
             self.complete_purge(log_id)
                 .await
                 .map_err(|e| io_err(ErrorVerb::Write, e))?;
@@ -1135,7 +1213,10 @@ pub struct CheckpointConfig {
 
 impl Default for CheckpointConfig {
     fn default() -> Self {
-        Self { interval: Duration::from_millis(100), entries: 10_000 }
+        Self {
+            interval: Duration::from_millis(100),
+            entries: 10_000,
+        }
     }
 }
 
@@ -1182,26 +1263,53 @@ pub fn spawn_checkpointer(
             }
             let t = Instant::now();
             let locked = Instant::now();
-            store.stats.checkpoint_inflight_target.store(target, Ordering::Relaxed);
-            store.stats.checkpoint_inflight_since.store(mark(), Ordering::Relaxed);
+            store
+                .stats
+                .checkpoint_inflight_target
+                .store(target, Ordering::Relaxed);
+            store
+                .stats
+                .checkpoint_inflight_since
+                .store(mark(), Ordering::Relaxed);
             let synced = store.engine.sync().await;
-            store.stats.checkpoint_inflight_since.store(0, Ordering::Relaxed);
+            store
+                .stats
+                .checkpoint_inflight_since
+                .store(0, Ordering::Relaxed);
             if let Err(e) = synced {
-                store.stats.checkpoint_failures.fetch_add(1, Ordering::Relaxed);
+                store
+                    .stats
+                    .checkpoint_failures
+                    .fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(error = %e, "checkpoint of the data file failed; retrying");
                 continue;
             }
             durable = Some(target);
             let pace = t.elapsed() * CHECKPOINT_PACE;
             not_before = Instant::now() + pace;
-            store.stats.checkpoint_pace_nanos.store(pace.as_nanos() as u64, Ordering::Relaxed);
+            store
+                .stats
+                .checkpoint_pace_nanos
+                .store(pace.as_nanos() as u64, Ordering::Relaxed);
             let took = t.elapsed().as_nanos() as u64;
             store.stats.checkpoints.fetch_add(1, Ordering::Relaxed);
-            store.stats.checkpoint_nanos.fetch_add(took, Ordering::Relaxed);
-            store.stats.checkpoint_max_nanos.fetch_max(took, Ordering::Relaxed);
+            store
+                .stats
+                .checkpoint_nanos
+                .fetch_add(took, Ordering::Relaxed);
+            store
+                .stats
+                .checkpoint_max_nanos
+                .fetch_max(took, Ordering::Relaxed);
             let commit = locked.elapsed().as_nanos() as u64;
-            store.stats.checkpoint_commit_nanos.fetch_add(commit, Ordering::Relaxed);
-            store.stats.checkpoint_commit_max_nanos.fetch_max(commit, Ordering::Relaxed);
+            store
+                .stats
+                .checkpoint_commit_nanos
+                .fetch_add(commit, Ordering::Relaxed);
+            store
+                .stats
+                .checkpoint_commit_max_nanos
+                .fetch_max(commit, Ordering::Relaxed);
             store.stats.durable_applied.store(target, Ordering::Relaxed);
             // openraft purges only applied entries, so a purge seen
             // before this checkpoint's applied index is covered by it.

@@ -10,87 +10,22 @@ use std::time::Duration;
 use openraft::{Config, Raft};
 use tempfile::TempDir;
 
+use koris::server::auth::{AuthInterceptor, AuthService};
+use koris::server::cluster::ClusterService;
+use koris::server::kv::KvService;
+use koris::server::lease::LeaseService;
+use koris::server::maintenance::MaintenanceService;
+use koris::server::watch::WatchService;
+use koris::server::ServerState;
 use koris_raft::kv_log_store::KvLogStore;
 use koris_raft::types::{NodeId, TypeConfig};
 use koris_raft::FastetcdStateMachine;
-use koris::server::cluster::ClusterService;
-use koris::server::kv::KvService;
-use koris::server::maintenance::MaintenanceService;
-use koris::server::auth::{AuthInterceptor, AuthService};
-use koris::server::lease::LeaseService;
-use koris::server::watch::WatchService;
-use koris::server::ServerState;
 use koris_storage::mvcc::MvccStore;
 use koris_storage::redb_engine::RedbEngine;
 
-#[derive(Clone)]
-pub struct NopNet;
+pub use koris_raft::network::OfflinePeers as NopNet;
 
-impl openraft::network::RaftNetworkFactory<TypeConfig> for NopNet {
-    type Network = NopNetConn;
-    async fn new_client(
-        &mut self,
-        _target: NodeId,
-        _node: &openraft::BasicNode,
-    ) -> Self::Network {
-        NopNetConn
-    }
-}
-
-pub struct NopNetConn;
-
-fn err() -> openraft::error::RPCError<
-    NodeId,
-    openraft::BasicNode,
-    openraft::error::RaftError<NodeId>,
-> {
-    openraft::error::RPCError::Network(openraft::error::NetworkError::new(&std::io::Error::other(
-        "test: no peers",
-    )))
-}
-
-impl openraft::network::RaftNetwork<TypeConfig> for NopNetConn {
-    async fn append_entries(
-        &mut self,
-        _: openraft::raft::AppendEntriesRequest<TypeConfig>,
-        _: openraft::network::RPCOption,
-    ) -> Result<
-        openraft::raft::AppendEntriesResponse<NodeId>,
-        openraft::error::RPCError<NodeId, openraft::BasicNode, openraft::error::RaftError<NodeId>>,
-    > {
-        Err(err())
-    }
-    async fn install_snapshot(
-        &mut self,
-        _: openraft::raft::InstallSnapshotRequest<TypeConfig>,
-        _: openraft::network::RPCOption,
-    ) -> Result<
-        openraft::raft::InstallSnapshotResponse<NodeId>,
-        openraft::error::RPCError<
-            NodeId,
-            openraft::BasicNode,
-            openraft::error::RaftError<NodeId, openraft::error::InstallSnapshotError>,
-        >,
-    > {
-        Err(openraft::error::RPCError::Network(
-            openraft::error::NetworkError::new(&std::io::Error::other(
-                "test: no peers",
-            )),
-        ))
-    }
-    async fn vote(
-        &mut self,
-        _: openraft::raft::VoteRequest<NodeId>,
-        _: openraft::network::RPCOption,
-    ) -> Result<
-        openraft::raft::VoteResponse<NodeId>,
-        openraft::error::RPCError<NodeId, openraft::BasicNode, openraft::error::RaftError<NodeId>>,
-    > {
-        Err(err())
-    }
-}
-
-pub async fn wait_for_leader(raft: &Raft<TypeConfig>) {
+pub async fn wait_for_leader(raft: &koris_raft::KorisRaft) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut rx = raft.metrics();
     loop {
@@ -128,7 +63,9 @@ pub async fn start_test_server_with_space(
     let path = dir.path().join("kv.redb");
     let engine: Arc<dyn koris_storage::KvStore> = Arc::new(RedbEngine::open(&path).unwrap());
     let mvcc = MvccStore::open(engine.clone()).await.unwrap();
-    let sm = FastetcdStateMachine::open(mvcc, dir.path().join("snapshots")).await.unwrap();
+    let sm = FastetcdStateMachine::open(mvcc, dir.path().join("snapshots"))
+        .await
+        .unwrap();
     let log = KvLogStore::new(engine);
     sm.follow_log_durability(log.progress());
     let config = Arc::new(
@@ -141,18 +78,20 @@ pub async fn start_test_server_with_space(
         .validate()
         .unwrap(),
     );
-    let raft = Raft::<TypeConfig>::new(1, config, NopNet, log.clone(), sm.clone())
+    let raft = Raft::<TypeConfig, _>::new(1, config, NopNet, log.clone(), sm.clone())
         .await
         .unwrap();
     let mut members: BTreeSet<NodeId> = BTreeSet::new();
     members.insert(1);
-    raft.initialize(members).await.unwrap();
+    raft.initialize(openraft::Membership::new_with_defaults(vec![members], []))
+        .await
+        .unwrap();
     wait_for_leader(&raft).await;
 
     let peers = koris_raft::network::empty_peers();
     let forwarder = koris_raft::WriteForwarder::new(peers.clone());
-    let mut state = ServerState::new(raft, sm, 7, 1, forwarder)
-        .with_committed_index(log.committed_index());
+    let mut state =
+        ServerState::new(raft, sm, 7, 1, forwarder).with_committed_index(log.committed_index());
     if let Some(cfg) = space {
         state = state.with_space(Arc::new(koris::server::space::SpaceGuard::new(
             dir.path().to_path_buf(),
@@ -182,7 +121,7 @@ pub async fn start_test_server_with_space(
     let election = koris::server::concurrency::ElectionService::new(state.clone());
     let interceptor = AuthInterceptor::new(state.auth.clone());
 
-    let mut services=axum::http::Extensions::new();
+    let mut services = axum::http::Extensions::new();
     services.insert(kv);
     services.insert(cluster);
     services.insert(maintenance);
@@ -192,7 +131,7 @@ pub async fn start_test_server_with_space(
     services.insert(lock);
     services.insert(election);
     services.insert(interceptor);
-    let endpoint=crate::domain::register(services);
+    let endpoint = crate::domain::register(services);
     TestServerHandles {
         _dir: dir,
         endpoint,
@@ -205,9 +144,8 @@ pub async fn start_test_server_with_space(
 /// tests don't have to sleep for a full second).
 pub async fn start_test_server_full_with_expiry_ticker() -> TestServerHandles {
     let h = start_test_server_full().await;
-    koris::server::lease_expiry::spawn_with_tick(
-        h.state.clone(),
-        Duration::from_millis(200),
-    );
+    koris::server::lease_expiry::spawn_with_tick(h.state.clone(), Duration::from_millis(200));
     h
 }
+
+use openraft::async_runtime::WatchReceiver as _;

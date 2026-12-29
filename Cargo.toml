@@ -1,8 +1,5 @@
 [workspace]
 resolver = "2"
-# openraft 0.9.24 with fastetcd's patch (#97, vendor/openraft/FASTETCD.md),
-# published separately as koris-openraft; not a member of this workspace.
-exclude = ["vendor/openraft"]
 members = [
     "crates/domain",
     "crates/storage",
@@ -44,7 +41,7 @@ async-trait = "0.1"
 redb = "2.2"
 
 # Consensus
-openraft = { package = "koris-openraft", path = "vendor/openraft", version = "=0.9.24", features = ["serde", "storage-v2", "tracing-log"] }
+openraft = { version = "=0.10.2", features = ["serde", "tracing-log", "type-alias"] }
 
 # Serde
 serde = { version = "1", features = ["derive"] }

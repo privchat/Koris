@@ -428,8 +428,16 @@ impl Metrics {
                 "The total number of consensus proposals committed (the raft committed index)",
                 proposals_committed,
             );
-            reg.register("koris_raft_snapshot_index", "Last Raft log index included in a completed snapshot", raft_snapshot_index);
-            reg.register("koris_raft_purged_index", "Last Raft log index logically purged by OpenRaft", raft_purged_index);
+            reg.register(
+                "koris_raft_snapshot_index",
+                "Last Raft log index included in a completed snapshot",
+                raft_snapshot_index,
+            );
+            reg.register(
+                "koris_raft_purged_index",
+                "Last Raft log index logically purged by OpenRaft",
+                raft_purged_index,
+            );
             reg.register(
                 "etcd_server_proposals_applied_total",
                 "The total number of consensus proposals applied (the raft applied index)",
@@ -487,11 +495,31 @@ impl Metrics {
                 "Proposals that went as a log entry of their own",
                 proposals_single_total,
             );
-            reg.register("koris_proposal_queue_depth", "Reserved and queued channel slots excluding dequeued proposals", proposal_queue_depth);
-            reg.register("koris_proposal_wait_max_us", "Peak time before Raft submission in microseconds", proposal_wait_max_us);
-            reg.register("koris_proposal_rejected", "Mutations refused at queue admission", proposal_rejected_total);
-            reg.register("koris_proposal_expired", "Mutations refused after waiting", proposal_expired_total);
-            reg.register("koris_proposal_cancelled", "Mutations abandoned before submission", proposal_cancelled_total);
+            reg.register(
+                "koris_proposal_queue_depth",
+                "Reserved and queued channel slots excluding dequeued proposals",
+                proposal_queue_depth,
+            );
+            reg.register(
+                "koris_proposal_wait_max_us",
+                "Peak time before Raft submission in microseconds",
+                proposal_wait_max_us,
+            );
+            reg.register(
+                "koris_proposal_rejected",
+                "Mutations refused at queue admission",
+                proposal_rejected_total,
+            );
+            reg.register(
+                "koris_proposal_expired",
+                "Mutations refused after waiting",
+                proposal_expired_total,
+            );
+            reg.register(
+                "koris_proposal_cancelled",
+                "Mutations abandoned before submission",
+                proposal_cancelled_total,
+            );
             reg.register(
                 "fastetcd_lease_renewals",
                 "Lease keep-alives renewed as the leader, by path (ram, or raft while a member is older than 1.23)",
@@ -583,7 +611,7 @@ impl Metrics {
     /// refreshed here — they're updated only on observed edges.
     pub async fn refresh(&self, state: &ServerState) {
         self.process.refresh();
-        let raft_m = state.raft.metrics().borrow().clone();
+        let raft_m = state.raft.metrics().borrow_watched().clone();
         let leader = raft_m.current_leader.unwrap_or(0);
         let prev = self.last_leader.swap(leader, Ordering::Relaxed);
         if leader != 0 && leader != prev {
@@ -594,16 +622,24 @@ impl Metrics {
             .set((leader != 0 && leader == state.member_id) as i64);
         self.proposals_applied
             .set(raft_m.last_applied.map_or(0, |l| l.index) as i64);
-        self.raft_snapshot_index.set(raft_m.snapshot.map_or(0, |l| l.index) as i64);
-        self.raft_purged_index.set(raft_m.purged.map_or(0, |l| l.index) as i64);
+        self.raft_snapshot_index
+            .set(raft_m.snapshot.map_or(0, |l| l.index) as i64);
+        self.raft_purged_index
+            .set(raft_m.purged.map_or(0, |l| l.index) as i64);
         self.proposals_committed.set(state.committed_index() as i64);
         let ops = state.sm.mvcc().op_counts();
         catch_up(&self.put_total, ops.put);
         catch_up(&self.delete_total, ops.delete);
         catch_up(&self.range_total, ops.range);
         catch_up(&self.txn_total, ops.txn);
-        catch_up(&self.watch_resyncs_total, crate::server::watch::resync_count());
-        catch_up(&self.watch_lag_cancels_total, crate::server::watch::lag_cancel_count());
+        catch_up(
+            &self.watch_resyncs_total,
+            crate::server::watch::resync_count(),
+        );
+        catch_up(
+            &self.watch_lag_cancels_total,
+            crate::server::watch::lag_cancel_count(),
+        );
         catch_up(&self.recovered_total, state.recovery.recoveries());
         self.cache.refresh(state.sm.mvcc().cache_stats());
         if let Some(w) = &state.wal {
@@ -614,32 +650,62 @@ impl Metrics {
         }
         if let Some(r) = &state.read_index {
             let s = r.stats();
-            for (path, n) in [("sole_voter", &s.sole_voter), ("quorum", &s.quorum), ("raft", &s.raft)] {
+            for (path, n) in [
+                ("sole_voter", &s.sole_voter),
+                ("quorum", &s.quorum),
+                ("raft", &s.raft),
+            ] {
                 catch_up(
-                    &self.read_index_total.get_or_create(&vec![("path".to_string(), path.to_string())]),
+                    &self
+                        .read_index_total
+                        .get_or_create(&vec![("path".to_string(), path.to_string())]),
                     n.load(Ordering::Relaxed),
                 );
             }
         }
         if let Some(p) = &state.proposer {
             let s = p.stats();
-            catch_up(&self.proposal_batches_total, s.batches.load(Ordering::Relaxed));
-            catch_up(&self.proposals_batched_total, s.batched.load(Ordering::Relaxed));
+            catch_up(
+                &self.proposal_batches_total,
+                s.batches.load(Ordering::Relaxed),
+            );
+            catch_up(
+                &self.proposals_batched_total,
+                s.batched.load(Ordering::Relaxed),
+            );
             self.proposal_queue_depth.set(p.queued() as i64);
-            self.proposal_wait_max_us.set(s.wait_max_us.load(Ordering::Relaxed) as i64);
-            catch_up(&self.proposal_rejected_total, s.rejected.load(Ordering::Relaxed));
-            catch_up(&self.proposal_expired_total, s.expired.load(Ordering::Relaxed));
-            catch_up(&self.proposal_cancelled_total, s.cancelled.load(Ordering::Relaxed));
-            catch_up(&self.proposals_single_total, s.single.load(Ordering::Relaxed));
+            self.proposal_wait_max_us
+                .set(s.wait_max_us.load(Ordering::Relaxed) as i64);
+            catch_up(
+                &self.proposal_rejected_total,
+                s.rejected.load(Ordering::Relaxed),
+            );
+            catch_up(
+                &self.proposal_expired_total,
+                s.expired.load(Ordering::Relaxed),
+            );
+            catch_up(
+                &self.proposal_cancelled_total,
+                s.cancelled.load(Ordering::Relaxed),
+            );
+            catch_up(
+                &self.proposals_single_total,
+                s.single.load(Ordering::Relaxed),
+            );
         }
         let l = state.lessor.stats();
         for (path, n) in [("ram", &l.renewed_in_ram), ("raft", &l.proposed)] {
             catch_up(
-                &self.lease_renewals_total.get_or_create(&vec![("path".to_string(), path.to_string())]),
+                &self
+                    .lease_renewals_total
+                    .get_or_create(&vec![("path".to_string(), path.to_string())]),
                 n.load(Ordering::Relaxed),
             );
         }
-        catch_up(&self.lease_promotions_total, l.promotions.load(Ordering::Relaxed));
+        catch_up(
+            &self.lease_promotions_total,
+            l.promotions.load(Ordering::Relaxed),
+        );
         self.recovered_revision.set(
             state
                 .recovery
@@ -651,13 +717,22 @@ impl Metrics {
         self.current_revision.set(cur);
         let comp = state.sm.mvcc().compact_revision().await;
         self.compact_revision.set(comp);
-        self.auth_diverged.set(state.auth_gate.diverged(&state.auth) as i64);
-        self.log_has_batched.set(state.sm.mvcc().has_batched() as i64);
-        self.cluster_id_replicated.set(state.sm.mvcc().cluster_id().is_some() as i64);
-        self.cluster_id_adopted
-            .set(state.cluster_id_adopted.load(std::sync::atomic::Ordering::Relaxed) as i64);
-        self.members_unable_to_read_batches
-            .set(state.older_members.load(std::sync::atomic::Ordering::Relaxed) as i64);
+        self.auth_diverged
+            .set(state.auth_gate.diverged(&state.auth) as i64);
+        self.log_has_batched
+            .set(state.sm.mvcc().has_batched() as i64);
+        self.cluster_id_replicated
+            .set(state.sm.mvcc().cluster_id().is_some() as i64);
+        self.cluster_id_adopted.set(
+            state
+                .cluster_id_adopted
+                .load(std::sync::atomic::Ordering::Relaxed) as i64,
+        );
+        self.members_unable_to_read_batches.set(
+            state
+                .older_members
+                .load(std::sync::atomic::Ordering::Relaxed) as i64,
+        );
         if let Ok(size) = state.sm.mvcc().engine().size_on_disk().await {
             self.db_size_bytes.set(size as i64);
         }
@@ -668,12 +743,26 @@ impl Metrics {
         {
             let r = &state.space.rewrites;
             let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
-            catch_up(&self.rewrites.get_or_create(&vec![("result".into(), "ok".into())]), load(&r.ok));
-            catch_up(&self.rewrites.get_or_create(&vec![("result".into(), "failed".into())]), load(&r.failed));
-            self.rewrite_last_seconds.set(load(&r.last_millis) as f64 / 1e3);
-            self.rewrite_last_pause_seconds.set(load(&r.last_pause_millis) as f64 / 1e3);
-            self.rewrite_last_before_bytes.set(load(&r.last_before_bytes) as i64);
-            self.rewrite_last_after_bytes.set(load(&r.last_after_bytes) as i64);
+            catch_up(
+                &self
+                    .rewrites
+                    .get_or_create(&vec![("result".into(), "ok".into())]),
+                load(&r.ok),
+            );
+            catch_up(
+                &self
+                    .rewrites
+                    .get_or_create(&vec![("result".into(), "failed".into())]),
+                load(&r.failed),
+            );
+            self.rewrite_last_seconds
+                .set(load(&r.last_millis) as f64 / 1e3);
+            self.rewrite_last_pause_seconds
+                .set(load(&r.last_pause_millis) as f64 / 1e3);
+            self.rewrite_last_before_bytes
+                .set(load(&r.last_before_bytes) as i64);
+            self.rewrite_last_after_bytes
+                .set(load(&r.last_after_bytes) as i64);
         }
         if state.space.is_enabled() {
             let stats = state.space.clone().refresh(state).await;
@@ -694,8 +783,8 @@ impl Metrics {
 /// Buckets of `fastetcd_mvcc_get_duration_seconds`: 25 µs to 2.5 s, so
 /// a RAM hit and a disk seek land in different buckets.
 const GET_BUCKETS: [f64; 16] = [
-    0.000025, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1,
-    0.25, 0.5, 1.0, 2.5,
+    0.000025, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25,
+    0.5, 1.0, 2.5,
 ];
 
 fn get_histogram() -> Histogram {
@@ -920,7 +1009,11 @@ impl WalMetrics {
             "Highest Raft purge marker synced to WAL since startup, independent of segment deletion",
             self.synced_purge_index.clone(),
         );
-        reg.register("fastetcd_wal_segments", "Raft WAL segment files", self.segments.clone());
+        reg.register(
+            "fastetcd_wal_segments",
+            "Raft WAL segment files",
+            self.segments.clone(),
+        );
         reg.register(
             "fastetcd_wal_cached_bytes",
             "Recent raft log entries held in RAM (--wal-cache-bytes)",
@@ -999,22 +1092,31 @@ impl WalMetrics {
         catch_up_seconds(&self.fsync_seconds, load(&s.fsync_nanos));
         catch_up(&self.entries_synced, load(&s.entries_synced));
         catch_up(&self.proposals_synced, load(&s.proposals_synced));
-        self.checkpoint_pace_seconds.set(load(&s.checkpoint_pace_nanos) as f64 / 1e9);
-        self.fsync_max_seconds.set(load(&s.fsync_max_nanos) as f64 / 1e9);
-        self.checkpoint_max_seconds.set(load(&s.checkpoint_max_nanos) as f64 / 1e9);
-        catch_up_seconds(&self.checkpoint_commit_seconds, load(&s.checkpoint_commit_nanos));
+        self.checkpoint_pace_seconds
+            .set(load(&s.checkpoint_pace_nanos) as f64 / 1e9);
+        self.fsync_max_seconds
+            .set(load(&s.fsync_max_nanos) as f64 / 1e9);
+        self.checkpoint_max_seconds
+            .set(load(&s.checkpoint_max_nanos) as f64 / 1e9);
+        catch_up_seconds(
+            &self.checkpoint_commit_seconds,
+            load(&s.checkpoint_commit_nanos),
+        );
         self.checkpoint_commit_max_seconds
             .set(load(&s.checkpoint_commit_max_nanos) as f64 / 1e9);
         catch_up(&self.bytes_appended, load(&s.bytes_appended));
         self.segments.set(load(&s.segments) as i64);
-        self.synced_purge_index.set(load(&s.synced_purge_index) as i64);
+        self.synced_purge_index
+            .set(load(&s.synced_purge_index) as i64);
         self.cached_bytes.set(load(&s.cached_bytes) as i64);
         catch_up(&self.checkpoints, load(&s.checkpoints));
         catch_up_seconds(&self.checkpoint_seconds, load(&s.checkpoint_nanos));
         catch_up(&self.checkpoint_failures, load(&s.checkpoint_failures));
         self.durable_applied.set(load(&s.durable_applied) as i64);
-        self.fsync_inflight_seconds.set(s.fsync_inflight().map_or(0.0, |d| d.as_secs_f64()));
-        self.checkpoint_inflight_seconds.set(s.checkpoint_inflight().map_or(0.0, |d| d.as_secs_f64()));
+        self.fsync_inflight_seconds
+            .set(s.fsync_inflight().map_or(0.0, |d| d.as_secs_f64()));
+        self.checkpoint_inflight_seconds
+            .set(s.checkpoint_inflight().map_or(0.0, |d| d.as_secs_f64()));
     }
 }
 
@@ -1085,7 +1187,10 @@ pub struct EarlyServer {
 /// Bind `addr` now and answer for the start (`status`) until
 /// [`EarlyServer::install`]. A bind failure is logged, as before; the
 /// member starts anyway.
-pub fn spawn_early_server(addr: SocketAddr, status: Arc<crate::server::startup::StartupStatus>) -> EarlyServer {
+pub fn spawn_early_server(
+    addr: SocketAddr,
+    status: Arc<crate::server::startup::StartupStatus>,
+) -> EarlyServer {
     let full: Arc<std::sync::OnceLock<axum::Router>> = Arc::default();
     // The listener runs on the startup monitor's thread, which the
     // progress counters leave out (#219): answering a probe is not the
@@ -1110,7 +1215,8 @@ pub fn spawn_early_server(addr: SocketAddr, status: Arc<crate::server::startup::
                             Ok(response) => response,
                             Err(e) => {
                                 use axum::response::IntoResponse;
-                                (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")).into_response()
+                                (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n"))
+                                    .into_response()
                             }
                         }
                     }
@@ -1120,24 +1226,33 @@ pub fn spawn_early_server(addr: SocketAddr, status: Arc<crate::server::startup::
         })
     };
     let (stop, stopped) = tokio::sync::oneshot::channel();
-    let monitor = crate::server::startup::spawn_monitor_until(status.clone(), async move {
-        let listener = match TcpListener::bind(addr).await {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::error!(target: "fastetcd::metrics", "bind {addr}: {e}");
-                return;
+    let monitor = crate::server::startup::spawn_monitor_until(
+        status.clone(),
+        async move {
+            let listener = match TcpListener::bind(addr).await {
+                Ok(l) => l,
+                Err(e) => {
+                    tracing::error!(target: "fastetcd::metrics", "bind {addr}: {e}");
+                    return;
+                }
+            };
+            tracing::info!(
+                target: "fastetcd::metrics",
+                %addr,
+                "serving /metrics, /health, /livez, /readyz (while starting: /livez ok while the start makes progress)"
+            );
+            if let Err(e) = axum::serve(listener, app).await {
+                tracing::error!(target: "fastetcd::metrics", "serve {addr}: {e}");
             }
-        };
-        tracing::info!(
-            target: "fastetcd::metrics",
-            %addr,
-            "serving /metrics, /health, /livez, /readyz (while starting: /livez ok while the start makes progress)"
-        );
-        if let Err(e) = axum::serve(listener, app).await {
-            tracing::error!(target: "fastetcd::metrics", "serve {addr}: {e}");
-        }
-    }, stopped);
-    EarlyServer { full, status, stop: Some(stop), monitor }
+        },
+        stopped,
+    );
+    EarlyServer {
+        full,
+        status,
+        stop: Some(stop),
+        monitor,
+    }
 }
 
 impl Drop for EarlyServer {
@@ -1167,11 +1282,22 @@ impl EarlyServer {
 /// (200) while the start progresses, `[-]starting failed` (503) once
 /// nothing has moved for `STALL`; `/readyz` and `/health` 503; `/metrics`
 /// the start's phase.
-pub fn starting_response(r: &crate::server::startup::StartupReport, path: &str) -> axum::response::Response {
+pub fn starting_response(
+    r: &crate::server::startup::StartupReport,
+    path: &str,
+) -> axum::response::Response {
     use axum::response::IntoResponse;
     let what = r.describe();
     let plain = |code: StatusCode, body: String| {
-        (code, [(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")], body).into_response()
+        (
+            code,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            )],
+            body,
+        )
+            .into_response()
     };
     if path == "/livez" || path.starts_with("/livez/") {
         return if r.progressing() {
@@ -1179,12 +1305,18 @@ pub fn starting_response(r: &crate::server::startup::StartupReport, path: &str) 
         } else {
             plain(
                 StatusCode::SERVICE_UNAVAILABLE,
-                format!("[-]starting failed: no progress for {} s\n{what}\nlivez check failed\n", r.since_progress.as_secs()),
+                format!(
+                    "[-]starting failed: no progress for {} s\n{what}\nlivez check failed\n",
+                    r.since_progress.as_secs()
+                ),
             )
         };
     }
     if path == "/readyz" || path.starts_with("/readyz/") {
-        return plain(StatusCode::SERVICE_UNAVAILABLE, format!("[-]starting: {what}\nreadyz check failed\n"));
+        return plain(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("[-]starting: {what}\nreadyz check failed\n"),
+        );
     }
     if path == "/health" {
         let body = serde_json::json!({ "health": "false", "reason": format!("STARTING {what}") });
@@ -1240,8 +1372,21 @@ async fn scrape(metrics: &Metrics, state: &ServerState) -> axum::response::Respo
     metrics.refresh(state).await;
     let mut buf = String::new();
     if let Err(e) = encode(&mut buf, &reg) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, format!("encode error: {e}\n")).into_response();
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("encode error: {e}\n"),
+        )
+            .into_response();
     }
     drop(reg);
-    ([(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")], buf).into_response()
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4",
+        )],
+        buf,
+    )
+        .into_response()
 }
+
+use openraft::async_runtime::WatchReceiver as _;

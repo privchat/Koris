@@ -78,7 +78,7 @@ Koris uses `default.koris` unless you specify `--data-dir`.
 
 ## License and provenance
 
-Koris is derived from [fastetcd](https://github.com/glennswest/fastetcd). See [LICENSE](LICENSE), [NOTICE](NOTICE), and the [OpenRaft patch notes](vendor/openraft/FASTETCD.md).
+Koris is derived from [fastetcd](https://github.com/glennswest/fastetcd). See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 ## Moving a registration between nodes
 

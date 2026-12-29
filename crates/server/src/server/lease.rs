@@ -22,9 +22,9 @@ use tokio::sync::mpsc;
 /// election 1 s: ceil(1.5 x election timeout) = 2 s). A grant asking
 /// for TTL <= 0 gets this.
 pub const MIN_LEASE_TTL_SECS: i64 = 2;
+use koris_domain::{Request, Response, Status, Streaming};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt};
-use koris_domain::{Request, Response, Status, Streaming};
 
 use crate::server::authz::{authorize_keys, RequiredPerm, UserIdentity};
 use crate::server::state::{response_header, ServerState};
@@ -85,12 +85,14 @@ async fn time_to_live(
     keys: bool,
 ) -> Result<Option<koris_storage::mvcc::LeaseTtlResult>, Status> {
     let internal = |e: koris_storage::mvcc::MvccError| Status::internal(format!("lease_ttl: {e}"));
-    let m = state.raft.metrics().borrow().clone();
+    let m = state.raft.metrics().borrow_watched().clone();
     match m.current_leader {
         Some(leader) if leader != m.id => {
             match state.forwarder.lease_time_to_live(leader, id, keys).await {
                 Ok(t) => Ok(t),
-                Err(TtlForwardError::Older) => state.lessor.time_to_live(id, keys).await.map_err(internal),
+                Err(TtlForwardError::Older) => {
+                    state.lessor.time_to_live(id, keys).await.map_err(internal)
+                }
                 Err(TtlForwardError::Failed(e)) => Err(Status::unavailable(format!(
                     "lease TimeToLive from leader {leader:x}: {e}"
                 ))),
@@ -114,7 +116,11 @@ impl Lease for LeaseService {
         // etcd grants a TTL <= 0 at its minimum lease TTL rather than
         // refusing it; the state machine refuses one that reaches it
         // (#49), so it is raised here, before proposing.
-        let ttl_secs = if req.ttl <= 0 { MIN_LEASE_TTL_SECS } else { req.ttl };
+        let ttl_secs = if req.ttl <= 0 {
+            MIN_LEASE_TTL_SECS
+        } else {
+            req.ttl
+        };
         // etcd refuses a TTL above its maximum before proposing
         // (`ErrGRPCLeaseTTLTooLarge`); a monotonic deadline that far out
         // would not fit (fastetcd#218).
@@ -238,10 +244,7 @@ impl Lease for LeaseService {
             .map_err(|e| Status::internal(format!("lease_list: {e}")))?;
         let revision = self.state.sm.mvcc().current_revision().await;
         let header = response_header(&self.state, revision).await;
-        let leases = ids
-            .into_iter()
-            .map(|id| pb::LeaseStatus { id })
-            .collect();
+        let leases = ids.into_iter().map(|id| pb::LeaseStatus { id }).collect();
         Ok(Response::new(pb::LeaseLeasesResponse {
             header: Some(header),
             leases,
@@ -251,9 +254,12 @@ impl Lease for LeaseService {
 
 impl LeaseService {
     pub(super) async fn serve_stream<S>(
-        &self, request: Request<S>,
+        &self,
+        request: Request<S>,
     ) -> Result<Response<<Self as Lease>::LeaseKeepAliveStream>, Status>
-    where S: Stream<Item=Result<pb::LeaseKeepAliveRequest, Status>> + Send + Unpin + 'static {
+    where
+        S: Stream<Item = Result<pb::LeaseKeepAliveRequest, Status>> + Send + Unpin + 'static,
+    {
         let state = self.state.clone();
         let user = request.extensions().get::<UserIdentity>().cloned();
         let mut inbound = request.into_inner();
@@ -277,9 +283,7 @@ impl LeaseService {
                 // the leader renews it there.
                 let renewed = match state.lessor.renew(req.id).await {
                     Renewal::Renewed(t) => Ok(FastetcdLogResponse::LeaseKeepAlive(t)),
-                    Renewal::NotFound => {
-                        Err(Status::not_found(Refusal::LeaseNotFound.message()))
-                    }
+                    Renewal::NotFound => Err(Status::not_found(Refusal::LeaseNotFound.message())),
                     Renewal::Propose => {
                         state
                             .propose(FastetcdLogEntry::LeaseKeepAlive {
@@ -335,3 +339,5 @@ impl LeaseService {
         Ok(Response::new(stream))
     }
 }
+
+use openraft::async_runtime::WatchReceiver as _;

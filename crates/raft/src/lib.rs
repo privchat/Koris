@@ -36,8 +36,8 @@ pub mod version_gate;
 pub mod wal_log_store;
 
 pub use network::{
-    auth_status, empty_peers, DialOptions, AuthSyncError, PeerNetwork, PeerNetworkFactory, PeerEndpoints,
-    RaftPeerService, WriteForwarder,
+    auth_status, empty_peers, AuthSyncError, DialOptions, PeerEndpoints, PeerNetwork,
+    PeerNetworkFactory, RaftPeerService, WriteForwarder,
 };
 
 pub use proposer::{ProposeError, Proposer};
@@ -47,4 +47,9 @@ pub use snapshot_store::SnapshotStore;
 pub use state_machine::{FastetcdSnapshotBuilder, FastetcdStateMachine};
 pub use types::{FastetcdLogEntry, FastetcdLogResponse, ForwardedRead, NodeId, TypeConfig};
 
-pub use peer::{PeerConfig,serve_peer};
+pub use peer::{serve_peer, PeerConfig};
+
+/// Raft handle bound to the Koris state machine.
+pub type KorisRaft = openraft::Raft<TypeConfig, FastetcdStateMachine>;
+/// Persisted log identifier for the selected leader ID implementation.
+pub type KorisLogId = openraft::alias::LogIdOf<TypeConfig>;

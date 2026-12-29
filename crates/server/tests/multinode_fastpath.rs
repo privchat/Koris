@@ -14,22 +14,22 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use koris_domain::{Request, Status};
 use openraft::{Config, Raft};
 use tempfile::TempDir;
 use tokio::sync::RwLock;
 use tokio::time::{sleep, Instant};
-use koris_domain::{Request, Status};
 
-use koris_domain::api as pb;
 use domain::KvClient;
-use koris_raft::wal_log_store::{wal_dir, WalLogOptions, WalLogStore};
-use koris_raft::network::{PeerNetworkFactory, PeerEndpoints, RaftPeerService};
-use koris_raft::types::{NodeId, TypeConfig};
-use koris_raft::FastetcdStateMachine;
 use domain::LeaseClient;
 use koris::server::kv::KvService;
 use koris::server::lease::LeaseService;
 use koris::server::ServerState;
+use koris_domain::api as pb;
+use koris_raft::network::{PeerEndpoints, PeerNetworkFactory, RaftPeerService};
+use koris_raft::types::{NodeId, TypeConfig};
+use koris_raft::wal_log_store::{wal_dir, WalLogOptions, WalLogStore};
+use koris_raft::FastetcdStateMachine;
 use koris_storage::mvcc::MvccStore;
 use koris_storage::redb_engine::RedbEngine;
 
@@ -40,7 +40,7 @@ struct Node {
     peer_url: String,
     client: String,
     peers: PeerEndpoints,
-    raft: Raft<TypeConfig>,
+    raft: koris_raft::KorisRaft,
     state: Arc<ServerState>,
     log: WalLogStore,
 }
@@ -57,7 +57,12 @@ struct Timing {
 }
 
 /// Generous: the build box runs several jobs at once (#44).
-const HARNESS_TIMING: Timing = Timing { heartbeat: 100, election_min: 1500, election_max: 3000, replication: 0 };
+const HARNESS_TIMING: Timing = Timing {
+    heartbeat: 100,
+    election_min: 1500,
+    election_max: 3000,
+    replication: 0,
+};
 
 /// A member's peer service; `older` makes it a member older than #75
 /// (no `ConfirmLeader`), everything else real.
@@ -67,7 +72,7 @@ struct Peer {
     older: bool,
 }
 
-use koris_raft::peer::{RaftPeer,PeerError};
+use koris_raft::peer::{PeerError, RaftPeer};
 type R = Result<Vec<u8>, PeerError>;
 
 #[async_trait::async_trait]
@@ -151,23 +156,28 @@ async fn start_node_with(id: NodeId, older: bool, timing: Timing) -> Node {
             heartbeat_interval: timing.heartbeat,
             election_timeout_min: timing.election_min,
             election_timeout_max: timing.election_max,
-            replication_timeout: if timing.replication == 0 { timing.election_min } else { timing.replication },
             ..Default::default()
         }
         .validate()
         .unwrap(),
     );
     let peers: PeerEndpoints = Arc::new(RwLock::new(HashMap::new()));
-    let raft = Raft::<TypeConfig>::new(
+    let raft = Raft::<TypeConfig, _>::new(
         id,
         config,
-        PeerNetworkFactory::with_config(peers.clone(),koris_raft::PeerConfig::local(id)),
+        PeerNetworkFactory::with_config(peers.clone(), koris_raft::PeerConfig::local(id))
+            .with_replication_timeout(Duration::from_millis(if timing.replication == 0 {
+                timing.election_min
+            } else {
+                timing.replication
+            })),
         log,
         sm.clone(),
     )
     .await
     .unwrap();
-    let forwarder = koris_raft::WriteForwarder::with_config(peers.clone(),koris_raft::PeerConfig::local(id));
+    let forwarder =
+        koris_raft::WriteForwarder::with_config(peers.clone(), koris_raft::PeerConfig::local(id));
     let state = Arc::new(
         ServerState::new(raft.clone(), sm, 7, id, forwarder)
             .with_peer_read_index_and_batching(progress.clone()),
@@ -180,11 +190,16 @@ async fn start_node_with(id: NodeId, older: bool, timing: Timing) -> Node {
         .with_lessor(state.lessor.clone());
     let peer_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let peer_url = format!("http://{}", peer_listener.local_addr().unwrap());
-    let rpc_addr=peer_listener.local_addr().unwrap(); drop(peer_listener);
+    let rpc_addr = peer_listener.local_addr().unwrap();
+    drop(peer_listener);
     let reject_appends = Arc::new(Mutex::new(0));
-    let peer = Peer { reject_appends: reject_appends.clone(), inner: peer_service, older };
+    let peer = Peer {
+        reject_appends: reject_appends.clone(),
+        inner: peer_service,
+        older,
+    };
     tokio::spawn(async move {
-        koris_raft::serve_peer(rpc_addr,koris_raft::PeerConfig::local(id),peer)
+        koris_raft::serve_peer(rpc_addr, koris_raft::PeerConfig::local(id), peer)
             .await
             .unwrap();
     });
@@ -192,13 +207,22 @@ async fn start_node_with(id: NodeId, older: bool, timing: Timing) -> Node {
     let kv = KvService::new(state.clone());
     let lease = LeaseService::new(state.clone());
     koris::server::lease_expiry::spawn_with_tick(state.clone(), Duration::from_millis(200));
-    let mut services=axum::http::Extensions::new();
+    let mut services = axum::http::Extensions::new();
     services.insert(kv);
     services.insert(lease);
-    let client=crate::domain::register(services);
+    let client = crate::domain::register(services);
 
-
-    Node { reject_appends, _dir: dir, id, peer_url, client, peers, raft, state, log: log_handle }
+    Node {
+        reject_appends,
+        _dir: dir,
+        id,
+        peer_url,
+        client,
+        peers,
+        raft,
+        state,
+        log: log_handle,
+    }
 }
 
 async fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
@@ -232,7 +256,9 @@ async fn cluster_with(older: u64, timing: Timing) -> Vec<Node> {
         .collect();
     nodes[0].raft.initialize(members).await.unwrap();
     wait_for("a leader", || {
-        nodes.iter().all(|x| x.raft.metrics().borrow().current_leader.is_some())
+        nodes
+            .iter()
+            .all(|x| x.raft.metrics().borrow_watched().current_leader.is_some())
     })
     .await;
     let leader = leader_of(&nodes);
@@ -246,12 +272,22 @@ async fn cluster_with(older: u64, timing: Timing) -> Vec<Node> {
 }
 
 fn leader_of(nodes: &[Node]) -> &Node {
-    let id = nodes[0].raft.metrics().borrow().current_leader.unwrap();
+    let id = nodes[0]
+        .raft
+        .metrics()
+        .borrow_watched()
+        .current_leader
+        .unwrap();
     nodes.iter().find(|n| n.id == id).unwrap()
 }
 
 fn a_follower_of(nodes: &[Node]) -> &Node {
-    let id = nodes[0].raft.metrics().borrow().current_leader.unwrap();
+    let id = nodes[0]
+        .raft
+        .metrics()
+        .borrow_watched()
+        .current_leader
+        .unwrap();
     nodes.iter().find(|n| n.id != id).unwrap()
 }
 
@@ -308,13 +344,19 @@ async fn run_load(a: &str, b: &str, writers: usize, secs: u64) -> (u64, u64) {
                     .map(|kv| {
                         (
                             String::from_utf8(kv.key.clone()).unwrap(),
-                            String::from_utf8(kv.value.clone()).unwrap().parse().unwrap(),
+                            String::from_utf8(kv.value.clone())
+                                .unwrap()
+                                .parse()
+                                .unwrap(),
                         )
                     })
                     .collect();
                 for (key, n) in &before {
                     let s = seen.get(key).copied().unwrap_or(0);
-                    assert!(s >= *n, "stale read: {key} = {s}, but {n} was acknowledged before the read");
+                    assert!(
+                        s >= *n,
+                        "stale read: {key} = {s}, but {n} was acknowledged before the read"
+                    );
                 }
                 reads += 1;
             }
@@ -341,7 +383,10 @@ async fn reads_are_confirmed_by_quorum_and_writes_are_batched() {
 
     let r = leader.state.read_index.as_ref().unwrap().stats();
     let p = leader.state.proposer.as_ref().unwrap().stats();
-    let (quorum, raft) = (r.quorum.load(Ordering::Relaxed), r.raft.load(Ordering::Relaxed));
+    let (quorum, raft) = (
+        r.quorum.load(Ordering::Relaxed),
+        r.raft.load(Ordering::Relaxed),
+    );
     let (batches, batched, single) = (
         p.batches.load(Ordering::Relaxed),
         p.batched.load(Ordering::Relaxed),
@@ -353,7 +398,10 @@ async fn reads_are_confirmed_by_quorum_and_writes_are_batched() {
     );
     assert!(reads > 0 && writes > 0);
     assert!(quorum > 0, "no read used the leader's own read index");
-    assert!(raft * 10 <= quorum, "most reads fell back to raft: {raft} vs {quorum}");
+    assert!(
+        raft * 10 <= quorum,
+        "most reads fell back to raft: {raft} vs {quorum}"
+    );
     assert!(batches > 0, "no proposals were batched");
 }
 
@@ -365,11 +413,14 @@ async fn an_older_member_means_no_batches() {
     let deadline = Instant::now() + Duration::from_secs(30);
     while leader_of(&nodes).id == 3 {
         assert!(Instant::now() < deadline, "node 3 kept the leadership");
-        nodes[0].raft.trigger().elect().await.unwrap();
+        nodes[0].raft.trigger().elect(false).await.unwrap();
         sleep(Duration::from_secs(4)).await;
     }
     let leader = leader_of(&nodes);
-    let follower = nodes.iter().find(|n| n.id != leader.id && n.id != 3).unwrap();
+    let follower = nodes
+        .iter()
+        .find(|n| n.id != leader.id && n.id != 3)
+        .unwrap();
     let (writes, reads) = run_load(&leader.client, &follower.client, 16, 3).await;
 
     let p = leader.state.proposer.as_ref().unwrap().stats();
@@ -380,7 +431,11 @@ async fn an_older_member_means_no_batches() {
         r.quorum.load(Ordering::Relaxed)
     );
     assert!(writes > 0 && reads > 0);
-    assert_eq!(p.batches.load(Ordering::Relaxed), 0, "batched with an older member present");
+    assert_eq!(
+        p.batches.load(Ordering::Relaxed),
+        0,
+        "batched with an older member present"
+    );
     // The current follower and the leader are a quorum: reads stay local.
     assert!(r.quorum.load(Ordering::Relaxed) > 0);
 }
@@ -423,11 +478,13 @@ async fn a_member_far_behind_on_big_batches_catches_up() {
                             };
                             match kv.put(request).await {
                                 Ok(reply) => break reply,
-                                Err(err) if retries < 3
-                                    && err.code() == koris_domain::Code::ResourceExhausted
-                                    && err.message() == "proposal queue saturated" =>
+                                Err(err)
+                                    if retries < 3
+                                        && err.code() == koris_domain::Code::ResourceExhausted
+                                        && err.message() == "proposal queue saturated" =>
                                 {
-                                    sleep(Duration::from_millis((50 << retries) + i as u64 % 47)).await;
+                                    sleep(Duration::from_millis((50 << retries) + i as u64 % 47))
+                                        .await;
                                     retries += 1;
                                 }
                                 Err(err) => panic!("put after {retries} retries: {err:?}"),
@@ -455,8 +512,16 @@ async fn a_member_far_behind_on_big_batches_catches_up() {
         puts(format!("big/{round:02}"), WRITERS, 4096).await;
     }
     let batches = proposer.stats().batches.load(Ordering::Relaxed) - batches_before;
-    let last = leader.raft.metrics().borrow().last_log_index.unwrap();
-    eprintln!("{} puts of 4 KiB in {batches} batches; leader log at {last}", ROUNDS * WRITERS);
+    let last = leader
+        .raft
+        .metrics()
+        .borrow_watched()
+        .last_log_index
+        .unwrap();
+    eprintln!(
+        "{} puts of 4 KiB in {batches} batches; leader log at {last}",
+        ROUNDS * WRITERS
+    );
     assert!(batches > 0, "the writes were not batched");
 
     // A new member, caught up from the log.
@@ -472,7 +537,12 @@ async fn a_member_far_behind_on_big_batches_catches_up() {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
-        let applied = learner.raft.metrics().borrow().last_applied.map(|l| l.index);
+        let applied = learner
+            .raft
+            .metrics()
+            .borrow_watched()
+            .last_applied
+            .map(|l| l.index);
         if applied >= Some(last) {
             break;
         }
@@ -482,7 +552,10 @@ async fn a_member_far_behind_on_big_batches_catches_up() {
         );
         sleep(Duration::from_millis(100)).await;
     }
-    assert!(learner.raft.metrics().borrow().snapshot.is_none(), "caught up by the log, not a snapshot");
+    assert!(
+        learner.raft.metrics().borrow_watched().snapshot.is_none(),
+        "caught up by the log, not a snapshot"
+    );
     let mut lkv = KvClient::connect(learner.client.clone()).await.unwrap();
     let got = lkv
         .range(pb::RangeRequest {
@@ -500,7 +573,11 @@ async fn a_member_far_behind_on_big_batches_catches_up() {
 
 /// The highest raft term any member has seen.
 fn max_term(nodes: &[Node]) -> u64 {
-    nodes.iter().map(|n| n.raft.metrics().borrow().current_term).max().unwrap_or(0)
+    nodes
+        .iter()
+        .map(|n| n.raft.metrics().borrow_watched().current_term)
+        .max()
+        .unwrap_or(0)
 }
 
 /// fastetcd#97: on three members a lone write costs about one fsync, as
@@ -511,7 +588,16 @@ fn max_term(nodes: &[Node]) -> u64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lone_write_on_three_members_costs_about_one_fsync() {
     const D: Duration = Duration::from_millis(200);
-    let nodes = cluster_with(0, Timing { heartbeat: 500, election_min: 3000, election_max: 6000, replication: 0 }).await;
+    let nodes = cluster_with(
+        0,
+        Timing {
+            heartbeat: 500,
+            election_min: 3000,
+            election_max: 6000,
+            replication: 0,
+        },
+    )
+    .await;
     let leader = leader_of(&nodes);
     let mut kv = KvClient::connect(leader.client.clone()).await.unwrap();
     for n in &nodes {
@@ -520,9 +606,13 @@ async fn a_lone_write_on_three_members_costs_about_one_fsync() {
     let mut took = Vec::new();
     for i in 0..9 {
         let t = Instant::now();
-        kv.put(pb::PutRequest { key: format!("lone{i}").into_bytes(), value: b"v".to_vec(), ..Default::default() })
-            .await
-            .unwrap();
+        kv.put(pb::PutRequest {
+            key: format!("lone{i}").into_bytes(),
+            value: b"v".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
         took.push(t.elapsed());
         sleep(Duration::from_millis(300)).await;
     }
@@ -532,19 +622,28 @@ async fn a_lone_write_on_three_members_costs_about_one_fsync() {
     took.sort();
     let median = took[took.len() / 2];
     eprintln!("lone writes, every fsync {D:?}: {took:?}, median {median:?}");
-    assert!(median >= D, "a write was acknowledged before any fsync: {median:?}");
+    assert!(
+        median >= D,
+        "a write was acknowledged before any fsync: {median:?}"
+    );
     // Two in series is 2 x D and more (unpatched openraft: 275 ms at
     // 120 ms fsyncs, patched 168-212 ms, on a build VM).
-    assert!(median < D * 8 / 5, "a lone write paid two fsyncs in series: median {median:?}, fsync {D:?}");
+    assert!(
+        median < D * 8 / 5,
+        "a lone write paid two fsyncs in series: median {median:?}, fsync {D:?}"
+    );
     // Every member has every write.
     for n in &nodes {
-        wait_for("the writes on every member", || n.state.sm.mvcc().op_counts().put >= 9).await;
+        wait_for("the writes on every member", || {
+            n.state.sm.mvcc().op_counts().put >= 9
+        })
+        .await;
     }
 }
 
 /// The leader's matched index for `follower`, 0 if none.
 fn matched(leader: &Node, follower: NodeId) -> u64 {
-    let m = leader.raft.metrics().borrow().clone();
+    let m = leader.raft.metrics().borrow_watched().clone();
     m.replication
         .and_then(|r| r.get(&follower).cloned().flatten())
         .map_or(0, |l| l.index)
@@ -561,27 +660,51 @@ async fn a_follower_slower_than_the_heartbeat_keeps_up() {
     const FSYNC: Duration = Duration::from_millis(600);
     let nodes = cluster_with(
         0,
-        Timing { heartbeat: 250, election_min: 5000, election_max: 10_000, replication: 0 },
+        Timing {
+            heartbeat: 250,
+            election_min: 5000,
+            election_max: 10_000,
+            replication: 0,
+        },
     )
     .await;
     let leader = leader_of(&nodes);
     let slow = a_follower_of(&nodes).id;
-    nodes.iter().find(|n| n.id == slow).unwrap().log.set_sync_delay(FSYNC);
+    nodes
+        .iter()
+        .find(|n| n.id == slow)
+        .unwrap()
+        .log
+        .set_sync_delay(FSYNC);
     let mut kv = KvClient::connect(leader.client.clone()).await.unwrap();
     let start = matched(leader, slow);
     let started = Instant::now();
     let mut i = 0;
     while started.elapsed() < Duration::from_secs(8) {
-        kv.put(pb::PutRequest { key: format!("slow{i}").into_bytes(), value: b"v".to_vec(), ..Default::default() })
-            .await
-            .unwrap();
+        kv.put(pb::PutRequest {
+            key: format!("slow{i}").into_bytes(),
+            value: b"v".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
         i += 1;
         sleep(Duration::from_millis(20)).await;
     }
-    let last = leader.raft.metrics().borrow().last_log_index.unwrap_or(0);
+    let last = leader
+        .raft
+        .metrics()
+        .borrow_watched()
+        .last_log_index
+        .unwrap_or(0);
     let end = matched(leader, slow);
     eprintln!("{i} writes; slow follower matched {start} -> {end}, leader's last {last}");
-    nodes.iter().find(|n| n.id == slow).unwrap().log.set_sync_delay(Duration::ZERO);
+    nodes
+        .iter()
+        .find(|n| n.id == slow)
+        .unwrap()
+        .log
+        .set_sync_delay(Duration::ZERO);
     // It trails by about one fsync's worth of entries, not by everything.
     assert!(
         end.saturating_sub(start) * 2 >= last.saturating_sub(start),
@@ -593,10 +716,13 @@ async fn a_follower_slower_than_the_heartbeat_keeps_up() {
 
 /// fastetcd#103: WAL fsyncs take `stall` (on every member, or with
 /// `everyone` false on the leader alone) while four writes go through
-/// the leader. openraft 0.9 sends heartbeats from RaftCore, which waits
-/// for each append's fsync, so the leader is silent for each stall.
+/// the leader. 0.10 keeps the heartbeat path independent of WAL completion.
 /// Returns (term before, highest term after, leader before, leader after).
-async fn writes_through_stalls(timing: Timing, stall: Duration, everyone: bool) -> (u64, u64, NodeId, NodeId) {
+async fn writes_through_stalls(
+    timing: Timing,
+    stall: Duration,
+    everyone: bool,
+) -> (u64, u64, NodeId, NodeId) {
     // `RUST_LOG=openraft=info` shows each member's election decisions.
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -608,36 +734,63 @@ async fn writes_through_stalls(timing: Timing, stall: Duration, everyone: bool) 
     for n in nodes.iter().filter(|n| everyone || n.id == leader) {
         n.log.set_sync_delay(stall);
     }
-    let mut kv = KvClient::connect(nodes[(leader - 1) as usize].client.clone()).await.unwrap();
+    let mut kv = KvClient::connect(nodes[(leader - 1) as usize].client.clone())
+        .await
+        .unwrap();
     for i in 0..4 {
-        // A put may fail while leadership moves; the term says what happened.
-        let put = kv.put(pb::PutRequest { key: format!("stall{i}").into_bytes(), value: b"v".to_vec(), ..Default::default() });
-        let _ = tokio::time::timeout(Duration::from_secs(60), put).await;
+        let put = kv.put(pb::PutRequest {
+            key: format!("stall{i}").into_bytes(),
+            value: b"v".to_vec(),
+            ..Default::default()
+        });
+        tokio::time::timeout(Duration::from_secs(60), put)
+            .await
+            .expect("write blocked after disk stall")
+            .expect("write failed during disk stall");
     }
     for n in &nodes {
         n.log.set_sync_delay(Duration::ZERO);
     }
+    for node in &nodes {
+        for i in 0..4 {
+            assert!(
+                key_exists(&node.client, format!("stall{i}").as_bytes()).await,
+                "missing write {i} on {}",
+                node.id
+            );
+        }
+    }
     // Let any election in progress settle before reading the outcome.
     sleep(Duration::from_secs(2)).await;
     let after = max_term(&nodes);
-    let now = nodes[0].raft.metrics().borrow().current_leader.unwrap_or(0);
+    let now = nodes[0]
+        .raft
+        .metrics()
+        .borrow_watched()
+        .current_leader
+        .unwrap_or(0);
     (term, after, leader, now)
 }
 
-/// At the default timeouts (heartbeat 250 ms, election 1 s), a 6 s fsync
-/// stall on the leader alone costs it the leadership: its followers hear
-/// nothing for longer than their election timeout plus openraft's leader
-/// lease (3-4 s) and elect another (3 of 3 runs on dev). (With every
-/// member's disk stalled at once the outcome depends on timing: a
-/// follower stuck in its own fsync does not time out. On dev it ranged
-/// from no election to 40 terms of churn with no leader, so it is not
-/// asserted.)
+/// A stalled disk alone must not interrupt heartbeats or lose acknowledged writes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stall_on_the_leader_longer_than_the_election_timeout_elects_again() {
-    let timing = Timing { heartbeat: 250, election_min: 1000, election_max: 2000, replication: 0 };
-    let (before, after, l0, l1) = writes_through_stalls(timing, Duration::from_secs(6), false).await;
-    eprintln!("1 s election timeout, 6 s fsyncs on the leader: term {before} -> {after}, leader {l0} -> {l1}");
-    assert!(after > before, "no election while the leader stalled 6 s at a 1 s election timeout (term {before})");
+async fn leader_heartbeats_survive_a_disk_stall_longer_than_the_election_timeout() {
+    let timing = Timing {
+        heartbeat: 250,
+        election_min: 1000,
+        election_max: 2000,
+        replication: 0,
+    };
+    let (before, after, l0, l1) =
+        writes_through_stalls(timing, Duration::from_secs(6), false).await;
+    eprintln!(
+        "1 s election timeout, 6 s fsyncs on the leader: term {before} -> {after}, leader {l0} -> {l1}"
+    );
+    assert_eq!(
+        (after, l1),
+        (before, l0),
+        "disk delay interrupted heartbeats"
+    );
 }
 
 /// With `--election-timeout` above the stall (10 s: 30-40 s with the
@@ -645,11 +798,23 @@ async fn a_stall_on_the_leader_longer_than_the_election_timeout_elects_again() {
 /// leader's disk alone or every member's stalls.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_election_timeout_above_the_stall_keeps_the_leader() {
-    let timing = Timing { heartbeat: 250, election_min: 10_000, election_max: 20_000, replication: 0 };
+    let timing = Timing {
+        heartbeat: 250,
+        election_min: 10_000,
+        election_max: 20_000,
+        replication: 0,
+    };
     for everyone in [false, true] {
-        let (before, after, l0, l1) = writes_through_stalls(timing, Duration::from_secs(6), everyone).await;
-        eprintln!("10 s election timeout, 6 s fsyncs (every member: {everyone}): term {before} -> {after}, leader {l0} -> {l1}");
-        assert_eq!((after, l1), (before, l0), "the leader or the term changed (every member stalled: {everyone})");
+        let (before, after, l0, l1) =
+            writes_through_stalls(timing, Duration::from_secs(6), everyone).await;
+        eprintln!(
+            "10 s election timeout, 6 s fsyncs (every member: {everyone}): term {before} -> {after}, leader {l0} -> {l1}"
+        );
+        assert_eq!(
+            (after, l1),
+            (before, l0),
+            "the leader or the term changed (every member stalled: {everyone})"
+        );
     }
 }
 
@@ -671,13 +836,19 @@ async fn an_older_member_is_kept_from_a_batched_log() {
             break n;
         }
         assert!(Instant::now() < deadline, "60 s of load did not batch");
-        let kv = KvClient::connect(leader_of(&nodes).client.clone()).await.unwrap();
+        let kv = KvClient::connect(leader_of(&nodes).client.clone())
+            .await
+            .unwrap();
         let puts: Vec<_> = (0..24)
             .map(|i| {
                 let mut kv = kv.clone();
                 tokio::spawn(async move {
                     let _ = kv
-                        .put(pb::PutRequest { key: format!("b{i}").into_bytes(), value: b"v".to_vec(), ..Default::default() })
+                        .put(pb::PutRequest {
+                            key: format!("b{i}").into_bytes(),
+                            value: b"v".to_vec(),
+                            ..Default::default()
+                        })
                         .await;
                 })
             })
@@ -691,20 +862,46 @@ async fn an_older_member_is_kept_from_a_batched_log() {
     let new = start_node(5, false).await;
     leader.peers.write().await.insert(4, old.peer_url.clone());
     leader.peers.write().await.insert(5, new.peer_url.clone());
-    leader.peers.write().await.insert(6, "http://127.0.0.1:1".into());
+    leader
+        .peers
+        .write()
+        .await
+        .insert(6, "http://127.0.0.1:1".into());
     let refused = |r: Result<(), Status>, what: &str, says: &str| match r {
         Err(s) => {
-            assert_eq!(s.code(), koris_domain::Code::FailedPrecondition, "{what}: {s:?}");
+            assert_eq!(
+                s.code(),
+                koris_domain::Code::FailedPrecondition,
+                "{what}: {s:?}"
+            );
             assert!(s.message().contains(says), "{what}: {}", s.message());
         }
         Ok(()) => panic!("{what}: allowed"),
     };
-    refused(guard_add(&leader.state, 4).await, "add an older member", "older than 1.10");
-    refused(guard_voter(&leader.state, 4).await, "promote an older member", "older than 1.10");
-    guard_add(&leader.state, 5).await.expect("add a 1.10+ member");
-    guard_voter(&leader.state, 5).await.expect("promote a 1.10+ member");
-    guard_add(&leader.state, 6).await.expect("add one not started yet (the usual order)");
-    refused(guard_voter(&leader.state, 6).await, "promote one that cannot be reached", "cannot be reached");
+    refused(
+        guard_add(&leader.state, 4).await,
+        "add an older member",
+        "older than 1.10",
+    );
+    refused(
+        guard_voter(&leader.state, 4).await,
+        "promote an older member",
+        "older than 1.10",
+    );
+    guard_add(&leader.state, 5)
+        .await
+        .expect("add a 1.10+ member");
+    guard_voter(&leader.state, 5)
+        .await
+        .expect("promote a 1.10+ member");
+    guard_add(&leader.state, 6)
+        .await
+        .expect("add one not started yet (the usual order)");
+    refused(
+        guard_voter(&leader.state, 6).await,
+        "promote one that cannot be reached",
+        "cannot be reached",
+    );
 
     // A member found older while the log holds batches: named by the watch.
     // (A cluster with an older member never batches, so the mark is set
@@ -712,10 +909,16 @@ async fn an_older_member_is_kept_from_a_batched_log() {
     let mixed = cluster(1).await;
     assert!(!mixed[0].state.sm.mvcc().has_batched());
     mixed[0].state.sm.mvcc().stage_batched_marker().await;
-    assert_eq!(older_members(&mixed[0].state).await, vec![3], "the older member named");
+    assert_eq!(
+        older_members(&mixed[0].state).await,
+        vec![3],
+        "the older member named"
+    );
     // Without batched entries an older member is no one's problem.
     assert!(!mixed[1].state.sm.mvcc().has_batched());
-    guard_add(&mixed[1].state, 3).await.expect("no batches: an older member may join");
+    guard_add(&mixed[1].state, 3)
+        .await
+        .expect("no batches: an older member may join");
 }
 
 fn nested_txn_request() -> pb::TxnRequest {
@@ -750,7 +953,11 @@ async fn a_nested_txn_applies_on_every_member() {
     let nodes = cluster(0).await;
     let follower = a_follower_of(&nodes);
     let mut kv = KvClient::connect(follower.client.clone()).await.unwrap();
-    let resp = kv.txn(nested_txn_request()).await.expect("nested txn").into_inner();
+    let resp = kv
+        .txn(nested_txn_request())
+        .await
+        .expect("nested txn")
+        .into_inner();
     assert!(resp.succeeded);
     assert!(matches!(
         &resp.responses[1].response,
@@ -772,10 +979,18 @@ async fn a_nested_txn_applies_on_every_member() {
                 .unwrap()
                 .into_inner();
             if r.kvs.len() == 2 {
-                assert!(r.kvs.iter().all(|kv| kv.mod_revision == rev), "member {}: {r:?}", n.id);
+                assert!(
+                    r.kvs.iter().all(|kv| kv.mod_revision == rev),
+                    "member {}: {r:?}",
+                    n.id
+                );
                 break;
             }
-            assert!(Instant::now() < deadline, "member {} never applied the nested txn", n.id);
+            assert!(
+                Instant::now() < deadline,
+                "member {} never applied the nested txn",
+                n.id
+            );
             sleep(Duration::from_millis(50)).await;
         }
     }
@@ -790,21 +1005,31 @@ async fn a_nested_txn_waits_for_every_member_to_read_it() {
     // not); member 3 is the older one.
     let leader = leader_of(&nodes);
     let mut kv = KvClient::connect(nodes[0].client.clone()).await.unwrap();
-    let err = kv.txn(nested_txn_request()).await.expect_err("an older member: refused");
-    assert_eq!(err.code(), koris_domain::Code::FailedPrecondition, "{err:?}");
+    let err = kv
+        .txn(nested_txn_request())
+        .await
+        .expect_err("an older member: refused");
+    assert_eq!(
+        err.code(),
+        koris_domain::Code::FailedPrecondition,
+        "{err:?}"
+    );
     assert!(err.message().contains("member 3"), "{err:?}");
     let mut flat = nested_txn_request();
     flat.success.truncate(1);
     kv.txn(flat).await.expect("a flat txn is not gated");
     let r = kv
-        .range(pb::RangeRequest { key: b"n/b".to_vec(), ..Default::default() })
+        .range(pb::RangeRequest {
+            key: b"n/b".to_vec(),
+            ..Default::default()
+        })
         .await
         .unwrap()
         .into_inner();
     assert!(r.kvs.is_empty(), "nothing of the refused txn applied");
     // The older member keeps up with the log.
     let older = nodes.iter().find(|n| n.id == 3).unwrap();
-    let applied = leader.raft.metrics().borrow().last_applied;
+    let applied = leader.raft.metrics().borrow_watched().last_applied;
     older
         .raft
         .wait(Some(Duration::from_secs(30)))
@@ -815,12 +1040,15 @@ async fn a_nested_txn_waits_for_every_member_to_read_it() {
 
 async fn key_exists(url: &str, key: &[u8]) -> bool {
     let mut kv = KvClient::connect(url.to_string()).await.unwrap();
-    !kv.range(pb::RangeRequest { key: key.to_vec(), ..Default::default() })
-        .await
-        .unwrap()
-        .into_inner()
-        .kvs
-        .is_empty()
+    !kv.range(pb::RangeRequest {
+        key: key.to_vec(),
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+    .into_inner()
+    .kvs
+    .is_empty()
 }
 
 /// `n` keep-alives of `id` through `url`, one a second; each answered
@@ -835,7 +1063,10 @@ async fn keep_alive(url: &str, id: i64, ttl: i64, n: usize) {
         .into_inner();
     for _ in 0..n {
         tx.send(pb::LeaseKeepAliveRequest { id }).await.unwrap();
-        let a = tokio_stream::StreamExt::next(&mut answers).await.unwrap().expect("keep-alive");
+        let a = tokio_stream::StreamExt::next(&mut answers)
+            .await
+            .unwrap()
+            .expect("keep-alive");
         assert_eq!((a.id, a.ttl), (id, ttl));
         sleep(Duration::from_secs(1)).await;
     }
@@ -844,11 +1075,21 @@ async fn keep_alive(url: &str, id: i64, ttl: i64, n: usize) {
 /// Grant a lease of `ttl` through `url` and put `key` on it.
 async fn lease_with_key(url: &str, ttl: i64, key: &[u8]) -> i64 {
     let mut lc = LeaseClient::connect(url.to_string()).await.unwrap();
-    let id = lc.lease_grant(pb::LeaseGrantRequest { ttl, id: 0 }).await.unwrap().into_inner().id;
-    let mut kv = KvClient::connect(url.to_string()).await.unwrap();
-    kv.put(pb::PutRequest { key: key.to_vec(), value: b"v".to_vec(), lease: id, ..Default::default() })
+    let id = lc
+        .lease_grant(pb::LeaseGrantRequest { ttl, id: 0 })
         .await
-        .unwrap();
+        .unwrap()
+        .into_inner()
+        .id;
+    let mut kv = KvClient::connect(url.to_string()).await.unwrap();
+    kv.put(pb::PutRequest {
+        key: key.to_vec(),
+        value: b"v".to_vec(),
+        lease: id,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
     id
 }
 
@@ -865,39 +1106,79 @@ async fn keep_alives_through_a_follower_renew_in_the_leaders_ram() {
     // The gate (every member 1.23+) is asked in the background on the
     // first keep-alive; keep renewing while it answers.
     keep_alive(&follower.client, id, 4, 5).await;
-    let before = leader.raft.metrics().borrow().last_log_index;
-    let renewed = leader.state.lessor.stats().renewed_in_ram.load(Ordering::Relaxed);
+    let before = leader.raft.metrics().borrow_watched().last_log_index;
+    let renewed = leader
+        .state
+        .lessor
+        .stats()
+        .renewed_in_ram
+        .load(Ordering::Relaxed);
 
     keep_alive(&follower.client, id, 4, 6).await;
-    assert_eq!(leader.raft.metrics().borrow().last_log_index, before, "a keep-alive was logged");
-    assert_eq!(leader.state.lessor.stats().renewed_in_ram.load(Ordering::Relaxed), renewed + 6);
+    assert_eq!(
+        leader.raft.metrics().borrow_watched().last_log_index,
+        before,
+        "a keep-alive was logged"
+    );
+    assert_eq!(
+        leader
+            .state
+            .lessor
+            .stats()
+            .renewed_in_ram
+            .load(Ordering::Relaxed),
+        renewed + 6
+    );
     let mut lc = LeaseClient::connect(follower.client.clone()).await.unwrap();
     let ttl = lc
         .lease_time_to_live(pb::LeaseTimeToLiveRequest { id, keys: true })
         .await
         .unwrap()
         .into_inner();
-    assert!(ttl.ttl >= 2, "the follower's TimeToLive is the leader's: {ttl:?}");
+    assert!(
+        ttl.ttl >= 2,
+        "the follower's TimeToLive is the leader's: {ttl:?}"
+    );
     assert_eq!(ttl.keys, vec![b"ka/k".to_vec()]);
 
     // A new leader: the old leader's RAM renewals are gone with it, and
     // the lease's persisted deadline passed long ago.
     let old = leader.id;
-    follower.raft.trigger().elect().await.unwrap();
+    follower.raft.trigger().elect(false).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
-    while nodes[0].raft.metrics().borrow().current_leader.is_none_or(|l| l == old) {
+    while nodes[0]
+        .raft
+        .metrics()
+        .borrow_watched()
+        .current_leader
+        .is_none_or(|l| l == old)
+    {
         assert!(Instant::now() < deadline, "no new leader");
         sleep(Duration::from_millis(100)).await;
     }
     let changed = Instant::now();
     let leader = leader_of(&nodes);
     sleep(Duration::from_secs(2)).await;
-    assert!(key_exists(&leader.client, b"ka/k").await, "the new leader expired a renewed lease");
-    assert!(leader.state.lessor.stats().promotions.load(Ordering::Relaxed) >= 1);
+    assert!(
+        key_exists(&leader.client, b"ka/k").await,
+        "the new leader expired a renewed lease"
+    );
+    assert!(
+        leader
+            .state
+            .lessor
+            .stats()
+            .promotions
+            .load(Ordering::Relaxed)
+            >= 1
+    );
     // No more renewals: gone within TTL (4 s) after the change, plus the
     // sweep and the revoke.
     while key_exists(&leader.client, b"ka/k").await {
-        assert!(changed.elapsed() < Duration::from_secs(12), "the lease never expired");
+        assert!(
+            changed.elapsed() < Duration::from_secs(12),
+            "the lease never expired"
+        );
         sleep(Duration::from_millis(200)).await;
     }
     eprintln!("expired {:?} after the leader change", changed.elapsed());
@@ -911,19 +1192,32 @@ async fn an_older_member_means_keep_alives_go_through_raft() {
     let deadline = Instant::now() + Duration::from_secs(30);
     while leader_of(&nodes).id == 3 {
         assert!(Instant::now() < deadline, "node 3 kept the leadership");
-        nodes[0].raft.trigger().elect().await.unwrap();
+        nodes[0].raft.trigger().elect(false).await.unwrap();
         sleep(Duration::from_secs(4)).await;
     }
     let leader = leader_of(&nodes);
     let id = lease_with_key(&leader.client, 3, b"old/k").await;
     keep_alive(&leader.client, id, 3, 5).await;
-    let before = leader.raft.metrics().borrow().last_log_index.unwrap_or(0);
+    let before = leader
+        .raft
+        .metrics()
+        .borrow_watched()
+        .last_log_index
+        .unwrap_or(0);
     keep_alive(&leader.client, id, 3, 4).await;
-    let after = leader.raft.metrics().borrow().last_log_index.unwrap_or(0);
+    let after = leader
+        .raft
+        .metrics()
+        .borrow_watched()
+        .last_log_index
+        .unwrap_or(0);
     let stats = leader.state.lessor.stats();
     assert_eq!(stats.renewed_in_ram.load(Ordering::Relaxed), 0);
     assert!(stats.proposed.load(Ordering::Relaxed) >= 9);
-    assert!(after >= before + 4, "keep-alives were not logged: {before} -> {after}");
+    assert!(
+        after >= before + 4,
+        "keep-alives were not logged: {before} -> {after}"
+    );
     assert!(key_exists(&leader.client, b"old/k").await);
 }
 
@@ -931,7 +1225,11 @@ async fn an_older_member_means_keep_alives_go_through_raft() {
 async fn reported_cluster_id(client: &str) -> u64 {
     let mut c = KvClient::connect(client.to_string()).await.unwrap();
     let r = c
-        .range(pb::RangeRequest { key: b"x".to_vec(), serializable: true, ..Default::default() })
+        .range(pb::RangeRequest {
+            key: b"x".to_vec(),
+            serializable: true,
+            ..Default::default()
+        })
         .await
         .unwrap()
         .into_inner();
@@ -953,17 +1251,31 @@ async fn members_agree_on_the_leaders_cluster_id() {
         follow(n.state.clone(), Source::Persisted);
     }
     wait_for("every member to hold the replicated id", || {
-        nodes.iter().all(|n| n.state.sm.mvcc().cluster_id() == Some(100 + leader))
+        nodes
+            .iter()
+            .all(|n| n.state.sm.mvcc().cluster_id() == Some(100 + leader))
     })
     .await;
     wait_for("every member to report it", || {
-        nodes.iter().all(|n| n.state.cluster_id.load(Ordering::Relaxed) == 100 + leader)
+        nodes
+            .iter()
+            .all(|n| n.state.cluster_id.load(Ordering::Relaxed) == 100 + leader)
     })
     .await;
     for n in &nodes {
-        assert_eq!(reported_cluster_id(&n.client).await, 100 + leader, "member {}", n.id);
+        assert_eq!(
+            reported_cluster_id(&n.client).await,
+            100 + leader,
+            "member {}",
+            n.id
+        );
         let adopted = n.state.cluster_id_adopted.load(Ordering::Relaxed);
-        assert_eq!(adopted, u64::from(n.id != leader), "member {}: adoptions", n.id);
+        assert_eq!(
+            adopted,
+            u64::from(n.id != leader),
+            "member {}: adoptions",
+            n.id
+        );
     }
 }
 
@@ -997,7 +1309,10 @@ async fn move_leader(node: &Node, target: NodeId) -> Result<(), Status> {
 }
 
 /// What each writer acknowledged (key -> value), and the writer tasks.
-type Writers = (Arc<Mutex<BTreeMap<String, u64>>>, Vec<tokio::task::JoinHandle<()>>);
+type Writers = (
+    Arc<Mutex<BTreeMap<String, u64>>>,
+    Vec<tokio::task::JoinHandle<()>>,
+);
 
 /// Writers that keep putting through every member, tolerating errors
 /// (leadership moves under them), recording what was acknowledged.
@@ -1047,28 +1362,49 @@ async fn move_leader_hands_leadership_to_the_target() {
     let first = leader_of(&nodes).id;
     let target = a_follower_of(&nodes).id;
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (acked, writers) = spawn_tolerant_writers(nodes.iter().map(|n| n.client.clone()).collect(), stop.clone());
+    let (acked, writers) = spawn_tolerant_writers(
+        nodes.iter().map(|n| n.client.clone()).collect(),
+        stop.clone(),
+    );
     sleep(Duration::from_millis(500)).await;
 
     // etcd's answers first.
     let follower = nodes.iter().find(|n| n.id != first).unwrap();
     let e = move_leader(follower, first).await.unwrap_err();
-    assert_eq!((e.code(), e.message()), (koris_domain::Code::FailedPrecondition, "etcdserver: not leader"));
+    assert_eq!(
+        (e.code(), e.message()),
+        (
+            koris_domain::Code::FailedPrecondition,
+            "etcdserver: not leader"
+        )
+    );
     let leader = nodes.iter().find(|n| n.id == first).unwrap();
     let e = move_leader(leader, 99).await.unwrap_err();
-    assert_eq!((e.code(), e.message()), (koris_domain::Code::FailedPrecondition, "etcdserver: bad leader transferee"));
-    move_leader(leader, first).await.expect("to itself: nothing to do");
+    assert_eq!(
+        (e.code(), e.message()),
+        (
+            koris_domain::Code::FailedPrecondition,
+            "etcdserver: bad leader transferee"
+        )
+    );
+    move_leader(leader, first)
+        .await
+        .expect("to itself: nothing to do");
     assert_eq!(leader_of(&nodes).id, first);
 
     for (from, to) in [(first, target), (target, first)] {
         let term = max_term(&nodes);
         let node = nodes.iter().find(|n| n.id == from).unwrap();
         let t = Instant::now();
-        move_leader(node, to).await.unwrap_or_else(|e| panic!("MoveLeader {from} -> {to}: {e}"));
+        move_leader(node, to)
+            .await
+            .unwrap_or_else(|e| panic!("MoveLeader {from} -> {to}: {e}"));
         let took = t.elapsed();
         eprintln!("MoveLeader {from} -> {to}: {took:?}");
         wait_for("every member to follow the target", || {
-            nodes.iter().all(|n| n.raft.metrics().borrow().current_leader == Some(to))
+            nodes
+                .iter()
+                .all(|n| n.raft.metrics().borrow_watched().current_leader == Some(to))
         })
         .await;
         assert_eq!(max_term(&nodes), term + 1, "one election, the target's");
@@ -1081,10 +1417,19 @@ async fn move_leader_hands_leadership_to_the_target() {
         w.await.unwrap();
     }
     let acked = acked.lock().unwrap().clone();
-    assert!(acked.values().sum::<u64>() > 20, "the writers wrote: {acked:?}");
-    let mut kv = KvClient::connect(leader_of(&nodes).client.clone()).await.unwrap();
+    assert!(
+        acked.values().sum::<u64>() > 20,
+        "the writers wrote: {acked:?}"
+    );
+    let mut kv = KvClient::connect(leader_of(&nodes).client.clone())
+        .await
+        .unwrap();
     let got = kv
-        .range(pb::RangeRequest { key: b"t".to_vec(), range_end: b"u".to_vec(), ..Default::default() })
+        .range(pb::RangeRequest {
+            key: b"t".to_vec(),
+            range_end: b"u".to_vec(),
+            ..Default::default()
+        })
         .await
         .unwrap()
         .into_inner();
@@ -1092,7 +1437,13 @@ async fn move_leader_hands_leadership_to_the_target() {
         .kvs
         .iter()
         .map(|kv| {
-            (String::from_utf8(kv.key.clone()).unwrap(), String::from_utf8(kv.value.clone()).unwrap().parse().unwrap())
+            (
+                String::from_utf8(kv.key.clone()).unwrap(),
+                String::from_utf8(kv.value.clone())
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
+            )
         })
         .collect();
     for (key, n) in &acked {
@@ -1109,22 +1460,37 @@ async fn move_leader_hands_leadership_to_the_target() {
 async fn move_leader_with_an_older_member() {
     let nodes = cluster(1).await;
     let leader = leader_of(&nodes).id;
-    let target = nodes.iter().map(|n| n.id).find(|id| *id != leader && *id != 3).unwrap();
+    let target = nodes
+        .iter()
+        .map(|n| n.id)
+        .find(|id| *id != leader && *id != 3)
+        .unwrap();
     let node = nodes.iter().find(|n| n.id == leader).unwrap();
-    move_leader(node, target).await.expect("MoveLeader between new members");
+    move_leader(node, target)
+        .await
+        .expect("MoveLeader between new members");
     wait_for("every member to follow the target", || {
-        nodes.iter().all(|n| n.raft.metrics().borrow().current_leader == Some(target))
+        nodes
+            .iter()
+            .all(|n| n.raft.metrics().borrow_watched().current_leader == Some(target))
     })
     .await;
 
     let node = nodes.iter().find(|n| n.id == target).unwrap();
     let e = move_leader(node, 3).await.unwrap_err();
-    assert_eq!((e.code(), e.message()), (koris_domain::Code::FailedPrecondition, "etcdserver: bad leader transferee"));
+    assert_eq!(
+        (e.code(), e.message()),
+        (
+            koris_domain::Code::FailedPrecondition,
+            "etcdserver: bad leader transferee"
+        )
+    );
     assert_eq!(leader_of(&nodes).id, target, "the leader stays");
 }
 
 mod domain;
-#[allow(unused_imports)] use domain::ReadMessage;
+#[allow(unused_imports)]
+use domain::ReadMessage;
 
 // Suppress periodic heartbeats so only the explicit read probes consume the faults.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1139,7 +1505,14 @@ async fn missed_read_round_recovers_only_with_a_fresh_majority() {
         }
     };
     inject(1);
-    assert!(leader.raft.ensure_linearizable().await.is_err());
+    assert!(leader
+        .raft
+        .ensure_linearizable(
+            openraft::LinearizerOption::from(openraft::ReadPolicy::ReadIndex)
+                .with_wait_timeout(Duration::from_millis(200))
+        )
+        .await
+        .is_err());
     inject(1);
     koris_raft::read_barrier(&leader.raft, None).await.unwrap();
     inject(8);
@@ -1148,3 +1521,5 @@ async fn missed_read_round_recovers_only_with_a_fresh_majority() {
         n.raft.shutdown().await.unwrap();
     }
 }
+
+use openraft::async_runtime::WatchReceiver as _;

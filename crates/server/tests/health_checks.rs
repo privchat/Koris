@@ -10,12 +10,12 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use koris_raft::kv_log_store::KvLogStore;
-use koris_raft::types::{NodeId, TypeConfig};
-use koris_raft::FastetcdStateMachine;
 use koris::server::recovery::{RecoveryAlarm, RecoveryRecord};
 use koris::server::space::SpaceConfig;
 use koris::server::ServerState;
+use koris_raft::kv_log_store::KvLogStore;
+use koris_raft::types::{NodeId, TypeConfig};
+use koris_raft::FastetcdStateMachine;
 use koris_storage::mvcc::MvccStore;
 use koris_storage::redb_engine::RedbEngine;
 use koris_storage::{KvStore, WriteBatch, WriteOptions};
@@ -26,7 +26,9 @@ async fn serve(state: Arc<ServerState>) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, koris::server::health::router(state)).await.unwrap();
+        axum::serve(listener, koris::server::health::router(state))
+            .await
+            .unwrap();
     });
     format!("http://{addr}")
 }
@@ -40,7 +42,10 @@ async fn get(base: &str, path: &str) -> (u16, String) {
 async fn a_healthy_member() {
     let h = start_test_server_full().await;
     let base = serve(h.state.clone()).await;
-    assert_eq!(get(&base, "/health").await, (200, r#"{"health":"true","reason":""}"#.into()));
+    assert_eq!(
+        get(&base, "/health").await,
+        (200, r#"{"health":"true","reason":""}"#.into())
+    );
     assert_eq!(get(&base, "/health?serializable=true").await.0, 200);
     assert_eq!(get(&base, "/livez").await, (200, "ok\n".into()));
     assert_eq!(get(&base, "/readyz").await, (200, "ok\n".into()));
@@ -50,8 +55,14 @@ async fn a_healthy_member() {
         body,
         "[+]data_corruption ok\n[+]serializable_read ok\n[+]linearizable_read ok\n[+]non_learner ok\nok\n"
     );
-    assert_eq!(get(&base, "/readyz/linearizable_read").await, (200, "ok\n".into()));
-    assert_eq!(get(&base, "/livez/serializable_read").await, (200, "ok\n".into()));
+    assert_eq!(
+        get(&base, "/readyz/linearizable_read").await,
+        (200, "ok\n".into())
+    );
+    assert_eq!(
+        get(&base, "/livez/serializable_read").await,
+        (200, "ok\n".into())
+    );
     assert_eq!(get(&base, "/readyz/nonsense").await.0, 404);
     assert_eq!(h.state.traffic.health_success.get(), 2);
 }
@@ -71,7 +82,10 @@ async fn nospace_fails_health_unless_excluded() {
     let base = serve(h.state.clone()).await;
     assert_eq!(
         get(&base, "/health").await,
-        (503, "{\"health\":\"false\",\"reason\":\"ALARM NOSPACE\"}\n".into())
+        (
+            503,
+            "{\"health\":\"false\",\"reason\":\"ALARM NOSPACE\"}\n".into()
+        )
     );
     assert_eq!(get(&base, "/health?exclude=NOSPACE").await.0, 200);
     // etcd's /readyz checks CORRUPT only; NOSPACE leaves the member ready.
@@ -93,21 +107,35 @@ async fn corrupt_fails_health_and_readyz_until_excluded() {
         backup_revision: 1,
     };
     let mut b = WriteBatch::new();
-    b.put("node_meta", b"recovered_from_backup", &bincode::serialize(&record).unwrap());
+    b.put(
+        "node_meta",
+        b"recovered_from_backup",
+        &bincode::serialize(&record).unwrap(),
+    );
     engine.commit(b, WriteOptions { sync: true }).await.unwrap();
     let mut state = (*h.state).clone();
     state.recovery = Arc::new(RecoveryAlarm::load(&engine).await.unwrap());
     assert!(state.recovery.active().is_some());
     let base = serve(Arc::new(state)).await;
     let (code, body) = get(&base, "/health").await;
-    assert_eq!((code, body.as_str()), (503, "{\"health\":\"false\",\"reason\":\"ALARM CORRUPT\"}\n"));
+    assert_eq!(
+        (code, body.as_str()),
+        (503, "{\"health\":\"false\",\"reason\":\"ALARM CORRUPT\"}\n")
+    );
     assert_eq!(get(&base, "/health?exclude=CORRUPT").await.0, 200);
     let (code, body) = get(&base, "/readyz").await;
     assert_eq!(code, 503);
-    assert!(body.contains("[-]data_corruption failed: alarm activated: CORRUPT\n"), "{body}");
+    assert!(
+        body.contains("[-]data_corruption failed: alarm activated: CORRUPT\n"),
+        "{body}"
+    );
     assert!(body.contains("[+]linearizable_read ok\n"), "{body}");
     assert_eq!(get(&base, "/readyz?exclude=data_corruption").await.0, 200);
-    assert_eq!(get(&base, "/livez").await.0, 200, "liveness does not look at alarms");
+    assert_eq!(
+        get(&base, "/livez").await.0,
+        200,
+        "liveness does not look at alarms"
+    );
 }
 
 /// A member of a two-voter cluster whose other voter never appears: no
@@ -116,19 +144,28 @@ async fn leaderless() -> (tempfile::TempDir, Arc<ServerState>) {
     let dir = tempfile::tempdir().unwrap();
     let engine: Arc<dyn KvStore> = Arc::new(RedbEngine::open(dir.path().join("kv.redb")).unwrap());
     let mvcc = MvccStore::open(engine.clone()).await.unwrap();
-    let sm = FastetcdStateMachine::open(mvcc, dir.path().join("snapshots")).await.unwrap();
+    let sm = FastetcdStateMachine::open(mvcc, dir.path().join("snapshots"))
+        .await
+        .unwrap();
     let config = Arc::new(
-        Config { heartbeat_interval: 50, election_timeout_min: 100, election_timeout_max: 200, ..Default::default() }
-            .validate()
-            .unwrap(),
+        Config {
+            heartbeat_interval: 50,
+            election_timeout_min: 100,
+            election_timeout_max: 200,
+            ..Default::default()
+        }
+        .validate()
+        .unwrap(),
     );
-    let raft = Raft::<TypeConfig>::new(1, config, NopNet, KvLogStore::new(engine), sm.clone())
+    let raft = Raft::<TypeConfig, _>::new(1, config, NopNet, KvLogStore::new(engine), sm.clone())
         .await
         .unwrap();
     let members: BTreeSet<NodeId> = [1, 2].into_iter().collect();
-    raft.initialize(members).await.unwrap();
+    raft.initialize(openraft::Membership::new_with_defaults(vec![members], []))
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(raft.metrics().borrow().current_leader.is_none());
+    assert!(raft.metrics().borrow_watched().current_leader.is_none());
     let forwarder = koris_raft::WriteForwarder::new(koris_raft::network::empty_peers());
     (dir, Arc::new(ServerState::new(raft, sm, 7, 1, forwarder)))
 }
@@ -139,7 +176,10 @@ async fn no_leader_fails_health_and_readyz_not_livez() {
     let base = serve(state).await;
     assert_eq!(
         get(&base, "/health").await,
-        (503, "{\"health\":\"false\",\"reason\":\"RAFT NO LEADER\"}\n".into())
+        (
+            503,
+            "{\"health\":\"false\",\"reason\":\"RAFT NO LEADER\"}\n".into()
+        )
     );
     // Serializable: this member's own state, no leader needed.
     assert_eq!(get(&base, "/health?serializable=true").await.0, 200);
@@ -166,10 +206,16 @@ async fn serve_metrics(state: Arc<ServerState>) -> String {
 async fn the_metrics_listener_answers_health_as_the_client_port_does() {
     let h = start_test_server_full().await;
     let base = serve_metrics(h.state.clone()).await;
-    assert_eq!(get(&base, "/health").await, (200, r#"{"health":"true","reason":""}"#.into()));
+    assert_eq!(
+        get(&base, "/health").await,
+        (200, r#"{"health":"true","reason":""}"#.into())
+    );
     assert_eq!(get(&base, "/livez").await, (200, "ok\n".into()));
     assert_eq!(get(&base, "/readyz").await, (200, "ok\n".into()));
-    assert_eq!(get(&base, "/readyz/linearizable_read").await, (200, "ok\n".into()));
+    assert_eq!(
+        get(&base, "/readyz/linearizable_read").await,
+        (200, "ok\n".into())
+    );
     assert_eq!(get(&base, "/livez/serializable_read?verbose").await.0, 200);
     let (code, body) = get(&base, "/metrics").await;
     assert_eq!(code, 200);
@@ -185,7 +231,10 @@ async fn the_metrics_listener_reports_no_leader() {
     let base = serve_metrics(state).await;
     assert_eq!(
         get(&base, "/health").await,
-        (503, "{\"health\":\"false\",\"reason\":\"RAFT NO LEADER\"}\n".into())
+        (
+            503,
+            "{\"health\":\"false\",\"reason\":\"RAFT NO LEADER\"}\n".into()
+        )
     );
     assert_eq!(get(&base, "/livez").await, (200, "ok\n".into()));
     assert_eq!(get(&base, "/readyz").await.0, 503);
@@ -198,7 +247,10 @@ async fn the_metrics_listener_reports_no_leader() {
 /// answer is the serving member's.
 #[tokio::test]
 async fn the_metrics_listener_answers_while_the_member_starts() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
     let mut startup = koris::server::startup::Startup::new();
     let early = koris::server::metrics::spawn_early_server(port, startup.status());
     let base = format!("http://{port}");
@@ -222,10 +274,16 @@ async fn the_metrics_listener_answers_while_the_member_starts() {
     assert!(body.starts_with("[-]starting: starting for "), "{body}");
     let (code, body) = get(&base, "/health").await;
     assert_eq!(code, 503);
-    assert!(body.contains(r#""health":"false""#) && body.contains("STARTING starting for"), "{body}");
+    assert!(
+        body.contains(r#""health":"false""#) && body.contains("STARTING starting for"),
+        "{body}"
+    );
     let (code, body) = get(&base, "/metrics").await;
     assert_eq!(code, 200);
-    assert!(body.contains("fastetcd_starting{phase=\"data_file_open\"} 1"), "{body}");
+    assert!(
+        body.contains("fastetcd_starting{phase=\"data_file_open\"} 1"),
+        "{body}"
+    );
 
     startup.phase("data_file_open");
     let (code, body) = get(&base, "/livez/serializable_read").await;
@@ -235,16 +293,26 @@ async fn the_metrics_listener_answers_while_the_member_starts() {
 
     // Serving: the member's own answers.
     let h = start_test_server_full().await;
-    early.install(koris::server::metrics::Metrics::new(), h.state.clone()).await;
+    early
+        .install(koris::server::metrics::Metrics::new(), h.state.clone())
+        .await;
     assert_eq!(get(&base, "/livez").await, (200, "ok\n".into()));
     assert_eq!(get(&base, "/readyz").await, (200, "ok\n".into()));
-    assert_eq!(get(&base, "/health").await, (200, r#"{"health":"true","reason":""}"#.into()));
+    assert_eq!(
+        get(&base, "/health").await,
+        (200, r#"{"health":"true","reason":""}"#.into())
+    );
     let (code, body) = get(&base, "/metrics").await;
     assert_eq!(code, 200);
-    assert!(body.contains("etcd_server_health_success_total") && !body.contains("fastetcd_starting"), "{body}");
+    assert!(
+        body.contains("etcd_server_health_success_total") && !body.contains("fastetcd_starting"),
+        "{body}"
+    );
     assert_eq!(get(&base, "/nonsense").await, (404, "not found\n".into()));
     drop(early);
-    let _rebound = tokio::net::TcpListener::bind(port).await.expect("installed metrics port still held");
+    let _rebound = tokio::net::TcpListener::bind(port)
+        .await
+        .expect("installed metrics port still held");
 }
 
 /// A start with nothing moving for `STALL` fails `/livez` (a stall below
@@ -262,13 +330,24 @@ fn a_stalled_start_fails_livez() {
     };
     let resp = koris::server::metrics::starting_response(&r, "/livez");
     assert_eq!(resp.status().as_u16(), 503);
-    let ok = koris::server::startup::StartupReport { since_progress: Duration::from_secs(3), ..r };
-    assert_eq!(koris::server::metrics::starting_response(&ok, "/livez").status().as_u16(), 200);
+    let ok = koris::server::startup::StartupReport {
+        since_progress: Duration::from_secs(3),
+        ..r
+    };
+    assert_eq!(
+        koris::server::metrics::starting_response(&ok, "/livez")
+            .status()
+            .as_u16(),
+        200
+    );
 }
 
 #[tokio::test]
 async fn dropping_early_metrics_releases_listener_before_install() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
     for _ in 0..3 {
         let startup = koris::server::startup::Startup::new();
         let early = koris::server::metrics::spawn_early_server(port, startup.status());
@@ -276,12 +355,19 @@ async fn dropping_early_metrics_releases_listener_before_install() {
             while tokio::net::TcpStream::connect(port).await.is_err() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-        }).await.expect("monitor never started");
+        })
+        .await
+        .expect("monitor never started");
         drop(early);
-        let listener = tokio::net::TcpListener::bind(port).await.expect("metrics port still held");
+        let listener = tokio::net::TcpListener::bind(port)
+            .await
+            .expect("metrics port still held");
         drop(listener);
     }
 }
 
 mod domain;
-#[allow(unused_imports)] use domain::ReadMessage;
+#[allow(unused_imports)]
+use domain::ReadMessage;
+
+use openraft::async_runtime::WatchReceiver as _;

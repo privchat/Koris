@@ -3,16 +3,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::peer::{Code, PeerClient, PeerConfig, PeerError, RaftPeer};
-use openraft::error::InstallSnapshotError;
-use openraft::error::NetworkError;
-use openraft::error::RPCError;
-use openraft::error::RaftError;
+use openraft::errors::NetworkError;
+use openraft::errors::RPCError;
+use openraft::errors::RaftError;
 use openraft::network::RPCOption;
-use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
+use openraft::raft::{AppendEntriesRequest, VoteRequest, VoteResponse};
+use openraft_legacy::network_v1::{
+    AppendEntriesResponse, ChunkedSnapshotReceiver, InstallSnapshotError, InstallSnapshotRequest,
+    InstallSnapshotResponse, RaftNetwork,
 };
-use openraft::Raft;
 use tokio::sync::RwLock;
 
 use crate::types::{NodeId, TypeConfig};
@@ -67,6 +66,7 @@ pub struct PeerNetworkFactory {
     peers: PeerEndpoints,
     config: PeerConfig,
     dial: DialOptions,
+    replication_timeout: Option<std::time::Duration>,
 }
 
 impl PeerNetworkFactory {
@@ -80,7 +80,14 @@ impl PeerNetworkFactory {
             peers,
             config,
             dial: DialOptions::default(),
+            replication_timeout: None,
         }
+    }
+
+    /// Allow data replication to wait for disk without stretching empty heartbeats.
+    pub fn with_replication_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.replication_timeout = Some(timeout);
+        self
     }
 
     /// Connect timeout and keepalive for its peer connections (#168).
@@ -91,7 +98,11 @@ impl PeerNetworkFactory {
 }
 
 impl openraft::network::RaftNetworkFactory<TypeConfig> for PeerNetworkFactory {
-    type Network = PeerNetwork;
+    type Network = openraft_legacy::network_v1::Adapter<
+        TypeConfig,
+        PeerNetwork,
+        Box<crate::snapshot_data::SnapshotFile>,
+    >;
 
     async fn new_client(&mut self, target: NodeId, node: &openraft::BasicNode) -> Self::Network {
         PeerNetwork {
@@ -100,9 +111,11 @@ impl openraft::network::RaftNetworkFactory<TypeConfig> for PeerNetworkFactory {
             peers: self.peers.clone(),
             config: self.config.clone(),
             dial: self.dial,
+            replication_timeout: self.replication_timeout,
             client: tokio::sync::Mutex::new(None),
             snapshot: tokio::sync::Mutex::new(None),
         }
+        .into_v2()
     }
 }
 
@@ -127,18 +140,24 @@ pub const MEMBERSHIP_IN_PROGRESS_WAIT: std::time::Duration = std::time::Duration
 /// The result of a membership change, as openraft returns it.
 pub type MembershipResult = Result<
     openraft::raft::ClientWriteResponse<TypeConfig>,
-    RaftError<NodeId, openraft::error::ClientWriteError<NodeId, openraft::BasicNode>>,
+    RaftError<
+        crate::types::TypeConfig,
+        openraft::errors::ClientWriteError<crate::types::TypeConfig>,
+    >,
 >;
 
 /// Whether openraft refused a membership change because another is not
 /// committed yet.
 pub fn is_membership_in_progress(
-    e: &RaftError<NodeId, openraft::error::ClientWriteError<NodeId, openraft::BasicNode>>,
+    e: &RaftError<
+        crate::types::TypeConfig,
+        openraft::errors::ClientWriteError<crate::types::TypeConfig>,
+    >,
 ) -> bool {
     matches!(
         e,
-        RaftError::APIError(openraft::error::ClientWriteError::ChangeMembershipError(
-            openraft::error::ChangeMembershipError::InProgress(_)
+        RaftError::APIError(openraft::errors::ClientWriteError::ChangeMembershipError(
+            openraft::errors::ChangeMembershipError::InProgress(_)
         ))
     )
 }
@@ -152,7 +171,7 @@ pub fn is_membership_in_progress(
 /// member that does not lead (openraft checks its own, possibly older,
 /// view of the membership before it checks leadership), is returned as is.
 pub async fn change_membership_waiting<F, Fut>(
-    raft: &Raft<TypeConfig>,
+    raft: &crate::KorisRaft,
     mut change: F,
 ) -> MembershipResult
 where
@@ -202,12 +221,44 @@ pub fn unreachable_backoff() -> impl Iterator<Item = std::time::Duration> + Send
 /// openraft waits ([`unreachable_backoff`]) before the next attempt; it
 /// retried such a member at once, about every millisecond, for as long as
 /// it was down (fastetcd#226). Anything else stays [`RPCError::Network`].
-fn call_error<E: std::error::Error>(status: PeerError) -> RPCError<NodeId, openraft::BasicNode, E> {
+fn call_error<E: std::error::Error>(status: PeerError) -> RPCError<crate::types::TypeConfig, E> {
     if status.code() == Code::Unavailable {
-        RPCError::Unreachable(openraft::error::Unreachable::new(&status))
+        RPCError::Unreachable(openraft::errors::Unreachable::new(&status))
     } else {
         RPCError::Network(NetworkError::new(&status))
     }
+}
+
+type SnapshotRpcError = RPCError<TypeConfig, RaftError<TypeConfig, InstallSnapshotError>>;
+
+fn snapshot_reply(
+    target: NodeId,
+    resp: &[u8],
+) -> Result<InstallSnapshotResponse<TypeConfig>, SnapshotRpcError> {
+    let result: Result<InstallSnapshotResponse<TypeConfig>, InstallSnapshotError> =
+        decode(resp).map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
+    result.map_err(|e| {
+        RPCError::RemoteError(openraft::errors::RemoteError::new(
+            target,
+            RaftError::APIError(e),
+        ))
+    })
+}
+
+#[test]
+fn lost_snapshot_reply_preserves_restart_offset() {
+    use openraft_legacy::network_v1::SnapshotMismatch;
+    let mismatch = InstallSnapshotError::SnapshotMismatch(SnapshotMismatch {
+        expect: ("snapshot", 0).into(),
+        got: ("snapshot", 131072).into(),
+    });
+    let reply: Result<InstallSnapshotResponse<TypeConfig>, _> = Err(mismatch.clone());
+    let bytes = bincode::serialize(&reply).unwrap();
+    let Err(RPCError::RemoteError(remote)) = snapshot_reply(7, &bytes) else {
+        panic!("sender needs the remote mismatch to reset its offset");
+    };
+    assert_eq!(remote.target, 7);
+    assert!(matches!(remote.source, RaftError::APIError(e) if e == mismatch));
 }
 
 /// Per-peer network handle. Lazily dials the first time it's used and
@@ -225,6 +276,7 @@ pub struct PeerNetwork {
     peers: PeerEndpoints,
     config: PeerConfig,
     dial: DialOptions,
+    replication_timeout: Option<std::time::Duration>,
     client: tokio::sync::Mutex<Option<PeerClient>>,
     // A stalled snapshot must not queue votes or heartbeats behind its chunks.
     snapshot: tokio::sync::Mutex<Option<PeerClient>>,
@@ -235,7 +287,8 @@ impl PeerNetwork {
         &self,
         snapshot: bool,
         ttl: std::time::Duration,
-    ) -> Result<PeerClient, RPCError<NodeId, openraft::BasicNode, RaftError<NodeId>>> {
+    ) -> Result<PeerClient, RPCError<crate::types::TypeConfig, RaftError<crate::types::TypeConfig>>>
+    {
         let mut guard = if snapshot {
             &self.snapshot
         } else {
@@ -262,28 +315,35 @@ impl PeerNetwork {
         let cli = PeerClient::dial(&url, self.target, &self.config, dial)
             .await
             .map_err(|e| {
-                RPCError::Unreachable(openraft::error::Unreachable::new(&std::io::Error::other(e)))
+                RPCError::Unreachable(openraft::errors::Unreachable::new(&std::io::Error::other(
+                    e,
+                )))
             })?;
         *guard = Some(cli.clone());
         Ok(cli)
     }
 }
 
-impl openraft::network::RaftNetwork<TypeConfig> for PeerNetwork {
+impl RaftNetwork<TypeConfig> for PeerNetwork {
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<TypeConfig>,
         option: RPCOption,
     ) -> Result<
-        AppendEntriesResponse<NodeId>,
-        RPCError<NodeId, openraft::BasicNode, RaftError<NodeId>>,
+        AppendEntriesResponse<crate::types::TypeConfig>,
+        RPCError<crate::types::TypeConfig, RaftError<crate::types::TypeConfig>>,
     > {
+        let ttl = if rpc.entries.is_empty() {
+            option.hard_ttl()
+        } else {
+            self.replication_timeout.unwrap_or(option.hard_ttl())
+        };
         let start = std::time::Instant::now();
         let data =
             bincode::serialize(&rpc).map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
-        let cli = self.client(false, option.hard_ttl()).await?;
+        let cli = self.client(false, ttl).await?;
         let resp = cli
-            .append_entries(data, option.hard_ttl().saturating_sub(start.elapsed()))
+            .append_entries(data, ttl.saturating_sub(start.elapsed()))
             .await
             .map_err(call_error)?;
         decode(&resp).map_err(|e| RPCError::Network(NetworkError::new(&e)))
@@ -294,8 +354,11 @@ impl openraft::network::RaftNetwork<TypeConfig> for PeerNetwork {
         rpc: InstallSnapshotRequest<TypeConfig>,
         option: RPCOption,
     ) -> Result<
-        InstallSnapshotResponse<NodeId>,
-        RPCError<NodeId, openraft::BasicNode, RaftError<NodeId, InstallSnapshotError>>,
+        InstallSnapshotResponse<crate::types::TypeConfig>,
+        RPCError<
+            crate::types::TypeConfig,
+            RaftError<crate::types::TypeConfig, InstallSnapshotError>,
+        >,
     > {
         let start = std::time::Instant::now();
         let data =
@@ -308,7 +371,6 @@ impl openraft::network::RaftNetwork<TypeConfig> for PeerNetwork {
                 RPCError::Network(n) => RPCError::Network(n),
                 RPCError::Timeout(t) => RPCError::Timeout(t),
                 RPCError::Unreachable(u) => RPCError::Unreachable(u),
-                RPCError::PayloadTooLarge(p) => RPCError::PayloadTooLarge(p),
                 RPCError::RemoteError(_) => RPCError::Network(NetworkError::new(
                     &std::io::Error::other("remote raft error"),
                 )),
@@ -317,15 +379,17 @@ impl openraft::network::RaftNetwork<TypeConfig> for PeerNetwork {
             .install_snapshot(data, option.hard_ttl().saturating_sub(start.elapsed()))
             .await
             .map_err(call_error)?;
-        decode(&resp).map_err(|e| RPCError::Network(NetworkError::new(&e)))
+        snapshot_reply(self.target, &resp)
     }
 
     async fn vote(
         &mut self,
-        rpc: VoteRequest<NodeId>,
+        rpc: VoteRequest<crate::types::TypeConfig>,
         option: RPCOption,
-    ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, openraft::BasicNode, RaftError<NodeId>>>
-    {
+    ) -> Result<
+        VoteResponse<crate::types::TypeConfig>,
+        RPCError<crate::types::TypeConfig, RaftError<crate::types::TypeConfig>>,
+    > {
         let start = std::time::Instant::now();
         let data =
             bincode::serialize(&rpc).map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
@@ -335,6 +399,21 @@ impl openraft::network::RaftNetwork<TypeConfig> for PeerNetwork {
             .await
             .map_err(call_error)?;
         decode(&resp).map_err(|e| RPCError::Network(NetworkError::new(&e)))
+    }
+
+    async fn transfer_leader(
+        &mut self,
+        rpc: openraft::raft::TransferLeaderRequest<TypeConfig>,
+        option: RPCOption,
+    ) -> Result<openraft::raft::TransferLeaderResponse<TypeConfig>, RPCError<TypeConfig>> {
+        let bytes =
+            bincode::serialize(&rpc).map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
+        let client = self
+            .client(false, option.hard_ttl())
+            .await
+            .map_err(|e| RPCError::Unreachable(openraft::errors::Unreachable::new(&e)))?;
+        let reply = client.transfer_leader(bytes).await.map_err(call_error)?;
+        decode(&reply).map_err(|e| RPCError::Network(NetworkError::new(&e)))
     }
 
     fn backoff(&self) -> openraft::network::Backoff {
@@ -547,33 +626,6 @@ impl WriteForwarder {
         decode(&resp).map_err(|e| ConfirmError::Unreachable(e.to_string()))
     }
 
-    /// Ask `target` to accept a leader transfer (#57), within `timeout`.
-    /// `Ok(true)`: its vote was the request's leader vote, so it waived
-    /// that vote's lease (and, if it is the target, started an election).
-    pub async fn transfer_leader(
-        &self,
-        target: NodeId,
-        req: &crate::types::TransferLeaderRequest,
-        timeout: std::time::Duration,
-    ) -> Result<bool, ConfirmError> {
-        let data = bincode::serialize(req).map_err(|e| ConfirmError::Unreachable(e.to_string()))?;
-        let call = async {
-            let cli = self
-                .client(target)
-                .await
-                .map_err(ConfirmError::Unreachable)?;
-            match cli.transfer_leader(data).await {
-                Ok(r) => Ok(r),
-                Err(s) if s.code() == Code::Unimplemented => Err(ConfirmError::Older),
-                Err(s) => Err(ConfirmError::Unreachable(s.message().to_string())),
-            }
-        };
-        let resp = tokio::time::timeout(timeout, call)
-            .await
-            .map_err(|_| ConfirmError::Unreachable(format!("no answer in {timeout:?}")))??;
-        decode(&resp).map_err(|e| ConfirmError::Unreachable(e.to_string()))
-    }
-
     /// Forward a linearizable Range to `target`'s `ForwardRead` RPC and
     /// return the leader's `RangeResult` (#10) with the revision the
     /// leader read at (see
@@ -617,13 +669,13 @@ impl WriteForwarder {
 }
 
 /// Server-side handler for inbound peer RPCs. Holds a clone of the
-/// local `Raft<TypeConfig>` and dispatches each bincode-decoded
+/// local `crate::KorisRaft` and dispatches each bincode-decoded
 /// request into the appropriate openraft method. Also holds the
 /// `MvccStore` so it can serve a forwarded linearizable read (#10)
 /// against the leader's own state machine.
 #[derive(Clone)]
 pub struct RaftPeerService {
-    raft: Raft<TypeConfig>,
+    raft: crate::KorisRaft,
     mvcc: koris_storage::mvcc::MvccStore,
     /// Answers `ConfirmLeader` (#75); without it the RPC is
     /// `Unimplemented`, as from an older member.
@@ -638,7 +690,7 @@ pub struct RaftPeerService {
 }
 
 impl RaftPeerService {
-    pub fn new(raft: Raft<TypeConfig>, mvcc: koris_storage::mvcc::MvccStore) -> Self {
+    pub fn new(raft: crate::KorisRaft, mvcc: koris_storage::mvcc::MvccStore) -> Self {
         Self {
             raft,
             mvcc,
@@ -688,6 +740,7 @@ impl RaftPeer for RaftPeerService {
             .raft
             .append_entries(req)
             .await
+            .map(AppendEntriesResponse::from)
             .map_err(|e| PeerError::internal(format!("raft.append_entries: {e}")))?;
         let data = bincode::serialize(&resp)
             .map_err(|e| PeerError::internal(format!("encode response: {e}")))?;
@@ -701,18 +754,20 @@ impl RaftPeer for RaftPeerService {
         let req: InstallSnapshotRequest<TypeConfig> = decode(request.bytes)
             .map_err(|e| PeerError::invalid_argument(format!("decode InstallSnapshot: {e}")))?;
         request.check_sender(req.vote.leader_id.node_id)?;
-        let resp = self
-            .raft
-            .install_snapshot(req)
-            .await
-            .map_err(|e| PeerError::internal(format!("raft.install_snapshot: {e}")))?;
+        // A lost final reply can leave the receiver with no active stream.
+        // Preserve mismatch as a typed API error so the sender restarts at zero.
+        let resp = match self.raft.install_snapshot(req).await {
+            Ok(r) => Ok(r),
+            Err(RaftError::APIError(e)) => Err(e),
+            Err(e) => return Err(PeerError::internal(format!("raft.install_snapshot: {e}"))),
+        };
         let data = bincode::serialize(&resp)
             .map_err(|e| PeerError::internal(format!("encode response: {e}")))?;
         Ok(data)
     }
 
     async fn vote(&self, request: crate::peer::PeerRequest<'_>) -> Result<Vec<u8>, PeerError> {
-        let req: VoteRequest<NodeId> = decode(request.bytes)
+        let req: VoteRequest<crate::types::TypeConfig> = decode(request.bytes)
             .map_err(|e| PeerError::invalid_argument(format!("decode Vote: {e}")))?;
         request.check_sender(req.vote.leader_id.node_id)?;
         let resp = self
@@ -846,10 +901,12 @@ impl RaftPeer for RaftPeerService {
         &self,
         request: crate::peer::PeerRequest<'_>,
     ) -> Result<Vec<u8>, PeerError> {
-        let req: crate::types::TransferLeaderRequest = decode(request.bytes)
+        let req: openraft::raft::TransferLeaderRequest<TypeConfig> = decode(request.bytes)
             .map_err(|e| PeerError::invalid_argument(format!("decode TransferLeader: {e}")))?;
-        request.check_sender(req.leader_vote.leader_id.node_id)?;
-        let accepted = crate::leader_transfer::accept(&self.raft, req)
+        request.check_sender(req.from_leader().leader_id.node_id)?;
+        let accepted = self
+            .raft
+            .handle_transfer_leader(req)
             .await
             .map_err(|e| PeerError::internal(format!("raft: {e}")))?;
         let data = bincode::serialize(&accepted)
@@ -925,7 +982,7 @@ impl RaftPeer for RaftPeerService {
                 let known = self
                     .raft
                     .metrics()
-                    .borrow()
+                    .borrow_watched()
                     .membership_config
                     .membership()
                     .get_node(&node_id)
@@ -1040,4 +1097,55 @@ fn decode<T: serde::de::DeserializeOwned>(data: &[u8]) -> bincode::Result<T> {
         .with_limit(PEER_MAX_DECODE_BYTES as u64)
         .reject_trailing_bytes()
         .deserialize(data)
+}
+
+use openraft::async_runtime::WatchReceiver as _;
+
+/// No peer I/O during offline recovery or single-node tests.
+#[derive(Clone)]
+pub struct OfflinePeers;
+
+impl openraft::network::RaftNetworkFactory<TypeConfig> for OfflinePeers {
+    type Network = openraft_legacy::network_v1::Adapter<
+        TypeConfig,
+        Self,
+        Box<crate::snapshot_data::SnapshotFile>,
+    >;
+    async fn new_client(&mut self, _: NodeId, _: &openraft::BasicNode) -> Self::Network {
+        OfflinePeers.into_v2()
+    }
+}
+
+fn offline<E: std::error::Error>() -> RPCError<TypeConfig, E> {
+    RPCError::Unreachable(openraft::errors::Unreachable::new(&std::io::Error::other(
+        "offline: no peers",
+    )))
+}
+
+impl RaftNetwork<TypeConfig> for OfflinePeers {
+    async fn append_entries(
+        &mut self,
+        _: AppendEntriesRequest<TypeConfig>,
+        _: RPCOption,
+    ) -> Result<AppendEntriesResponse<TypeConfig>, RPCError<TypeConfig, RaftError<TypeConfig>>>
+    {
+        Err(offline())
+    }
+    async fn install_snapshot(
+        &mut self,
+        _: InstallSnapshotRequest<TypeConfig>,
+        _: RPCOption,
+    ) -> Result<
+        InstallSnapshotResponse<TypeConfig>,
+        RPCError<TypeConfig, RaftError<TypeConfig, InstallSnapshotError>>,
+    > {
+        Err(offline())
+    }
+    async fn vote(
+        &mut self,
+        _: VoteRequest<TypeConfig>,
+        _: RPCOption,
+    ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig, RaftError<TypeConfig>>> {
+        Err(offline())
+    }
 }

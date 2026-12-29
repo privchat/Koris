@@ -23,16 +23,10 @@
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 
-use openraft::storage::RaftStateMachine;
 use openraft::storage::RaftSnapshotBuilder;
+use openraft::storage::RaftStateMachine;
 use openraft::storage::Snapshot;
-use openraft::AnyError;
-use openraft::ErrorSubject;
-use openraft::ErrorVerb;
-use openraft::LogId;
 use openraft::SnapshotMeta;
-use openraft::StorageError;
-use openraft::StorageIOError;
 use openraft::StoredMembership;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex};
@@ -43,7 +37,7 @@ use koris_storage::mvcc::{ApplyItem, ApplyOutcome, MvccStore};
 
 use crate::snapshot_data::{Content, SnapshotFile};
 use crate::snapshot_store::{self, SnapshotStore};
-use crate::types::{FastetcdLogEntry, FastetcdLogResponse, NodeId, TypeConfig};
+use crate::types::{FastetcdLogEntry, FastetcdLogResponse, TypeConfig};
 
 /// Concrete state machine type, clonable, owned by the openraft
 /// internals.
@@ -74,17 +68,16 @@ pub struct FastetcdStateMachine {
 }
 
 /// `LogId` → the value [`FastetcdStateMachine::applied_index`] carries.
-pub(crate) fn next_index(log_id: Option<&LogId<NodeId>>) -> u64 {
+pub(crate) fn next_index(log_id: Option<&crate::KorisLogId>) -> u64 {
     log_id.map_or(0, |l| l.index + 1)
 }
 
 struct Inner {
-    last_applied_log_id: Option<LogId<NodeId>>,
-    last_membership: StoredMembership<NodeId, openraft::BasicNode>,
+    last_applied_log_id: Option<crate::KorisLogId>,
+    last_membership: openraft::alias::StoredMembershipOf<crate::types::TypeConfig>,
     /// Metadata of the current on-disk snapshot (`current.snap`), if
     /// any. The body is read from disk on demand, not held here.
-    current_snapshot: Option<SnapshotMeta<NodeId, openraft::BasicNode>>,
-    snapshot_idx: u64,
+    current_snapshot: Option<openraft::alias::SnapshotMetaOf<crate::types::TypeConfig>>,
     /// `(log index, sub-entries applied)` of a batched entry, as last
     /// committed (fastetcd#75). Read at open; see `apply_batch`.
     batch_progress: Option<(u64, usize)>,
@@ -111,8 +104,8 @@ fn decode_progress(b: &[u8]) -> Option<(u64, usize)> {
 #[cfg(test)]
 #[derive(Debug, Serialize, Deserialize)]
 struct SnapshotPayload {
-    last_applied_log_id: Option<LogId<NodeId>>,
-    last_membership: StoredMembership<NodeId, openraft::BasicNode>,
+    last_applied_log_id: Option<crate::KorisLogId>,
+    last_membership: openraft::alias::StoredMembershipOf<crate::types::TypeConfig>,
     // MVCC tables (raw bytes, engine-encoded). Order doesn't matter
     // for correctness; we re-apply via the KvStore directly.
     kv_table: Vec<(Vec<u8>, Vec<u8>)>,
@@ -165,9 +158,15 @@ struct SnapshotBody {
 impl SnapshotBody {
     fn write_to(&self, w: &mut impl Write) -> std::io::Result<()> {
         bincode::serialize_into(&mut *w, &self.payload).map_err(bincode_io)?;
-        let trailer = SnapshotTrailer { magic: TRAILER_MAGIC, auth: self.auth.clone() };
+        let trailer = SnapshotTrailer {
+            magic: TRAILER_MAGIC,
+            auth: self.auth.clone(),
+        };
         bincode::serialize_into(&mut *w, &trailer).map_err(bincode_io)?;
-        let leases = LeaseTrailer { magic: LEASE_TRAILER_MAGIC, leases: self.leases.clone() };
+        let leases = LeaseTrailer {
+            magic: LEASE_TRAILER_MAGIC,
+            leases: self.leases.clone(),
+        };
         bincode::serialize_into(&mut *w, &leases).map_err(bincode_io)
     }
 
@@ -182,7 +181,11 @@ impl SnapshotBody {
         // Each trailer is optional: a body from a member older than it
         // ends before it.
         let Some(t) = read_trailer::<SnapshotTrailer>(r)? else {
-            return Ok(Self { payload, auth: None, leases: None });
+            return Ok(Self {
+                payload,
+                auth: None,
+                leases: None,
+            });
         };
         if t.magic != TRAILER_MAGIC {
             return Err(unknown_magic("snapshot trailer"));
@@ -192,7 +195,11 @@ impl SnapshotBody {
             Some(_) => return Err(unknown_magic("snapshot lease trailer")),
             None => None,
         };
-        Ok(Self { payload, auth: t.auth, leases })
+        Ok(Self {
+            payload,
+            auth: t.auth,
+            leases,
+        })
     }
 }
 
@@ -208,7 +215,10 @@ fn read_trailer<T: serde::de::DeserializeOwned>(r: &mut impl Read) -> std::io::R
 }
 
 fn unknown_magic(what: &str) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{what} has an unknown magic"))
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("{what} has an unknown magic"),
+    )
 }
 
 impl FastetcdStateMachine {
@@ -222,9 +232,10 @@ impl FastetcdStateMachine {
     /// already purged the early entries ("expected index [0, N), got
     /// [None, None)"), or silently double-applied every mutation when
     /// the log happened to be intact (fastetcd#9).
-    pub async fn open(mvcc: MvccStore, snapshot_dir: impl Into<std::path::PathBuf>)
-        -> Result<Self, anyhow::Error>
-    {
+    pub async fn open(
+        mvcc: MvccStore,
+        snapshot_dir: impl Into<std::path::PathBuf>,
+    ) -> Result<Self, anyhow::Error> {
         Self::open_with_retention(mvcc, snapshot_dir, snapshot_store::DEFAULT_RETAIN).await
     }
 
@@ -244,11 +255,11 @@ impl FastetcdStateMachine {
         // what `install_snapshot` writes — decoding it as a bare
         // `LogId` would silently skip bincode's one-byte Option tag and
         // shift every field.
-        let last_applied_log_id: Option<LogId<NodeId>> = match applied_bytes {
+        let last_applied_log_id: Option<crate::KorisLogId> = match applied_bytes {
             Some(b) => bincode::deserialize(&b)?,
             None => None,
         };
-        let last_membership: StoredMembership<NodeId, openraft::BasicNode> =
+        let last_membership: openraft::alias::StoredMembershipOf<crate::types::TypeConfig> =
             match membership_bytes {
                 Some(b) => bincode::deserialize(&b)?,
                 None => StoredMembership::default(),
@@ -271,7 +282,6 @@ impl FastetcdStateMachine {
                 last_applied_log_id,
                 last_membership,
                 current_snapshot,
-                snapshot_idx: 0,
                 batch_progress,
             })),
             mvcc,
@@ -299,14 +309,13 @@ impl FastetcdStateMachine {
     /// room was refused.
     async fn write_snapshot(
         &self,
-        meta: &SnapshotMeta<NodeId, openraft::BasicNode>,
+        meta: &openraft::alias::SnapshotMetaOf<crate::types::TypeConfig>,
         source: BodySource,
-    ) -> Result<WrittenSnapshot, StorageError<NodeId>> {
+    ) -> Result<WrittenSnapshot, std::io::Error> {
         let snapshots = self.snapshots.clone();
         let meta = meta.clone();
-        let signature = meta.signature();
         let rt = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || -> Result<WrittenSnapshot, StorageError<NodeId>> {
+        tokio::task::spawn_blocking(move || -> Result<WrittenSnapshot, std::io::Error> {
             let written = snapshots
                 .store_with(&meta, |f| {
                     let mut w = BufWriter::with_capacity(1 << 20, f);
@@ -330,9 +339,7 @@ impl FastetcdStateMachine {
                          with the server stopped)."
                     );
                     let mut bytes = std::io::Cursor::new(Vec::new());
-                    write_body(&mut bytes, &source, &rt).map_err(|e| {
-                        StorageIOError::write_snapshot(Some(meta.signature()), AnyError::new(&e))
-                    })?;
+                    write_body(&mut bytes, &source, &rt).map_err(|e| std::io::Error::other(e))?;
                     let bytes = bytes.into_inner();
                     Ok(WrittenSnapshot {
                         body: SnapshotFile::memory(bytes),
@@ -342,12 +349,19 @@ impl FastetcdStateMachine {
             }
         })
         .await
-        .map_err(|e| StorageIOError::write_snapshot(Some(signature), AnyError::new(&e)))?
+        .map_err(|e| std::io::Error::other(e))?
     }
 
     /// Build a snapshot now, on behalf of `get_current_snapshot`.
-    async fn build_now(&self) -> Result<Snapshot<TypeConfig>, StorageError<NodeId>> {
-        FastetcdSnapshotBuilder { sm: self.clone() }.build_snapshot().await
+    async fn build_now(
+        &self,
+    ) -> Result<
+        openraft::alias::SnapshotOf<crate::types::TypeConfig, Box<SnapshotFile>>,
+        std::io::Error,
+    > {
+        FastetcdSnapshotBuilder { sm: self.clone() }
+            .build_snapshot()
+            .await
     }
 
     /// Bytes the retained snapshots occupy on the data volume. The space
@@ -410,10 +424,16 @@ impl FastetcdStateMachine {
             // At most MAX_RUN per commit, yielding between them: one
             // commit (and the write lock it holds) stays short, so reads
             // and this runtime's other tasks (heartbeats) get in.
-            let run: Vec<ApplyItem<'_>> = subs[j..].iter().take(MAX_RUN).map_while(groupable).collect();
+            let run: Vec<ApplyItem<'_>> = subs[j..]
+                .iter()
+                .take(MAX_RUN)
+                .map_while(groupable)
+                .collect();
             if run.len() > 1 {
                 let end = j + run.len();
-                self.mvcc.stage_batch_progress(encode_progress(index, end)).await;
+                self.mvcc
+                    .stage_batch_progress(encode_progress(index, end))
+                    .await;
                 if end == subs.len() {
                     self.mvcc.stage_raft_meta(applied_bytes.clone(), None).await;
                     applied_staged = true;
@@ -434,7 +454,9 @@ impl FastetcdStateMachine {
                 tokio::task::yield_now().await;
                 continue;
             }
-            self.mvcc.stage_batch_progress(encode_progress(index, j + 1)).await;
+            self.mvcc
+                .stage_batch_progress(encode_progress(index, j + 1))
+                .await;
             if j + 1 == subs.len() {
                 self.mvcc.stage_raft_meta(applied_bytes.clone(), None).await;
                 applied_staged = true;
@@ -492,8 +514,8 @@ impl FastetcdStateMachine {
     /// a healthy or genuinely empty node is left alone.
     pub async fn recover_applied_floor(
         &self,
-        floor: Option<LogId<NodeId>>,
-    ) -> Result<Option<LogId<NodeId>>, anyhow::Error> {
+        floor: Option<crate::KorisLogId>,
+    ) -> Result<Option<crate::KorisLogId>, anyhow::Error> {
         let Some(floor) = floor else {
             return Ok(None);
         };
@@ -516,7 +538,8 @@ impl FastetcdStateMachine {
     /// (fastetcd#11).
     pub async fn membership_is_empty(&self) -> bool {
         let g = self.inner.lock().await;
-        g.last_membership.membership().voter_ids().next().is_none()
+        let empty = g.last_membership.membership().voter_ids().next().is_none();
+        empty
     }
 
     /// Install a `last_membership` reconstructed during upgrade recovery
@@ -525,7 +548,7 @@ impl FastetcdStateMachine {
     /// the correct voter set at startup instead of an empty one.
     pub async fn recover_membership(
         &self,
-        membership: StoredMembership<NodeId, openraft::BasicNode>,
+        membership: openraft::alias::StoredMembershipOf<crate::types::TypeConfig>,
     ) -> Result<(), anyhow::Error> {
         let bytes = bincode::serialize(&membership)?;
         self.mvcc.persist_membership(&bytes).await?;
@@ -563,8 +586,8 @@ const BODY_CHUNK: usize = 128;
 /// with it, and the trailers' small tables.
 struct BodySource {
     snap: Arc<dyn koris_storage::Snapshot>,
-    last_applied_log_id: Option<LogId<NodeId>>,
-    last_membership: StoredMembership<NodeId, openraft::BasicNode>,
+    last_applied_log_id: Option<crate::KorisLogId>,
+    last_membership: openraft::alias::StoredMembershipOf<crate::types::TypeConfig>,
     auth: AuthTables,
     leases: LeaseTables,
 }
@@ -593,7 +616,10 @@ fn write_body<W: Write + Seek>(
         let mut start: Bound<Vec<u8>> = Bound::Unbounded;
         loop {
             let chunk = rt
-                .block_on(src.snap.range(table, start.clone(), Bound::Unbounded, BODY_CHUNK))
+                .block_on(
+                    src.snap
+                        .range(table, start.clone(), Bound::Unbounded, BODY_CHUNK),
+                )
                 .map_err(std::io::Error::other)?;
             for (k, v) in &chunk {
                 bincode::serialize_into(&mut *w, &(k, v)).map_err(bincode_io)?;
@@ -609,9 +635,15 @@ fn write_body<W: Write + Seek>(
         w.write_all(&n.to_le_bytes())?;
         w.seek(SeekFrom::Start(end))?;
     }
-    let trailer = SnapshotTrailer { magic: TRAILER_MAGIC, auth: Some(src.auth.clone()) };
+    let trailer = SnapshotTrailer {
+        magic: TRAILER_MAGIC,
+        auth: Some(src.auth.clone()),
+    };
     bincode::serialize_into(&mut *w, &trailer).map_err(bincode_io)?;
-    let leases = LeaseTrailer { magic: LEASE_TRAILER_MAGIC, leases: Some(src.leases.clone()) };
+    let leases = LeaseTrailer {
+        magic: LEASE_TRAILER_MAGIC,
+        leases: Some(src.leases.clone()),
+    };
     bincode::serialize_into(&mut *w, &leases).map_err(bincode_io)
 }
 
@@ -620,8 +652,8 @@ const INSTALL_QUEUE: usize = 1024;
 
 /// What a snapshot body says besides its tables.
 struct BodyHeader {
-    last_applied_log_id: Option<LogId<NodeId>>,
-    last_membership: StoredMembership<NodeId, openraft::BasicNode>,
+    last_applied_log_id: Option<crate::KorisLogId>,
+    last_membership: openraft::alias::StoredMembershipOf<crate::types::TypeConfig>,
 }
 
 /// Decode a snapshot body a record at a time into the ops that install
@@ -642,28 +674,44 @@ fn stream_body(
         tx.send(Ok(op))
             .map_err(|_| std::io::Error::other("the install's commit stopped"))
     };
-    let last_applied_log_id: Option<LogId<NodeId>> = bincode::deserialize_from(&mut *r).map_err(bincode_io)?;
-    let last_membership: StoredMembership<NodeId, openraft::BasicNode> =
+    let last_applied_log_id: Option<crate::KorisLogId> =
+        bincode::deserialize_from(&mut *r).map_err(bincode_io)?;
+    let last_membership: openraft::alias::StoredMembershipOf<crate::types::TypeConfig> =
         bincode::deserialize_from(&mut *r).map_err(bincode_io)?;
     for table in BODY_TABLES {
         // The whole table (#213): a range ending at 64 0xFF bytes kept a
         // key at or above it, a user key of 64 0xFF bytes for one, whose
         // index then named records the install had removed.
-        send(BatchOp::ClearTable { table: table.to_string() })?;
+        send(BatchOp::ClearTable {
+            table: table.to_string(),
+        })?;
     }
     for table in BODY_TABLES {
         let n: u64 = bincode::deserialize_from(&mut *r).map_err(bincode_io)?;
         for _ in 0..n {
-            let (key, value): (Vec<u8>, Vec<u8>) = bincode::deserialize_from(&mut *r).map_err(bincode_io)?;
-            send(BatchOp::Put { table: table.to_string(), key, value })?;
+            let (key, value): (Vec<u8>, Vec<u8>) =
+                bincode::deserialize_from(&mut *r).map_err(bincode_io)?;
+            send(BatchOp::Put {
+                table: table.to_string(),
+                key,
+                value,
+            })?;
         }
     }
     // The data and the log id it corresponds to land in one commit:
     // otherwise a crash mid-install leaves a follower with the leader's
     // data and its own old last_applied, which replays entries over it.
     let mut tail = WriteBatch::new();
-    tail.put("mvcc_meta", META_KEY_RAFT_APPLIED, &bincode::serialize(&last_applied_log_id).map_err(bincode_io)?);
-    tail.put("mvcc_meta", META_KEY_RAFT_MEMBERSHIP, &bincode::serialize(&last_membership).map_err(bincode_io)?);
+    tail.put(
+        "mvcc_meta",
+        META_KEY_RAFT_APPLIED,
+        &bincode::serialize(&last_applied_log_id).map_err(bincode_io)?,
+    );
+    tail.put(
+        "mvcc_meta",
+        META_KEY_RAFT_MEMBERSHIP,
+        &bincode::serialize(&last_membership).map_err(bincode_io)?,
+    );
     // Each trailer is optional: a body from a member older than it ends
     // before it, and leaves those tables as they are (#32, #41).
     if let Some(t) = read_trailer::<SnapshotTrailer>(r)? {
@@ -686,7 +734,10 @@ fn stream_body(
     for op in tail.into_ops() {
         send(op)?;
     }
-    Ok(BodyHeader { last_applied_log_id, last_membership })
+    Ok(BodyHeader {
+        last_applied_log_id,
+        last_membership,
+    })
 }
 
 /// Stream the body in `content` (synced first if it was received) into
@@ -697,20 +748,29 @@ fn stream_content(
     tx: std::sync::mpsc::SyncSender<koris_storage::StorageResult<koris_storage::kvstore::BatchOp>>,
     current_leases: &LeaseTables,
 ) -> std::io::Result<BodyHeader> {
-    struct AbortUnlessDone<'a>(&'a std::sync::mpsc::SyncSender<koris_storage::StorageResult<koris_storage::kvstore::BatchOp>>, bool);
+    struct AbortUnlessDone<'a>(
+        &'a std::sync::mpsc::SyncSender<
+            koris_storage::StorageResult<koris_storage::kvstore::BatchOp>,
+        >,
+        bool,
+    );
     impl Drop for AbortUnlessDone<'_> {
         fn drop(&mut self) {
             if !self.1 {
-                let _ = self.0.send(Err(koris_storage::StorageError::Io(Box::new(std::io::Error::other(
-                    "the snapshot body could not be read to its end",
-                )))));
+                let _ = self.0.send(Err(koris_storage::StorageError::Io(Box::new(
+                    std::io::Error::other("the snapshot body could not be read to its end"),
+                ))));
             }
         }
     }
     let mut guard = AbortUnlessDone(&tx, false);
     let from_file = |mut f: &std::fs::File| -> std::io::Result<BodyHeader> {
         f.seek(SeekFrom::Start(0))?;
-        stream_body(&mut BufReader::with_capacity(1 << 20, f), &tx, current_leases)
+        stream_body(
+            &mut BufReader::with_capacity(1 << 20, f),
+            &tx,
+            current_leases,
+        )
     };
     let header = match content {
         Content::Incoming { file, .. } => {
@@ -729,7 +789,7 @@ fn stream_content(
 /// Keep a copy of an installed snapshot as this node's retained one.
 fn retain_installed(
     snapshots: &SnapshotStore,
-    meta: &SnapshotMeta<NodeId, openraft::BasicNode>,
+    meta: &openraft::alias::SnapshotMetaOf<crate::types::TypeConfig>,
     content: Content,
 ) -> std::io::Result<()> {
     match content {
@@ -754,182 +814,50 @@ fn retain_installed(
 }
 
 impl RaftStateMachine<TypeConfig> for FastetcdStateMachine {
+    type SnapshotData = Box<SnapshotFile>;
     type SnapshotBuilder = FastetcdSnapshotBuilder;
 
     async fn applied_state(
         &mut self,
     ) -> Result<
         (
-            Option<LogId<NodeId>>,
-            StoredMembership<NodeId, openraft::BasicNode>,
+            Option<crate::KorisLogId>,
+            openraft::alias::StoredMembershipOf<crate::types::TypeConfig>,
         ),
-        StorageError<NodeId>,
+        std::io::Error,
     > {
         let g = self.inner.lock().await;
         Ok((g.last_applied_log_id, g.last_membership.clone()))
     }
 
-    async fn apply<I>(&mut self, entries: I) -> Result<Vec<FastetcdLogResponse>, StorageError<NodeId>>
+    async fn apply<S>(&mut self, mut entries: S) -> std::io::Result<()>
     where
-        I: IntoIterator<Item = openraft::Entry<TypeConfig>> + Send,
-        I::IntoIter: Send,
+        S: futures::Stream<Item = std::io::Result<openraft::storage::EntryResponder<TypeConfig>>>
+            + Unpin
+            + Send,
     {
-        let mut g = self.inner.lock().await;
-        let mut responses = Vec::new();
-
-        for entry in entries {
-            let log_id = entry.log_id;
-            if let Some(progress) = self.log_durable.get() {
-                progress.wait_durable(log_id.index).await;
-            }
-            let applied_bytes = bincode::serialize(&Some(log_id)).map_err(|e| {
-                StorageIOError::new(
-                    ErrorSubject::StateMachine,
-                    ErrorVerb::Write,
-                    AnyError::error(format!("serialize last_applied: {e}")),
-                )
-            })?;
-
-            // Membership-change entries are recorded but produce no
-            // application-level mutation.
-            if let openraft::EntryPayload::Membership(m) = &entry.payload {
-                let membership = StoredMembership::new(Some(log_id), m.clone());
-                let membership_bytes = bincode::serialize(&membership).map_err(|e| {
-                    StorageIOError::new(
-                        ErrorSubject::StateMachine,
-                        ErrorVerb::Write,
-                        AnyError::error(format!("serialize last_membership: {e}")),
-                    )
-                })?;
-                self.mvcc
-                    .stage_raft_meta(applied_bytes, Some(membership_bytes))
-                    .await;
-                g.last_membership = membership;
-                // Match openraft's contract — every entry produces one response.
-                let rev = self.mvcc.current_revision().await;
-                responses.push(FastetcdLogResponse::Noop { revision: rev });
-                g.last_applied_log_id = Some(log_id);
-                self.applied.send_replace(log_id.index + 1);
-                continue;
-            }
-
-            // A batched entry stages its own metadata, per sub-entry.
-            if let openraft::EntryPayload::Normal(FastetcdLogEntry::Batch(subs)) = &entry.payload {
-                let skip = match g.batch_progress {
-                    Some((index, done)) if index == log_id.index => done,
-                    _ => 0,
-                };
-                let response = self
-                    .apply_batch(log_id.index, subs, skip, applied_bytes)
-                    .await
-                    .map_err(|e| {
-                        StorageIOError::new(
-                            ErrorSubject::StateMachine,
-                            ErrorVerb::Write,
-                            AnyError::error(format!("apply failed: {e}")),
-                        )
-                    })?;
-                responses.push(response);
-                g.last_applied_log_id = Some(log_id);
-                self.applied.send_replace(log_id.index + 1);
-                self.proposals.record(log_id.index, subs.len() as u64);
-                continue;
-            }
-
-            // Staged before dispatch so the MVCC write below folds it
-            // into the same atomic batch.
-            self.mvcc.stage_raft_meta(applied_bytes, None).await;
-
-            // Normal or Blank entry. Decode the AppData if present.
-            let response = match &entry.payload {
-                openraft::EntryPayload::Normal(data) => {
-                    apply_data(&self.mvcc, data, log_id.index).await
-                }
-                openraft::EntryPayload::Blank => {
-                    // Heartbeat-like blank entry; just advance applied_log_id.
-                    let rev = self.mvcc.current_revision().await;
-                    Ok(FastetcdLogResponse::Noop { revision: rev })
-                }
-                openraft::EntryPayload::Membership(_) => unreachable!("handled above"),
-            };
-
-            let response = response.map_err(|e| {
-                StorageIOError::new(
-                    ErrorSubject::StateMachine,
-                    ErrorVerb::Write,
-                    AnyError::error(format!("apply failed: {e}")),
-                )
-            })?;
-
-            responses.push(response);
-            g.last_applied_log_id = Some(log_id);
-            self.applied.send_replace(log_id.index + 1);
-            if matches!(entry.payload, openraft::EntryPayload::Normal(_)) {
-                self.proposals.record(log_id.index, 1);
+        use futures::TryStreamExt;
+        while let Some((entry, reply)) = entries.try_next().await? {
+            let response = self.apply_one(entry).await?;
+            if let Some(reply) = reply {
+                reply.send(response);
             }
         }
-
-        // Membership and blank entries mutate no MVCC state, so nothing
-        // folded their staged log id into a batch. Commit it here or a
-        // restart would replay them.
-        self.mvcc.flush_raft_meta().await.map_err(|e| {
-            StorageIOError::new(
-                ErrorSubject::StateMachine,
-                ErrorVerb::Write,
-                AnyError::error(format!("persist last_applied: {e}")),
-            )
-        })?;
-
-        Ok(responses)
+        Ok(())
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
-        FastetcdSnapshotBuilder {
-            sm: self.clone(),
-        }
-    }
-
-    async fn begin_receiving_snapshot(&mut self) -> Result<Box<SnapshotFile>, StorageError<NodeId>> {
-        // Chunks go to a temp file, not a growing `Vec` (fastetcd#30).
-        // Retention is enforced first, as before any snapshot write, so
-        // with the default of one the old snapshot is rolled off now.
-        // That is safe: `get_current_snapshot` rebuilds on demand if this
-        // node needs one before the new snapshot lands.
-        let snapshots = self.snapshots.clone();
-        let opened = tokio::task::spawn_blocking(move || snapshots.begin_incoming()).await;
-        self.inner.lock().await.current_snapshot = self.snapshots.latest_meta();
-        let body = match opened {
-            Ok(Ok((file, path))) => SnapshotFile::incoming(file, path, self.snapshots.clone()),
-            Ok(Err(e)) => {
-                // Same fallback as a failed write: never refuse a snapshot
-                // because the disk is full.
-                tracing::warn!(
-                    target: "fastetcd::snapshot",
-                    error = %e,
-                    "cannot create a file to receive the snapshot into — receiving \
-                     it in memory. Free space on the data volume."
-                );
-                SnapshotFile::memory(Vec::new())
-            }
-            Err(e) => {
-                return Err(StorageIOError::write_snapshot(None, AnyError::new(&e)).into());
-            }
-        };
-        Ok(Box::new(body))
+        FastetcdSnapshotBuilder { sm: self.clone() }
     }
 
     async fn install_snapshot(
         &mut self,
-        meta: &SnapshotMeta<NodeId, openraft::BasicNode>,
+        meta: &openraft::alias::SnapshotMetaOf<crate::types::TypeConfig>,
         snapshot: Box<SnapshotFile>,
-    ) -> Result<(), StorageError<NodeId>> {
+    ) -> Result<(), std::io::Error> {
         let content = snapshot.into_content();
-        let fail = |e: &dyn std::fmt::Display| -> StorageError<NodeId> {
-            StorageIOError::write_snapshot(
-                Some(meta.signature()),
-                AnyError::error(format!("install snapshot: {e}")),
-            )
-            .into()
+        let fail = |e: &dyn std::fmt::Display| -> std::io::Error {
+            std::io::Error::other(format!("install snapshot: {e}")).into()
         };
 
         // The body is decoded a record at a time on a blocking thread and
@@ -1001,7 +929,8 @@ impl RaftStateMachine<TypeConfig> for FastetcdStateMachine {
 
         let mut g = self.inner.lock().await;
         g.last_applied_log_id = last_applied_log_id;
-        self.applied.send_replace(next_index(last_applied_log_id.as_ref()));
+        self.applied
+            .send_replace(next_index(last_applied_log_id.as_ref()));
         g.last_membership = last_membership;
         g.current_snapshot = persisted.is_ok().then(|| meta.clone());
         Ok(())
@@ -1018,7 +947,10 @@ impl RaftStateMachine<TypeConfig> for FastetcdStateMachine {
     /// or was deleted — build one now.
     async fn get_current_snapshot(
         &mut self,
-    ) -> Result<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
+    ) -> Result<
+        Option<openraft::alias::SnapshotOf<crate::types::TypeConfig, Box<SnapshotFile>>>,
+        std::io::Error,
+    > {
         let (meta, applied) = {
             let g = self.inner.lock().await;
             (g.current_snapshot.clone(), g.last_applied_log_id)
@@ -1029,13 +961,13 @@ impl RaftStateMachine<TypeConfig> for FastetcdStateMachine {
                     return Ok(Some(Snapshot {
                         meta,
                         snapshot: Box::new(SnapshotFile::retained(file)),
-                    }))
+                    }));
                 }
                 Err(e) => {
                     tracing::warn!(
                         target: "fastetcd::snapshot",
                         error = %e,
-                        snapshot = %meta.snapshot_id,
+                        snapshot = ?meta.last_log_id,
                         "the retained snapshot is gone — building a new one"
                     );
                     self.inner.lock().await.current_snapshot = None;
@@ -1055,20 +987,21 @@ pub struct FastetcdSnapshotBuilder {
 }
 
 impl RaftSnapshotBuilder<TypeConfig> for FastetcdSnapshotBuilder {
-    async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig>, StorageError<NodeId>> {
-        let source = body_source(&self.sm).await.map_err(|e| {
-            StorageIOError::read_state_machine(AnyError::error(format!(
-                "build snapshot payload: {e}"
-            )))
-        })?;
+    type SnapshotData = Box<SnapshotFile>;
+    async fn build_snapshot(
+        &mut self,
+    ) -> Result<
+        openraft::alias::SnapshotOf<crate::types::TypeConfig, Box<SnapshotFile>>,
+        std::io::Error,
+    > {
+        let source = body_source(&self.sm)
+            .await
+            .map_err(|e| std::io::Error::other(format!("build snapshot payload: {e}")))?;
 
         let meta = {
-            let mut g = self.sm.inner.lock().await;
-            g.snapshot_idx += 1;
             SnapshotMeta {
                 last_log_id: source.last_applied_log_id,
                 last_membership: source.last_membership.clone(),
-                snapshot_id: format!("snap-{}", g.snapshot_idx),
             }
         };
         // Serialized straight to disk (body + meta); only the meta stays
@@ -1084,8 +1017,7 @@ impl RaftSnapshotBuilder<TypeConfig> for FastetcdSnapshotBuilder {
         // so `write_snapshot` falls back to holding this snapshot in
         // memory, and no current snapshot is recorded on disk.
         let written = self.sm.write_snapshot(&meta, source).await?;
-        self.sm.inner.lock().await.current_snapshot =
-            written.persisted.then(|| meta.clone());
+        self.sm.inner.lock().await.current_snapshot = written.persisted.then(|| meta.clone());
         Ok(Snapshot {
             meta,
             snapshot: Box::new(written.body),
@@ -1102,7 +1034,11 @@ const MAX_RUN: usize = 256;
 fn groupable(entry: &FastetcdLogEntry) -> Option<ApplyItem<'_>> {
     match entry {
         FastetcdLogEntry::Apply { mutations } => ApplyItem::mutations(mutations),
-        FastetcdLogEntry::Txn { compares, success, failure } => ApplyItem::txn(compares, success, failure),
+        FastetcdLogEntry::Txn {
+            compares,
+            success,
+            failure,
+        } => ApplyItem::txn(compares, success, failure),
         _ => None,
     }
 }
@@ -1201,7 +1137,11 @@ async fn apply_request(
         }
         FastetcdLogEntry::Auth(op) => {
             let (revision, result) = mvcc.apply_auth(op).await?;
-            Ok(FastetcdLogResponse::Auth { revision, log_index, result })
+            Ok(FastetcdLogResponse::Auth {
+                revision,
+                log_index,
+                result,
+            })
         }
         // Applied by `FastetcdStateMachine::apply_batch`.
         FastetcdLogEntry::Batch(_) => Err(ApplyError::Other(anyhow::anyhow!(
@@ -1228,7 +1168,13 @@ async fn body_source(sm: &FastetcdStateMachine) -> Result<BodySource, anyhow::Er
     // same engine snapshot.
     let auth = AuthTables::read(&*snap).await?;
     let leases = LeaseTables::read(&*snap).await?;
-    Ok(BodySource { snap, last_applied_log_id, last_membership, auth, leases })
+    Ok(BodySource {
+        snap,
+        last_applied_log_id,
+        last_membership,
+        auth,
+        leases,
+    })
 }
 
 #[cfg(test)]
@@ -1265,7 +1211,11 @@ mod tests {
     /// `deserialize`), ignoring the trailer.
     #[test]
     fn an_old_member_decodes_a_body_with_a_trailer() {
-        let body = SnapshotBody { payload: payload(), auth: Some(auth()), leases: Some(leases()) };
+        let body = SnapshotBody {
+            payload: payload(),
+            auth: Some(auth()),
+            leases: Some(leases()),
+        };
         let bytes = body.to_bytes().unwrap();
         let from_mem: SnapshotPayload = bincode::deserialize(&bytes).unwrap();
         assert_eq!(from_mem.kv_table, payload().kv_table);
@@ -1286,7 +1236,13 @@ mod tests {
 
     #[test]
     fn a_body_with_a_trailer_round_trips() {
-        let bytes = SnapshotBody { payload: payload(), auth: Some(auth()), leases: Some(leases()) }.to_bytes().unwrap();
+        let bytes = SnapshotBody {
+            payload: payload(),
+            auth: Some(auth()),
+            leases: Some(leases()),
+        }
+        .to_bytes()
+        .unwrap();
         let body = SnapshotBody::read_from(&mut bytes.as_slice()).unwrap();
         assert_eq!(body.auth, Some(auth()));
         assert_eq!(body.leases, Some(leases()));
@@ -1296,9 +1252,13 @@ mod tests {
     /// of a new body, as it did, and stops there (fastetcd#41).
     #[test]
     fn a_member_with_only_the_auth_trailer_decodes_a_new_body() {
-        let bytes = SnapshotBody { payload: payload(), auth: Some(auth()), leases: Some(leases()) }
-            .to_bytes()
-            .unwrap();
+        let bytes = SnapshotBody {
+            payload: payload(),
+            auth: Some(auth()),
+            leases: Some(leases()),
+        }
+        .to_bytes()
+        .unwrap();
         let mut r = bytes.as_slice();
         let p: SnapshotPayload = bincode::deserialize_from(&mut r).unwrap();
         assert_eq!(p.kv_table, payload().kv_table);
@@ -1311,8 +1271,14 @@ mod tests {
     #[test]
     fn a_body_with_only_the_auth_trailer_decodes_with_no_leases() {
         let mut old = bincode::serialize(&payload()).unwrap();
-        bincode::serialize_into(&mut old, &SnapshotTrailer { magic: TRAILER_MAGIC, auth: Some(auth()) })
-            .unwrap();
+        bincode::serialize_into(
+            &mut old,
+            &SnapshotTrailer {
+                magic: TRAILER_MAGIC,
+                auth: Some(auth()),
+            },
+        )
+        .unwrap();
         let body = SnapshotBody::read_from(&mut old.as_slice()).unwrap();
         assert_eq!(body.auth, Some(auth()));
         assert!(body.leases.is_none());
@@ -1333,7 +1299,10 @@ mod tests {
         p.kv_table.clear();
         p.meta_table.clear();
         for i in 0..n {
-            let (k, v) = (format!("k{i:07}").into_bytes(), vec![(i % 251) as u8; i % 40]);
+            let (k, v) = (
+                format!("k{i:07}").into_bytes(),
+                vec![(i % 251) as u8; i % 40],
+            );
             b.put("mvcc_kv", &k, &v);
             p.kv_table.push((k, v));
         }
@@ -1372,9 +1341,18 @@ mod tests {
     async fn a_streamed_body_is_the_old_encoders_bytes() {
         let (_d, eng, p) = engine_with(3 * BODY_CHUNK + 17).await;
         let streamed = written(eng.snapshot().await.unwrap(), &p).await;
-        let whole = SnapshotBody { payload: p, auth: Some(auth()), leases: Some(leases()) }.to_bytes().unwrap();
+        let whole = SnapshotBody {
+            payload: p,
+            auth: Some(auth()),
+            leases: Some(leases()),
+        }
+        .to_bytes()
+        .unwrap();
         assert_eq!(streamed.len(), whole.len());
-        assert!(streamed == whole, "the streamed body differs from the old encoder's");
+        assert!(
+            streamed == whole,
+            "the streamed body differs from the old encoder's"
+        );
     }
 
     /// A snapshot of an engine that counts what it is asked: the build
@@ -1386,7 +1364,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl koris_storage::Snapshot for Counting {
-        async fn get(&self, table: &str, key: &[u8]) -> koris_storage::StorageResult<Option<Vec<u8>>> {
+        async fn get(
+            &self,
+            table: &str,
+            key: &[u8],
+        ) -> koris_storage::StorageResult<Option<Vec<u8>>> {
             self.inner.get(table, key).await
         }
         async fn range(
@@ -1397,7 +1379,8 @@ mod tests {
             limit: usize,
         ) -> koris_storage::StorageResult<Vec<(Vec<u8>, Vec<u8>)>> {
             if limit == 0 && BODY_TABLES.contains(&table) {
-                self.unbounded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.unbounded
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             self.inner.range(table, start, end, limit).await
         }
@@ -1415,15 +1398,26 @@ mod tests {
     async fn a_build_never_reads_a_whole_table_at_once() {
         let (_d, eng, p) = engine_with(2 * BODY_CHUNK).await;
         let unbounded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let snap = Arc::new(Counting { inner: eng.snapshot().await.unwrap(), unbounded: unbounded.clone() });
+        let snap = Arc::new(Counting {
+            inner: eng.snapshot().await.unwrap(),
+            unbounded: unbounded.clone(),
+        });
         written(snap, &p).await;
         assert_eq!(unbounded.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     /// The ops the streamed decoder sends for `bytes`.
-    fn decode_ops(bytes: Vec<u8>) -> (std::io::Result<BodyHeader>, Vec<koris_storage::StorageResult<BatchOp>>) {
+    fn decode_ops(
+        bytes: Vec<u8>,
+    ) -> (
+        std::io::Result<BodyHeader>,
+        Vec<koris_storage::StorageResult<BatchOp>>,
+    ) {
         let (tx, rx) = std::sync::mpsc::sync_channel(1 << 20);
-        let current = LeaseTables { leases: Vec::new(), keys: Vec::new() };
+        let current = LeaseTables {
+            leases: Vec::new(),
+            keys: Vec::new(),
+        };
         let header = stream_content(&Content::Memory(bytes), tx, &current);
         (header, rx.into_iter().collect())
     }
@@ -1441,11 +1435,26 @@ mod tests {
     fn the_streamed_decoder_reads_every_older_body() {
         let only_payload = bincode::serialize(&payload()).unwrap();
         let mut with_auth = only_payload.clone();
-        bincode::serialize_into(&mut with_auth, &SnapshotTrailer { magic: TRAILER_MAGIC, auth: Some(auth()) }).unwrap();
-        let whole = SnapshotBody { payload: payload(), auth: Some(auth()), leases: Some(leases()) }.to_bytes().unwrap();
-        for (name, bytes, users, leases_rows) in
-            [("payload", only_payload, 0, 0), ("auth", with_auth, 1, 0), ("whole", whole, 1, 1)]
-        {
+        bincode::serialize_into(
+            &mut with_auth,
+            &SnapshotTrailer {
+                magic: TRAILER_MAGIC,
+                auth: Some(auth()),
+            },
+        )
+        .unwrap();
+        let whole = SnapshotBody {
+            payload: payload(),
+            auth: Some(auth()),
+            leases: Some(leases()),
+        }
+        .to_bytes()
+        .unwrap();
+        for (name, bytes, users, leases_rows) in [
+            ("payload", only_payload, 0, 0),
+            ("auth", with_auth, 1, 0),
+            ("whole", whole, 1, 1),
+        ] {
             let (header, ops) = decode_ops(bytes);
             let header = header.unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(header.last_applied_log_id, None, "{name}");
@@ -1467,7 +1476,10 @@ mod tests {
         let cut = bytes[..bytes.len() / 2].to_vec();
         let (header, ops) = decode_ops(cut.clone());
         assert!(header.is_err());
-        assert!(matches!(ops.last(), Some(Err(_))), "the stream does not end with an error");
+        assert!(
+            matches!(ops.last(), Some(Err(_))),
+            "the stream does not end with an error"
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let target: Arc<dyn KvStore> = Arc::new(RedbEngine::open(dir.path().join("t")).unwrap());
@@ -1483,14 +1495,25 @@ mod tests {
         .await
         .unwrap();
         let (tx, rx) = std::sync::mpsc::sync_channel(INSTALL_QUEUE);
-        let current = LeaseTables { leases: Vec::new(), keys: Vec::new() };
-        let decoder = tokio::task::spawn_blocking(move || stream_content(&Content::Memory(cut), tx, &current).is_err());
+        let current = LeaseTables {
+            leases: Vec::new(),
+            keys: Vec::new(),
+        };
+        let decoder = tokio::task::spawn_blocking(move || {
+            stream_content(&Content::Memory(cut), tx, &current).is_err()
+        });
         assert!(mvcc.install_tables_stream(rx).await.is_err());
         assert!(decoder.await.unwrap());
-        let got = mvcc.range(b"before", b"", 0, 0, false, false).await.unwrap();
+        let got = mvcc
+            .range(b"before", b"", 0, 0, false, false)
+            .await
+            .unwrap();
         assert_eq!(got.kvs.len(), 1, "the old data is gone");
         let snap = target.snapshot().await.unwrap();
-        assert!(snap.get("mvcc_kv", b"k0000000").await.unwrap().is_none(), "part of the snapshot was applied");
+        assert!(
+            snap.get("mvcc_kv", b"k0000000").await.unwrap().is_none(),
+            "part of the snapshot was applied"
+        );
     }
 
     #[test]
@@ -1498,9 +1521,140 @@ mod tests {
         let mut bytes = bincode::serialize(&payload()).unwrap();
         bincode::serialize_into(
             &mut bytes,
-            &SnapshotTrailer { magic: *b"XXXXXXXX", auth: None },
+            &SnapshotTrailer {
+                magic: *b"XXXXXXXX",
+                auth: None,
+            },
         )
         .unwrap();
         assert!(SnapshotBody::read_from(&mut bytes.as_slice()).is_err());
+    }
+}
+
+impl openraft_legacy::network_v1::SnapshotReceiverFactory<TypeConfig> for FastetcdStateMachine {
+    type SnapshotReceiver = Box<SnapshotFile>;
+    async fn begin_receiving_snapshot(&mut self) -> Result<Box<SnapshotFile>, std::io::Error> {
+        // Chunks go to a temp file, not a growing `Vec` (fastetcd#30).
+        // Retention is enforced first, as before any snapshot write, so
+        // with the default of one the old snapshot is rolled off now.
+        // That is safe: `get_current_snapshot` rebuilds on demand if this
+        // node needs one before the new snapshot lands.
+        let snapshots = self.snapshots.clone();
+        let opened = tokio::task::spawn_blocking(move || snapshots.begin_incoming()).await;
+        self.inner.lock().await.current_snapshot = self.snapshots.latest_meta();
+        let body = match opened {
+            Ok(Ok((file, path))) => SnapshotFile::incoming(file, path, self.snapshots.clone()),
+            Ok(Err(e)) => {
+                // Same fallback as a failed write: never refuse a snapshot
+                // because the disk is full.
+                tracing::warn!(
+                    target: "fastetcd::snapshot",
+                    error = %e,
+                    "cannot create a file to receive the snapshot into — receiving \
+                     it in memory. Free space on the data volume."
+                );
+                SnapshotFile::memory(Vec::new())
+            }
+            Err(e) => {
+                return Err(std::io::Error::other(e).into());
+            }
+        };
+        Ok(Box::new(body))
+    }
+}
+
+impl FastetcdStateMachine {
+    pub async fn apply_entries<I>(
+        &mut self,
+        entries: I,
+    ) -> Result<Vec<FastetcdLogResponse>, std::io::Error>
+    where
+        I: IntoIterator<Item = openraft::alias::EntryOf<crate::types::TypeConfig>> + Send,
+        I::IntoIter: Send,
+    {
+        let mut responses = Vec::new();
+        for entry in entries {
+            responses.push(self.apply_one(entry).await?);
+        }
+        Ok(responses)
+    }
+
+    async fn apply_one(
+        &mut self,
+        entry: openraft::alias::EntryOf<TypeConfig>,
+    ) -> std::io::Result<FastetcdLogResponse> {
+        let mut g = self.inner.lock().await;
+        let log_id = entry.log_id;
+        if let Some(progress) = self.log_durable.get() {
+            progress.wait_durable(log_id.index).await;
+        }
+        let applied_bytes = bincode::serialize(&Some(log_id))
+            .map_err(|e| std::io::Error::other(format!("serialize last_applied: {e}")))?;
+
+        // Membership-change entries are recorded but produce no
+        // application-level mutation.
+        let response = if let openraft::EntryPayload::Membership(m) = &entry.payload {
+            let membership = StoredMembership::new(Some(log_id), m.clone());
+            let membership_bytes = bincode::serialize(&membership)
+                .map_err(|e| std::io::Error::other(format!("serialize last_membership: {e}")))?;
+            self.mvcc
+                .stage_raft_meta(applied_bytes, Some(membership_bytes))
+                .await;
+            g.last_membership = membership;
+            // Match openraft's contract — every entry produces one response.
+            let rev = self.mvcc.current_revision().await;
+            FastetcdLogResponse::Noop { revision: rev }
+        }
+        // A batched entry stages its own metadata, per sub-entry.
+        else if let openraft::EntryPayload::Normal(FastetcdLogEntry::Batch(subs)) = &entry.payload
+        {
+            let skip = match g.batch_progress {
+                Some((index, done)) if index == log_id.index => done,
+                _ => 0,
+            };
+            let response = self
+                .apply_batch(log_id.index, subs, skip, applied_bytes)
+                .await
+                .map_err(|e| std::io::Error::other(format!("apply failed: {e}")))?;
+            self.proposals.record(log_id.index, subs.len() as u64);
+            response
+        } else {
+            // Staged before dispatch so the MVCC write below folds it
+            // into the same atomic batch.
+            self.mvcc.stage_raft_meta(applied_bytes, None).await;
+
+            // Normal or Blank entry. Decode the AppData if present.
+            let response = match &entry.payload {
+                openraft::EntryPayload::Normal(data) => {
+                    apply_data(&self.mvcc, data, log_id.index).await
+                }
+                openraft::EntryPayload::Blank => {
+                    // Heartbeat-like blank entry; just advance applied_log_id.
+                    let rev = self.mvcc.current_revision().await;
+                    Ok(FastetcdLogResponse::Noop { revision: rev })
+                }
+                openraft::EntryPayload::Membership(_) => unreachable!("handled above"),
+            };
+
+            let response =
+                response.map_err(|e| std::io::Error::other(format!("apply failed: {e}")))?;
+
+            if matches!(entry.payload, openraft::EntryPayload::Normal(_)) {
+                self.proposals.record(log_id.index, 1);
+            }
+            response
+        };
+
+        // Membership and blank entries mutate no MVCC state, so nothing
+        // folded their staged log id into a batch. Commit it here or a
+        // restart would replay them.
+        self.mvcc
+            .flush_raft_meta()
+            .await
+            .map_err(|e| std::io::Error::other(format!("persist last_applied: {e}")))?;
+
+        g.last_applied_log_id = Some(log_id);
+        self.applied.send_replace(log_id.index + 1);
+        Ok(response)
     }
 }

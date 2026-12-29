@@ -468,7 +468,7 @@ python3 tools/capacity.py build/k07 --peak-revisions-per-sec 250 \
 
 - 锁文件与声明分别验证。候选构建不允许已撤回包警告。受控升级依赖，存储和共识升级单独验收。
 - 开发期保留已推送的 Git 固定引用。本地在隔离工作区模拟 msgtrans 2.1.0 发布，包内声明必须保留 tcp-tls 与实际版本。客户端依赖树禁止引入任一种 OpenRaft 包。
-- 服务端显式依赖独立包 koris-openraft 0.9.24，Rust 源码继续使用 openraft。禁止通过下游不可继承的根 patch 交付一致性修复。打包验证应脱离原工作区，检查归一化清单。
+- 服务端锁定 crates.io 官方 openraft 与 openraft-legacy 0.10.2。禁止通过下游不可继承的根 patch 交付一致性修复。打包验证应脱离原工作区，检查归一化清单。
 - Maven 本地候选独立验签并通过三目标消费编译。GitHub CI 按实际提交记账，后续未推送的候选不沿用基线绿灯。详见[发布顺序](docs/deployment/dependencies.md)。
 
 #### REL-06 验收记录
@@ -482,16 +482,44 @@ python3 tools/capacity.py build/k07 --peak-revisions-per-sec 250 \
 
 ### 0.1.0 版本边界
 
-Koris 自有 Rust 包（koris、koris-domain、koris-storage、koris-raft、koris-migrate、koris-protocol、koris-client）及 org.privchat:koris-kotlin 统一为 0.1.0。korisctl 随服务端发布。两个上游来源独立计版，msgtrans 2.1.0、koris-openraft 0.9.24。联合打包从工作区读取实际版本，协议和 Rust 客户端必须与工作区一致。
+Koris 自有 Rust 包（koris、koris-domain、koris-storage、koris-raft、koris-migrate、koris-protocol、koris-client）及 org.privchat:koris-kotlin 统一为 0.1.0。korisctl 随服务端发布。两个上游来源独立计版，msgtrans 2.1.0、OpenRaft 0.10.2。联合打包从工作区读取实际版本，协议和 Rust 客户端必须与工作区一致。
 
 CLI、启动摘要、备份生成版本和认证状态报告产品版本。ConfirmLeader 与原有 Downgrade 接口比较日志能力，使用独立 RAFT_FORMAT_VERSION（1.45.2）。这个编号保留对已有日志条目、成员门槛和降级目标的解释，不随产品版本重置。磁盘格式标识和二进制协议不改。产品版本改变仍按现有规则触发启动前安全备份。不得以产品版本号证明跨版本滚动升级安全。
 
 ### OpenRaft 上游跟踪
 
-对照已校验 SHA-256 的上游 0.9.24 crate，仅比较 src 共 10 文件、+583/-9，包含选主与刷盘测试。第一组修改见 [PR 2163](https://github.com/databendlabs/openraft/pull/2163)，上游已明确不向 0.9 回移 0.10 的 I/O 管线。K-07B 单选民时间戳回收针对本地实现。0.10.2 已有 transfer_leader，需要按目标追赶、租约与故障测试复验。复制超时应先对照 0.10 流式传输复现慢盘问题，若仍存在再独立提案。替换前保留定制包和许可。
+对照已校验 SHA-256 的上游 0.9.24 crate，仅比较 src 共 10 文件、+583/-9，包含选主与刷盘测试。第一组修改见 [PR 2163](https://github.com/databendlabs/openraft/pull/2163)，上游已明确不向 0.9 回移 0.10 的 I/O 管线。K-07B 单选民时间戳回收针对本地实现。0.10.2 已有 transfer_leader，需要按目标追赶、租约与故障测试复验。复制超时应先对照 0.10 流式传输复现慢盘问题，若仍存在再独立提案。此为迁移前评估，当前验收见文末。
 
 #### 版本统一验收记录
 
 推送的 REL 基线通过 7 个工作流。[msgtrans abb941d](https://github.com/zoujiaqing/msgtrans/actions/runs/52577612113) 和[扫描](https://github.com/zoujiaqing/msgtrans/actions/runs/52577612202)、[Rust SDK d9a4699](https://github.com/privchat/koris-client/actions/runs/52577695532)、[Koris 7edeed5](https://github.com/privchat/koris/actions/runs/52577752611)、Kotlin c02e892 的 [Native](https://github.com/privchat/koris-kotlin/actions/runs/52577763325)、[内存](https://github.com/privchat/koris-kotlin/actions/runs/52577763288)及[分配栈](https://github.com/privchat/koris-kotlin/actions/runs/52577763332)。
 
 后续本地 0.1.0 验收通过。工作区 598 通过、2 默认忽略（子进程入口及单独通过的磁盘测试），OpenRaft 192，msgtrans 243，SDK 和协议 13。计划维护和断连分别核验 1157、1109 次写入，均无未知写入和读失败。九个包联合打包通过，Release 周期、离线、三成员恢复分别为 854、1750、1607 ms，离线缺口 0。Kotlin 四组本地产物 22 份签名验签和独立项目三目标消费编译通过。未上传。
+
+### REL-07 官方 OpenRaft 0.10.2
+
+#### 边界与升级
+
+- 0.1.0 推送基线为 [Koris 41de58a](https://github.com/privchat/koris/actions/runs/52589107699) 和 [koris-kotlin 5569bc2](https://github.com/privchat/koris-kotlin/actions/runs/52589117977)。服务端 Linux、SDK Native、[K-07](https://github.com/privchat/koris-kotlin/actions/runs/52589118042)、[K-07B](https://github.com/privchat/koris-kotlin/actions/runs/52589117945) 均成功。以下迁移单独验收。
+- 服务端使用 crates.io 的 openraft 和 openraft-legacy，均精确锁定 0.10.2。后者只适配分块快照和单次 RPC，运行时仅有一套共识内核。禁止本地 patch、自有 OpenRaft 包以及旧共识运行时。保留 msgtrans 和现有节点鉴权。
+- 投票请求、转发原因与快照回复的二进制布局变化。节点握手升级为 KRP v2，拒绝 v1。升级前排空写入、停止所有节点、逐节点保留完整冷备，再统一替换二进制。确认选主、成员、已确认写入和后续写入后开放流量。回滚需恢复同一停机点的原始目录，禁止混跑或直接以旧程序打开新目录。客户端协议和业务键空间不变。
+- 用 KORIS_PREVIOUS_SERVER 指定迁移前程序运行 tools/release-recovery.py，原程序写入单节点 WAL 与三成员数据，新程序执行拒绝旧镜像、重启、离线备份及恢复。只在全新临时目录演练。该验证不覆盖任意历史版本或不停机升级。
+
+#### 共识、故障与持久化
+
+1. 仅把已同步日志计入持久化进度。状态机逐条等待本地 WAL，持久化应用进度及成员信息后通知调用方。截断保留边界日志，空边界清空未保留后缀。损坏的成员信息必须阻止备份，不能解释为单机。
+2. 离线回放关闭自动恢复 Leader。0.10 启动时原 Leader 可重新竞选并追加空日志，若仅等到旧日志末尾便关闭，会留下高于检查点的 WAL。仅单投票节点有待提交尾部时主动竞选，并等到新空日志应用。多投票节点仅回放已知提交，不提升未确认日志。保留 restore 对在用目录、落后检查点、损坏 WAL 和旧镜像的拒绝。
+3. ReadIndex 要求新多数派确认，单次确认等待 500 ms。只对缺少多数派再确认一次。新 Leader 在首次多数派应答前可能拒绝写入。服务端提议入口仅对明确未追加的 LeaseExpired 先做新一轮线性化确认，再提交一次。LogEntryDiscarded 可能已经提交，禁止自动转发或重试。
+4. 移交前暂停新提议、确认目标和日志追平，调用官方 transfer_leader，经 msgtrans 分发，只在观察到目标当选后报告成功。超时后先检查实际 Leader。失去多数派不得放宽提交或读屏障。
+5. 有数据的 AppendEntries 使用复制预算，空心跳保留独立预算。慢跟随者在持续写入中必须推进匹配索引。Leader 注入 6 秒刷盘延迟、心跳 250 ms、选举下限 1 秒时验证任期稳定及三成员读回。该测试只延迟磁盘，不代表进程冻结或网络分区。
+6. 分块快照使用独立连接，安装 RPC 预算 30 秒。末块回复丢失后重试可能看到 SnapshotMismatch。保留远端错误类型和偏移，使发送端从零重传，禁止对同一失效偏移无限重试。
+
+#### 本地验收
+
+- macOS ARM64 使用迁移前二进制写入和迁移后恢复，另跑同版恢复。Linux ARM64 Release 使用同版恢复。三组均核验周期镜像 revision 2、崩溃前最后确认 revision 3、离线恢复缺口 0、三投票成员恢复后可继续写入。周期备份只包含拍摄时的状态。
+- Rust 与 Kotlin SDK 互通、TLS 双根及 Pin 轮换、错误 SAN、滚动维护、故障断连、无多数派停机通过。一次计划维护核验 913 次写入，读失败和未知写入均为 0，最大间隔 678 ms。一次强制断连核验 923 次写入，读失败 3 次，1 次结果未知的写入恢复后查到，最大间隔 4819 ms。共享主机观测值不作为生产 SLO。
+- mTLS 转发测试曾在刚获知 Leader、尚未确认初始成员表时发起首写。0.10 按有效成员表生成转发提示。测试现等待各成员已应用日志、有效成员表能解析同一 Leader，且 Leader 已获多数派确认。保留单次首写和每个成员的本地读取断言。单例连续 30 次及 mTLS 整组 5 项通过。
+- 离线本地联合打包核对 8 个包并完成恢复。相同版本重复演练时，Cargo 临时 registry 的已解包源码可能指向旧实现。演练给每次运行独立的 Cargo home，仅共享上游 registry 缓存。最终演练用工作区 target 下的临时目录，未上传。
+- Linux ARM64 共享虚拟机 Release，Kotlin/Native 客户端，8 workers，每场景 8 个 epoch。先运行 history 6 组（25 rounds），再运行 cache 9 组（15 rounds）。两轮使用不同的 0.10.2 本地构建，第一轮启动后补了离线恢复、节点 RPC 和新 Leader 确认处理，第二轮包含这些修复。不能据此做同一二进制性能对比。
+- 15 组全通过。每组最终 watcher_total、proposal_queue_depth 和相对初始 FD 增量均为 0。8 个开启压缩的场景均保留 1000 个修订，trim 后活跃堆 5141～6779 KiB，RSS 31744～63376 KiB。第一轮无压缩 Watch 最终活跃堆 59968 KiB、RSS 166944 KiB，保留 1000 个修订的 Watch 分别为 6779、46696 KiB。活跃堆由 glibc mallinfo2 采样，RSS 包含分配器保留页和文件映射。结果支持限制历史窗口，不能外推到无限期无泄漏或独占硬件延迟。
+- 最终 cargo test --locked --workspace --no-fail-fast 通过 603 项，失败 0，默认忽略 2。quick_repair_child 由父用例调用，two_phase_commit_cost 另以 Release 显式通过。Raft 专项 111 项通过，含错误偏移恢复及拒绝重放不确定写入。迁移尚未推送，不能引用基线 CI 代替新版本 CI。

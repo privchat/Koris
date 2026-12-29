@@ -6,20 +6,18 @@ use clap::Parser;
 use openraft::{Config, Raft};
 use tokio::sync::RwLock;
 
-
-
-use koris_raft::wal_log_store::WalLogStore;
-use koris_raft::network::{PeerNetworkFactory, RaftPeerService};
-use koris::server::tls::{check_peer_url_schemes, TlsFiles};
-use koris_raft::types::{NodeId, TypeConfig};
-use koris_raft::FastetcdStateMachine;
 use koris::server::auth::{AuthInterceptor, AuthService};
 use koris::server::cluster::ClusterService;
 use koris::server::kv::KvService;
 use koris::server::lease::LeaseService;
 use koris::server::maintenance::MaintenanceService;
+use koris::server::tls::{check_peer_url_schemes, TlsFiles};
 use koris::server::watch::WatchService;
 use koris::server::ServerState;
+use koris_raft::network::{PeerNetworkFactory, RaftPeerService};
+use koris_raft::types::{NodeId, TypeConfig};
+use koris_raft::wal_log_store::WalLogStore;
+use koris_raft::FastetcdStateMachine;
 use koris_storage::mvcc::MvccStore;
 
 /// Raft-backed MVCC store.
@@ -66,7 +64,11 @@ struct Args {
     data_dir: PathBuf,
 
     /// msgtrans TCP socket. Non-loopback requires TLS and existing authentication.
-    #[arg(long = "client-addr", value_name = "IP:PORT", default_value = "127.0.0.1:2379")]
+    #[arg(
+        long = "client-addr",
+        value_name = "IP:PORT",
+        default_value = "127.0.0.1:2379"
+    )]
     listen_client_urls: String,
 
     /// Comma-separated list of peer Raft URLs. Matches etcd's
@@ -188,10 +190,7 @@ struct Args {
     /// Address to serve Prometheus `/metrics` on, with `/health`,
     /// `/livez` and `/readyz` (plain HTTP, as etcd's metrics URLs).
     /// Empty disables.
-    #[arg(
-        long,
-        default_value = "127.0.0.1:2381"
-    )]
+    #[arg(long, default_value = "127.0.0.1:2381")]
     listen_metrics_url: String,
 
     /// Optional read-only HTTP/JSON inspection listener (loopback, requires auth).
@@ -322,10 +321,7 @@ struct Args {
 
     /// Percentage of capacity at which the store starts reclaiming
     /// space (compact -> snapshot -> purge -> defragment).
-    #[arg(
-        long,
-        default_value_t = 80
-    )]
+    #[arg(long, default_value_t = 80)]
     space_high_water_percent: u8,
 
     /// Percentage of capacity at which the NOSPACE alarm is raised and
@@ -341,19 +337,13 @@ struct Args {
 
     /// How often occupancy is sampled, in seconds. `0` disables the
     /// space monitor entirely (not recommended on a bounded volume).
-    #[arg(
-        long,
-        default_value_t = 30
-    )]
+    #[arg(long, default_value_t = 30)]
     space_check_interval_secs: u64,
 
     /// Revisions of MVCC history kept when compacting under disk
     /// pressure. Applies even with `--auto-compaction-retention 0`: an
     /// unbounded history is the usual reason a volume fills.
-    #[arg(
-        long,
-        default_value_t = 1000
-    )]
+    #[arg(long, default_value_t = 1000)]
     space_reclaim_retention: i64,
 
     /// Let the reclaim path defragment the engine. Defragment pauses
@@ -446,8 +436,6 @@ struct Args {
     #[arg(long)]
     engine_cache_bytes: Option<u64>,
 
-
-
     /// Size each raft WAL segment is preallocated to (upstream #85). The
     /// raft log is appended to these files in `<data-dir>/wal/`; a
     /// client's write waits for one sequential fsync of them.
@@ -529,11 +517,7 @@ struct Args {
     /// alarm. A member of a multi-node cluster always refuses: it must
     /// not forget its raft vote. `refuse`: never restore; leave the file
     /// untouched and exit.
-    #[arg(
-        long,
-        value_enum,
-        default_value = "restore"
-    )]
+    #[arg(long, value_enum, default_value = "restore")]
     on_corruption: koris::server::recovery::OnCorruption,
 
     /// Largest client request, in bytes, as etcd's `--max-request-bytes`
@@ -704,7 +688,10 @@ fn resolve_node_id(args: &Args) -> anyhow::Result<(NodeId, koris::server::node_i
             );
         }
     }
-    let membership: Option<Vec<(NodeId, String)>> = if args.node_id.is_none() && recorded.is_none() && existing {
+    let membership: Option<Vec<(NodeId, String)>> = if args.node_id.is_none()
+        && recorded.is_none()
+        && existing
+    {
         match koris_raft::wal_log_store::durable_membership(&args.data_dir) {
             Ok(Some(m)) => Some(m.nodes().map(|(id, n)| (*id, n.addr.clone())).collect()),
             // Data but no raft membership on disk (a data file from before
@@ -719,7 +706,14 @@ fn resolve_node_id(args: &Args) -> anyhow::Result<(NodeId, koris::server::node_i
     } else {
         None
     };
-    let (id, source) = resolve(args.node_id, recorded, &args.name, existing, &advertised, membership.as_deref());
+    let (id, source) = resolve(
+        args.node_id,
+        recorded,
+        &args.name,
+        existing,
+        &advertised,
+        membership.as_deref(),
+    );
     match source {
         Source::Flag | Source::Recorded | Source::Name | Source::NameInMembership => {}
         Source::Membership => tracing::info!(
@@ -788,11 +782,7 @@ fn parse_initial_cluster(s: &str) -> anyhow::Result<BTreeMap<String, String>> {
 }
 
 /// Dispatch an offline data-directory subcommand and exit.
-async fn run_subcommand(
-    args: &Args,
-    node_id: NodeId,
-    command: &Command,
-) -> anyhow::Result<()> {
+async fn run_subcommand(args: &Args, node_id: NodeId, command: &Command) -> anyhow::Result<()> {
     use koris::server::admin;
     match command {
         Command::Backup { out } => admin::cmd_backup(&args.data_dir, node_id, out).await,
@@ -847,7 +837,9 @@ fn parse_log_level(v: &str) -> Result<String, String> {
         "info" => Ok("info".into()),
         "warn" | "warning" => Ok("warn".into()),
         "error" | "panic" | "fatal" => Ok("error".into()),
-        other => Err(format!("unknown log level {other:?}: debug, info, warn, error, panic or fatal")),
+        other => Err(format!(
+            "unknown log level {other:?}: debug, info, warn, error, panic or fatal"
+        )),
     }
 }
 
@@ -857,16 +849,26 @@ async fn main() -> anyhow::Result<()> {
     let mut startup = koris::server::startup::Startup::new();
     let args = Args::parse();
     anyhow::ensure!(
-        !args.data_dir.join(koris::server::admin::RESTORE_PENDING).try_exists()?,
+        !args
+            .data_dir
+            .join(koris::server::admin::RESTORE_PENDING)
+            .try_exists()?,
         "interrupted restore: preserve this directory and restore into a fresh one"
     );
-    let (page_budget, value, wal) = args.cache_targets(koris::server::ram_cache::usable_memory_bytes());
+    let (page_budget, value, wal) =
+        args.cache_targets(koris::server::ram_cache::usable_memory_bytes());
     let derived_compaction = args.retention()?;
 
-    anyhow::ensure!(args.admin_addr.is_none_or(|a| a.ip().is_loopback()), "admin requires loopback");
+    anyhow::ensure!(
+        args.admin_addr.is_none_or(|a| a.ip().is_loopback()),
+        "admin requires loopback"
+    );
     let addr: std::net::SocketAddr = args.listen_client_urls.parse()?;
     let client_tls = match (&args.cert_file, &args.key_file) {
-        (Some(cert), Some(key)) => Some((std::fs::read_to_string(cert)?, std::fs::read_to_string(key)?)),
+        (Some(cert), Some(key)) => Some((
+            std::fs::read_to_string(cert)?,
+            std::fs::read_to_string(key)?,
+        )),
         (None, None) if addr.ip().is_loopback() => None,
         (None, None) => anyhow::bail!("plaintext requires a loopback client address"),
         _ => anyhow::bail!("--cert-file and --key-file must be supplied together"),
@@ -913,14 +915,25 @@ async fn main() -> anyhow::Result<()> {
         trusted_ca_file: args.peer_trusted_ca_file.clone(),
         client_cert_auth: args.peer_client_cert_auth,
     };
-    let mut peer_config = peer_tls_files.peer_config(node_id,args.initial_cluster_token.as_deref().unwrap_or_default())?;
+    let mut peer_config = peer_tls_files.peer_config(
+        node_id,
+        args.initial_cluster_token.as_deref().unwrap_or_default(),
+    )?;
     {
         let mut urls: Vec<(&str, &str)> = Vec::new();
-        urls.extend(args.listen_peer_urls.split(',').map(|u| ("--listen-peer-urls", u)));
+        urls.extend(
+            args.listen_peer_urls
+                .split(',')
+                .map(|u| ("--listen-peer-urls", u)),
+        );
         if let Some(a) = &args.initial_advertise_peer_urls {
             urls.extend(a.split(',').map(|u| ("--initial-advertise-peer-urls", u)));
         }
-        urls.extend(initial_cluster.values().map(|u| ("--initial-cluster", u.as_str())));
+        urls.extend(
+            initial_cluster
+                .values()
+                .map(|u| ("--initial-cluster", u.as_str())),
+        );
         check_peer_url_schemes(peer_config.tls.is_some(), urls)?;
     }
     match (client_tls.is_some(), peer_config.tls.is_some()) {
@@ -956,7 +969,10 @@ async fn main() -> anyhow::Result<()> {
         None
     } else {
         let metrics_addr = listen_addr(&args.listen_metrics_url)?;
-        Some(koris::server::metrics::spawn_early_server(metrics_addr, startup.status()))
+        Some(koris::server::metrics::spawn_early_server(
+            metrics_addr,
+            startup.status(),
+        ))
     };
 
     // Log the no-op compat flags we received so operators can see
@@ -1009,7 +1025,9 @@ async fn main() -> anyhow::Result<()> {
         };
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
-            runtime.block_on(koris::server::recovery::open_or_recover(&data_file, &options))
+            runtime.block_on(koris::server::recovery::open_or_recover(
+                &data_file, &options,
+            ))
         })
         .await??
     };
@@ -1032,8 +1050,7 @@ async fn main() -> anyhow::Result<()> {
     );
     let write_behind_stats = write_behind.stats();
     let engine: Arc<dyn koris_storage::KvStore> = Arc::new(write_behind);
-    let recovery_alarm =
-        Arc::new(koris::server::recovery::RecoveryAlarm::load(&engine).await?);
+    let recovery_alarm = Arc::new(koris::server::recovery::RecoveryAlarm::load(&engine).await?);
     if let Some(r) = recovery_alarm.active() {
         tracing::error!(
             backup_revision = r.backup_revision,
@@ -1062,10 +1079,8 @@ async fn main() -> anyhow::Result<()> {
              store (the cluster's, once replicated, may differ: its leader's wins, #38)"
         );
     }
-    let cache_config = koris::server::ram_cache::config(
-        Some(value),
-        args.value_cache_max_entry_bytes,
-    );
+    let cache_config =
+        koris::server::ram_cache::config(Some(value), args.value_cache_max_entry_bytes);
     let mvcc = MvccStore::open_with(engine.clone(), cache_config).await?;
     let cache_stats = mvcc.cache_stats();
     tracing::info!(
@@ -1165,8 +1180,11 @@ async fn main() -> anyhow::Result<()> {
     // etcd's two flags, as openraft's three (#103).
     let (heartbeat_interval, election_timeout_min, election_timeout_max) =
         raft_timeouts(args.heartbeat_interval, args.election_timeout)?;
-    let replication_timeout =
-        replication_timeout(args.replication_timeout, args.heartbeat_interval, args.election_timeout)?;
+    let replication_timeout = replication_timeout(
+        args.replication_timeout,
+        args.heartbeat_interval,
+        args.election_timeout,
+    )?;
     tracing::info!(
         heartbeat_interval_ms = heartbeat_interval,
         election_timeout_ms = election_timeout_min,
@@ -1176,9 +1194,10 @@ async fn main() -> anyhow::Result<()> {
     let config = Arc::new(
         Config {
             heartbeat_interval,
+            // The last chunk includes durable installation, independent of heartbeats.
+            install_snapshot_timeout: 30_000,
             election_timeout_min,
             election_timeout_max,
-            replication_timeout,
             snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(args.snapshot_count),
             max_in_snapshot_log_to_keep: args.max_in_snapshot_log_to_keep,
             ..Default::default()
@@ -1211,7 +1230,9 @@ async fn main() -> anyhow::Result<()> {
     let mut all_members: BTreeMap<NodeId, openraft::BasicNode> = BTreeMap::new();
     all_members.insert(node_id, openraft::BasicNode::new(own_peer_url.clone()));
     // The entry at this member's own URL is this member (#232).
-    let listed_id = |name: &str, url: &str| koris::server::node_id::of_listed(name, url, node_id, &own_peer_url);
+    let listed_id = |name: &str, url: &str| {
+        koris::server::node_id::of_listed(name, url, node_id, &own_peer_url)
+    };
     for (name, url) in &initial_cluster {
         let nid = listed_id(name, url);
         all_members.insert(nid, openraft::BasicNode::new(url.clone()));
@@ -1291,12 +1312,16 @@ async fn main() -> anyhow::Result<()> {
     // A connect timeout and keepalive on every peer connection, so a peer
     // that vanished does not hold forwarded calls for the OS's TCP
     // timeout (#168).
-    let peer_dial = koris_raft::DialOptions::for_election_timeout(std::time::Duration::from_millis(
-        args.election_timeout,
-    ));
-    if peer_config.tls.is_some() { peer_config.members=Some(peers.clone()); }
-    let factory = PeerNetworkFactory::with_config(peers.clone(), peer_config.clone()).with_dial(peer_dial);
-    let raft = Raft::<TypeConfig>::new(node_id, config, factory, log, sm.clone()).await?;
+    let peer_dial = koris_raft::DialOptions::for_election_timeout(
+        std::time::Duration::from_millis(args.election_timeout),
+    );
+    if peer_config.tls.is_some() {
+        peer_config.members = Some(peers.clone());
+    }
+    let factory = PeerNetworkFactory::with_config(peers.clone(), peer_config.clone())
+        .with_dial(peer_dial)
+        .with_replication_timeout(std::time::Duration::from_millis(replication_timeout));
+    let raft = Raft::<TypeConfig, _>::new(node_id, config, factory, log, sm.clone()).await?;
     // For the clean stop at the end (#161).
     let (shutdown_raft, shutdown_applied) = (raft.clone(), sm.applied_index());
     // `--snapshot-count` and `--max-in-snapshot-log-to-keep` in proposals,
@@ -1328,7 +1353,8 @@ async fn main() -> anyhow::Result<()> {
     startup.phase("raft_start");
     koris::server::startup::log_raft_ready(raft.clone(), startup.started());
 
-    let forwarder = koris_raft::WriteForwarder::with_config(peers.clone(), peer_config.clone()).with_dial(peer_dial);
+    let forwarder = koris_raft::WriteForwarder::with_config(peers.clone(), peer_config.clone())
+        .with_dial(peer_dial);
 
     // Disk-space accounting (#14). A bounded data volume must never
     // reach ENOSPC: at that point the snapshot write fails, openraft
@@ -1406,26 +1432,24 @@ async fn main() -> anyhow::Result<()> {
     // The cluster's id, if it is replicated already, wins over this
     // member's own; an explicit --cluster-id that contradicts it is
     // refused (fastetcd#38).
-    let cluster_id =
-        koris::server::cluster_id::reconcile(sm.mvcc().engine(), cluster_id, cluster_id_source, sm.mvcc().cluster_id())
-            .await?;
+    let cluster_id = koris::server::cluster_id::reconcile(
+        sm.mvcc().engine(),
+        cluster_id,
+        cluster_id_source,
+        sm.mvcc().cluster_id(),
+    )
+    .await?;
     let server_state = Arc::new(
-        ServerState::new(
-            raft.clone(),
-            sm,
-            cluster_id,
-            node_id,
-            forwarder,
-        )
-        .with_space(space)
-        .with_recovery(recovery_alarm)
-        .with_committed_index(committed_index)
-        .with_wal_stats(wal_stats)
-        .with_write_behind_stats(write_behind_stats)
-        // Linearizable reads and batched writes without queueing in
-        // openraft's RaftCore, on one member (#71) or several (#75).
-        .with_peer_read_index_and_batching(log_progress.clone())
-        .with_max_request_bytes(args.max_request_bytes),
+        ServerState::new(raft.clone(), sm, cluster_id, node_id, forwarder)
+            .with_space(space)
+            .with_recovery(recovery_alarm)
+            .with_committed_index(committed_index)
+            .with_wal_stats(wal_stats)
+            .with_write_behind_stats(write_behind_stats)
+            // Linearizable reads and batched writes without queueing in
+            // openraft's RaftCore, on one member (#71) or several (#75).
+            .with_peer_read_index_and_batching(log_progress.clone())
+            .with_max_request_bytes(args.max_request_bytes),
     );
     koris::server::cluster_id::follow(server_state.clone(), cluster_id_source);
     koris::server::start_revision::follow(server_state.clone());
@@ -1448,11 +1472,7 @@ async fn main() -> anyhow::Result<()> {
             retain = cfg.retain,
             "periodic backups enabled"
         );
-        koris::server::backup::spawn(
-            cfg,
-            backup_engine,
-            server_state.sm.mvcc().clone(),
-        );
+        koris::server::backup::spawn(cfg, backup_engine, server_state.sm.mvcc().clone());
     }
 
     // Spawn the lease auto-expiry ticker — leader-only, no-op on followers.
@@ -1530,7 +1550,12 @@ async fn main() -> anyhow::Result<()> {
     );
     // Routes and MemberList follow the applied raft membership, not
     // only `--initial-cluster` and this member's own Cluster RPCs (#211).
-    let _membership_routes = koris::server::cluster::follow_membership(raft.clone(), peers.clone(), directory.clone(), node_id);
+    let _membership_routes = koris::server::cluster::follow_membership(
+        raft.clone(),
+        peers.clone(),
+        directory.clone(),
+        node_id,
+    );
     let maintenance = MaintenanceService::new(server_state.clone());
     let watch = WatchService::new(server_state.clone())
         .with_progress_notify_interval(args.watch_progress_notify_interval);
@@ -1543,7 +1568,9 @@ async fn main() -> anyhow::Result<()> {
     // Every gRPC call on the client port is counted for /metrics (#29).
     let traffic = server_state.traffic.clone();
     if args.handoff_on_term {
-        traffic.admission.get_or_init(|| Arc::new(koris::server::wire::Admission::new(ADMISSION as usize)));
+        traffic
+            .admission
+            .get_or_init(|| Arc::new(koris::server::wire::Admission::new(ADMISSION as usize)));
     }
     let peer_read_index = server_state.read_index.clone();
     let peer_proposer = server_state.proposer.clone();
@@ -1568,10 +1595,17 @@ async fn main() -> anyhow::Result<()> {
     let peer_listen = listen_addr(&peer_listen_url)?;
 
     if !client_listen.ip().is_loopback() {
-        anyhow::ensure!(auth_state.is_enabled(), "enable authentication locally before remote access");
+        anyhow::ensure!(
+            auth_state.is_enabled(),
+            "enable authentication locally before remote access"
+        );
     }
     // Spawn the peer server on its own port, with the peer identity.
-    let mut peer_handle=tokio::spawn(koris_raft::serve_peer(peer_listen,peer_config,peer_service));
+    let mut peer_handle = tokio::spawn(koris_raft::serve_peer(
+        peer_listen,
+        peer_config,
+        peer_service,
+    ));
     tokio::select! {
         result=&mut peer_handle=>{result??;anyhow::bail!("peer transport stopped during startup");}
         result=tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -1597,10 +1631,20 @@ async fn main() -> anyhow::Result<()> {
         traffic,
     };
     let encrypted = client_tls.is_some();
-    let (server, owner, admin) = koris::server::wire::server_with_watch_budget(client_listen, gateway, server_state.cluster_id.clone(), client_tls, auth_state, args.admin_addr, args.watch_budget).await?;
+    let (server, owner, admin) = koris::server::wire::server_with_watch_budget(
+        client_listen,
+        gateway,
+        server_state.cluster_id.clone(),
+        client_tls,
+        auth_state,
+        args.admin_addr,
+        args.watch_budget,
+    )
+    .await?;
     let client_handle = {
         let listener = server.clone();
-        let mut task = tokio::spawn(async move { listener.serve().await.map_err(anyhow::Error::from) });
+        let mut task =
+            tokio::spawn(async move { listener.serve().await.map_err(anyhow::Error::from) });
         // Building the transport does not bind its socket. Keep /readyz in
         // startup mode until this server accepts a real loopback connection.
         let accepted = async {
@@ -1689,7 +1733,10 @@ async fn main() -> anyhow::Result<()> {
         task.abort();
         let _ = task.await;
     }
-    if !peer_handle.is_finished() { peer_handle.abort(); let _=peer_handle.await; }
+    if !peer_handle.is_finished() {
+        peer_handle.abort();
+        let _ = peer_handle.await;
+    }
     stop_cleanly(&shutdown_raft, shutdown_applied, &peer_mvcc).await;
     outcome
 }
@@ -1710,20 +1757,28 @@ async fn drain_requests(gate: &tokio::sync::Semaphore, budget: std::time::Durati
 async fn handoff(state: &ServerState) {
     use std::time::Duration;
     tracing::info!("client requests drained");
-    let metrics = state.raft.metrics().borrow().clone();
+    let metrics = state.raft.metrics().borrow_watched().clone();
     let membership = metrics.membership_config.membership();
     if metrics.current_leader != Some(metrics.id) || membership.get_joint_config().len() != 1 {
         return;
     }
     // Only a voter with an acknowledged log can take over. The existing transfer
     // primitive holds proposals and rechecks catch-up and the elected target.
-    let Some(progress) = metrics.replication.as_ref() else { return };
-    let target = membership.voter_ids().filter(|id| *id != metrics.id)
+    let Some(progress) = metrics.replication.as_ref() else {
+        return;
+    };
+    let target = membership
+        .voter_ids()
+        .filter(|id| *id != metrics.id)
         .filter_map(|id| Some((progress.get(&id)?.as_ref()?.index, id)))
         .max();
     let Some((_, target)) = target else { return };
     let transfer = koris_raft::leader_transfer::move_leader(
-        &state.raft, &state.forwarder, state.proposer.as_ref(), target, Duration::from_secs(4),
+        &state.raft,
+        &state.forwarder,
+        state.proposer.as_ref(),
+        target,
+        Duration::from_secs(4),
     );
     match tokio::time::timeout(Duration::from_secs(5), transfer).await {
         Ok(Ok(())) => tracing::info!(target, "planned leader handoff confirmed"),
@@ -1739,7 +1794,11 @@ async fn handoff(state: &ServerState) {
 /// Without it a start re-walks the whole file (redb's repair) and replays
 /// the WAL tail. Not needed for correctness: a kill loses nothing the log
 /// does not replay.
-async fn stop_cleanly(raft: &Raft<TypeConfig>, mut applied: tokio::sync::watch::Receiver<u64>, mvcc: &MvccStore) {
+async fn stop_cleanly(
+    raft: &koris_raft::KorisRaft,
+    mut applied: tokio::sync::watch::Receiver<u64>,
+    mvcc: &MvccStore,
+) {
     let t = std::time::Instant::now();
     if let Err(e) = raft.shutdown().await {
         tracing::warn!(error = %e, "stopping raft");
@@ -1765,7 +1824,8 @@ async fn stop_cleanly(raft: &Raft<TypeConfig>, mut applied: tokio::sync::watch::
 
 /// Tokens expire this long after their last use (#46).
 fn sm_auth_token_ttl(mvcc: &MvccStore, secs: u64) {
-    mvcc.auth_memory().set_token_ttl(std::time::Duration::from_secs(secs));
+    mvcc.auth_memory()
+        .set_token_ttl(std::time::Duration::from_secs(secs));
 }
 
 /// openraft's heartbeat interval and election range from etcd's
@@ -1783,7 +1843,9 @@ fn raft_timeouts(heartbeat_ms: u64, election_ms: u64) -> anyhow::Result<(u64, u6
         );
     }
     if election_ms > 50_000 {
-        anyhow::bail!("--election-timeout ({election_ms} ms) is too long: at most 50000 ms, as in etcd");
+        anyhow::bail!(
+            "--election-timeout ({election_ms} ms) is too long: at most 50000 ms, as in etcd"
+        );
     }
     Ok((heartbeat_ms, election_ms, election_ms * 2))
 }
@@ -1791,7 +1853,11 @@ fn raft_timeouts(heartbeat_ms: u64, election_ms: u64) -> anyhow::Result<(u64, u6
 /// `--replication-timeout` (upstream #167): the election timeout unless
 /// given; never below the heartbeat interval (a follower would then time
 /// out on heartbeats too).
-fn replication_timeout(given: Option<u64>, heartbeat_ms: u64, election_ms: u64) -> anyhow::Result<u64> {
+fn replication_timeout(
+    given: Option<u64>,
+    heartbeat_ms: u64,
+    election_ms: u64,
+) -> anyhow::Result<u64> {
     let t = given.unwrap_or(election_ms);
     if t < heartbeat_ms {
         anyhow::bail!(
@@ -1839,7 +1905,12 @@ mod tests {
     fn withdrawal_requires_handoff_and_is_bounded() {
         assert!(parse(&["--withdraw-ms", "100"]).is_err());
         assert!(parse(&["--handoff-on-term", "--withdraw-ms", "30001"]).is_err());
-        assert_eq!(parse(&["--handoff-on-term", "--withdraw-ms", "500"]).unwrap().withdraw_ms, Some(500));
+        assert_eq!(
+            parse(&["--handoff-on-term", "--withdraw-ms", "500"])
+                .unwrap()
+                .withdraw_ms,
+            Some(500)
+        );
         assert_eq!(parse(&[]).unwrap().withdraw_ms, None);
     }
 
@@ -1849,30 +1920,71 @@ mod tests {
         assert!(parse(&["--watch-budget", "2049"]).is_err());
         let rate = "--peak-revisions-per-sec";
         let window = "--replay-window-secs";
-        assert_eq!(parse(&[rate,"250",window,"60"]).unwrap().retention().unwrap(), 15000);
-        assert!(parse(&[rate,"250"]).is_err());
-        assert!(parse(&[window,"60"]).is_err());
-        assert!(parse(&[rate,"0",window,"60"]).is_err());
-        assert!(parse(&[rate,"1",window,"2","--auto-compaction-retention","0"]).is_err());
-        assert!(parse(&[rate,"9223372036854775807",window,"2"]).unwrap().retention().is_err());
+        assert_eq!(
+            parse(&[rate, "250", window, "60"])
+                .unwrap()
+                .retention()
+                .unwrap(),
+            15000
+        );
+        assert!(parse(&[rate, "250"]).is_err());
+        assert!(parse(&[window, "60"]).is_err());
+        assert!(parse(&[rate, "0", window, "60"]).is_err());
+        assert!(parse(&[rate, "1", window, "2", "--auto-compaction-retention", "0"]).is_err());
+        assert!(parse(&[rate, "9223372036854775807", window, "2"])
+            .unwrap()
+            .retention()
+            .is_err());
     }
 
     #[test]
     fn history_and_budget_policy() {
         let base = parse(&[]).unwrap();
         assert_eq!(base.retention().unwrap(), 0);
-        assert_eq!(base.cache_targets(Some(100_000_000)), (15_000_000, 5_000_000, 5_000_000));
-        assert_eq!(parse(&["--expected-nodes","200"]).unwrap().retention().unwrap(), 20000);
-        assert_eq!(parse(&["--expected-nodes","2","--auto-compaction-retention","0"]).unwrap().retention().unwrap(), 0);
-        assert!(parse(&["--auto-compaction-interval-secs","0"]).is_err());
-        assert!(parse(&["--cache-budget-bytes","10000001","--value-cache-bytes","0"]).is_err());
-        assert_eq!(parse(&["--cache-budget-bytes","10000001"]).unwrap().cache_targets(None), (6000001,2000000,2000000));
+        assert_eq!(
+            base.cache_targets(Some(100_000_000)),
+            (15_000_000, 5_000_000, 5_000_000)
+        );
+        assert_eq!(
+            parse(&["--expected-nodes", "200"])
+                .unwrap()
+                .retention()
+                .unwrap(),
+            20000
+        );
+        assert_eq!(
+            parse(&["--expected-nodes", "2", "--auto-compaction-retention", "0"])
+                .unwrap()
+                .retention()
+                .unwrap(),
+            0
+        );
+        assert!(parse(&["--auto-compaction-interval-secs", "0"]).is_err());
+        assert!(parse(&[
+            "--cache-budget-bytes",
+            "10000001",
+            "--value-cache-bytes",
+            "0"
+        ])
+        .is_err());
+        assert_eq!(
+            parse(&["--cache-budget-bytes", "10000001"])
+                .unwrap()
+                .cache_targets(None),
+            (6000001, 2000000, 2000000)
+        );
     }
 
     #[test]
     fn listen_addresses_may_name_localhost() {
-        assert_eq!(listen_addr("127.0.0.1:2379").unwrap(), "127.0.0.1:2379".parse().unwrap());
-        assert_eq!(listen_addr("[::1]:2380").unwrap(), "[::1]:2380".parse().unwrap());
+        assert_eq!(
+            listen_addr("127.0.0.1:2379").unwrap(),
+            "127.0.0.1:2379".parse().unwrap()
+        );
+        assert_eq!(
+            listen_addr("[::1]:2380").unwrap(),
+            "[::1]:2380".parse().unwrap()
+        );
         let a = listen_addr("localhost:2379").unwrap();
         assert!(a.ip().is_loopback() && a.port() == 2379, "{a}");
         assert!(listen_addr("localhost").is_err(), "no port");
@@ -1880,30 +1992,68 @@ mod tests {
 
     #[test]
     fn a_repeated_flag_takes_its_last_value_as_etcds_do() {
-        let a = parse(&["--snapshot-count=100", "--snapshot-count=1000", "--initial-cluster-token=a", "--initial-cluster-token=new"])
-            .unwrap();
+        let a = parse(&[
+            "--snapshot-count=100",
+            "--snapshot-count=1000",
+            "--initial-cluster-token=a",
+            "--initial-cluster-token=new",
+        ])
+        .unwrap();
         assert_eq!(a.snapshot_count, 1000);
         assert_eq!(a.initial_cluster_token.as_deref(), Some("new"));
-        let a = parse(&["--snapshot-catchup-entries=100", "--experimental-watch-progress-notify-interval=100ms"]).unwrap();
+        let a = parse(&[
+            "--snapshot-catchup-entries=100",
+            "--experimental-watch-progress-notify-interval=100ms",
+        ])
+        .unwrap();
         assert_eq!(a.max_in_snapshot_log_to_keep, 100);
-        assert_eq!(a.watch_progress_notify_interval, std::time::Duration::from_millis(100));
+        assert_eq!(
+            a.watch_progress_notify_interval,
+            std::time::Duration::from_millis(100)
+        );
     }
 
     #[test]
     fn log_level_takes_etcds_values() {
         assert_eq!(parse(&[]).unwrap().log_level, None);
-        assert_eq!(parse(&["--log-level", "debug"]).unwrap().log_level.as_deref(), Some("debug"));
-        assert_eq!(parse(&["--log-level", "WARN"]).unwrap().log_level.as_deref(), Some("warn"));
-        assert_eq!(parse(&["--log-level", "fatal"]).unwrap().log_level.as_deref(), Some("error"));
+        assert_eq!(
+            parse(&["--log-level", "debug"])
+                .unwrap()
+                .log_level
+                .as_deref(),
+            Some("debug")
+        );
+        assert_eq!(
+            parse(&["--log-level", "WARN"])
+                .unwrap()
+                .log_level
+                .as_deref(),
+            Some("warn")
+        );
+        assert_eq!(
+            parse(&["--log-level", "fatal"])
+                .unwrap()
+                .log_level
+                .as_deref(),
+            Some("error")
+        );
         assert!(parse(&["--log-level", "loud"]).is_err());
-        assert_eq!(parse(&["--max-request-bytes", "1572864"]).unwrap().max_request_bytes, Some(1572864));
+        assert_eq!(
+            parse(&["--max-request-bytes", "1572864"])
+                .unwrap()
+                .max_request_bytes,
+            Some(1572864)
+        );
         assert!(parse(&["--max-request-bytes", "0"]).is_err());
     }
 
     #[test]
     fn auth_token_ttl_defaults_to_etcds_and_refuses_zero() {
         assert_eq!(parse(&[]).unwrap().auth_token_ttl, 300);
-        assert_eq!(parse(&["--auth-token-ttl", "30"]).unwrap().auth_token_ttl, 30);
+        assert_eq!(
+            parse(&["--auth-token-ttl", "30"]).unwrap().auth_token_ttl,
+            30
+        );
         assert!(parse(&["--auth-token-ttl", "0"]).is_err());
     }
 
@@ -1921,15 +2071,29 @@ mod tests {
         ];
         for (name, get, default) in flags {
             assert_eq!(get(&parse(&[]).unwrap()), default, "--{name} default");
-            assert!(get(&parse(&[&format!("--{name}")]).unwrap()), "bare --{name}");
+            assert!(
+                get(&parse(&[&format!("--{name}")]).unwrap()),
+                "bare --{name}"
+            );
             for (v, want) in [("true", true), ("false", false), ("1", true), ("0", false)] {
-                let a = parse(&[&format!("--{name}={v}")]).unwrap_or_else(|e| panic!("--{name}={v}: {e}"));
+                let a = parse(&[&format!("--{name}={v}")])
+                    .unwrap_or_else(|e| panic!("--{name}={v}: {e}"));
                 assert_eq!(get(&a), want, "--{name}={v}");
             }
-            assert!(parse(&[&format!("--{name}=maybe")]).is_err(), "--{name}=maybe");
+            assert!(
+                parse(&[&format!("--{name}=maybe")]).is_err(),
+                "--{name}=maybe"
+            );
         }
         // has been accepted since 1.8; a bare flag before another flag.
-        let a = parse(&["--auto-defrag", "false", "--upgrade-backup", "--peer-client-cert-auth", "0"]).unwrap();
+        let a = parse(&[
+            "--auto-defrag",
+            "false",
+            "--upgrade-backup",
+            "--peer-client-cert-auth",
+            "0",
+        ])
+        .unwrap();
         assert!(!a.auto_defrag && a.upgrade_backup && !a.peer_client_cert_auth);
     }
 
@@ -1954,15 +2118,27 @@ mod tests {
                 .try_get_matches_from(["fastetcd"])
                 .unwrap_or_else(|e| panic!("{var}={v}: {e}"));
             let a = Args::from_arg_matches(&m).unwrap();
-            let got = if id == "auto_defrag" { a.auto_defrag } else { a.peer_client_cert_auth };
+            let got = if id == "auto_defrag" {
+                a.auto_defrag
+            } else {
+                a.peer_client_cert_auth
+            };
             assert_eq!(got, want, "{var}={v}");
         }
     }
 
     #[test]
     fn election_timeouts_from_etcd_flags() {
-        assert_eq!(raft_timeouts(250, 1000).unwrap(), (250, 1000, 2000), "the defaults, as before");
-        assert_eq!(raft_timeouts(100, 1000).unwrap(), (100, 1000, 2000), "etcd's defaults");
+        assert_eq!(
+            raft_timeouts(250, 1000).unwrap(),
+            (250, 1000, 2000),
+            "the defaults, as before"
+        );
+        assert_eq!(
+            raft_timeouts(100, 1000).unwrap(),
+            (100, 1000, 2000),
+            "etcd's defaults"
+        );
         assert_eq!(raft_timeouts(250, 10_000).unwrap(), (250, 10_000, 20_000));
         assert!(raft_timeouts(0, 1000).is_err());
         assert!(raft_timeouts(500, 999).is_err());
@@ -1976,7 +2152,12 @@ mod tests {
     #[test]
     fn the_replication_timeout_defaults_to_the_election_timeout() {
         assert_eq!(parse(&[]).unwrap().replication_timeout, None);
-        assert_eq!(parse(&["--replication-timeout=5000"]).unwrap().replication_timeout, Some(5000));
+        assert_eq!(
+            parse(&["--replication-timeout=5000"])
+                .unwrap()
+                .replication_timeout,
+            Some(5000)
+        );
         assert_eq!(replication_timeout(None, 250, 1000).unwrap(), 1000);
         assert_eq!(replication_timeout(None, 250, 10_000).unwrap(), 10_000);
         assert_eq!(replication_timeout(Some(3000), 250, 1000).unwrap(), 3000);
@@ -1986,13 +2167,21 @@ mod tests {
 
 impl Args {
     fn retention(&self) -> anyhow::Result<i64> {
-        if let (Some(rate), Some(seconds)) = (self.peak_revisions_per_sec, self.replay_window_secs) {
-            return rate.checked_mul(seconds).ok_or_else(|| anyhow::anyhow!("replay revision budget overflow"));
+        if let (Some(rate), Some(seconds)) = (self.peak_revisions_per_sec, self.replay_window_secs)
+        {
+            return rate
+                .checked_mul(seconds)
+                .ok_or_else(|| anyhow::anyhow!("replay revision budget overflow"));
         }
-        Ok(self.auto_compaction_retention.unwrap_or_else(|| match self.expected_nodes {
-            0 => 0,
-            n => i64::try_from(n).unwrap_or(i64::MAX).saturating_mul(100).max(10_000),
-        }))
+        Ok(self
+            .auto_compaction_retention
+            .unwrap_or_else(|| match self.expected_nodes {
+                0 => 0,
+                n => i64::try_from(n)
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(100)
+                    .max(10_000),
+            }))
     }
 
     fn cache_targets(&self, usable: Option<u64>) -> (u64, u64, u64) {
@@ -2002,9 +2191,13 @@ impl Args {
         }
         let share = usable.unwrap_or(u64::MAX) / 20;
         (
-            self.engine_cache_bytes.unwrap_or((share * 3).min(256 << 20)),
-            self.value_cache_bytes.unwrap_or_else(|| koris::server::ram_cache::default_value_cache_bytes(usable)),
+            self.engine_cache_bytes
+                .unwrap_or((share * 3).min(256 << 20)),
+            self.value_cache_bytes
+                .unwrap_or_else(|| koris::server::ram_cache::default_value_cache_bytes(usable)),
             self.wal_cache_bytes.unwrap_or(share.min(64 << 20)),
         )
     }
 }
+
+use openraft::async_runtime::WatchReceiver as _;

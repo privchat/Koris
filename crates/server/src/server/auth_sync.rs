@@ -33,11 +33,11 @@ use std::time::Duration;
 
 use koris_domain::admin as apb;
 use koris_domain::admin::admin_server::Admin;
+use koris_domain::{Request, Response, Status};
 use koris_raft::types::{AuthSyncRequest, AuthSyncResponse, NodeId};
 use koris_raft::{auth_status, AuthSyncError, FastetcdLogEntry, FastetcdLogResponse};
 use koris_storage::mvcc::auth::{AuthApplyError, AuthOp};
 use tokio::sync::Mutex;
-use koris_domain::{Request, Response, Status};
 
 use crate::server::auth::AuthState;
 use crate::server::authz::{require_root, UserIdentity};
@@ -73,7 +73,7 @@ fn members(state: &ServerState) -> BTreeSet<NodeId> {
     let mut ids: BTreeSet<NodeId> = state
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .membership_config
         .membership()
         .nodes()
@@ -95,7 +95,10 @@ async fn survey(state: &ServerState, ids: &BTreeSet<NodeId>) -> Vec<Surveyed> {
                 .map(|t| auth_status(&t))
                 .map_err(|e| AuthSyncError::Unreachable(format!("read auth tables: {e}")))
         } else {
-            state.forwarder.auth_sync(id, &AuthSyncRequest::Status).await
+            state
+                .forwarder
+                .auth_sync(id, &AuthSyncRequest::Status)
+                .await
         };
         out.push(Surveyed { id, status });
     }
@@ -121,7 +124,7 @@ fn require_all_upgraded(surveyed: &[Surveyed]) -> Result<(), Status> {
                      change (fastetcd#32)",
                     env!("CARGO_PKG_VERSION"),
                     s.id
-                )))
+                )));
             }
             Err(AuthSyncError::Unreachable(e)) => {
                 return Err(Status::unavailable(format!(
@@ -129,7 +132,7 @@ fn require_all_upgraded(surveyed: &[Surveyed]) -> Result<(), Status> {
                      auth changes need every member reachable once after an upgrade or a \
                      membership change (fastetcd#32)",
                     s.id
-                )))
+                )));
             }
         }
     }
@@ -192,12 +195,19 @@ impl AuthGate {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
-        self.diverged_at.store(state.auth.adoptions(), Ordering::Relaxed);
+        self.diverged_at
+            .store(state.auth.adoptions(), Ordering::Relaxed);
         self.diverged.store(true, Ordering::Relaxed);
         let listing: Vec<String> = surveyed
             .iter()
             .map(|s| match &s.status {
-                Ok(AuthSyncResponse::Status { digest, users, roles, enabled, .. }) => format!(
+                Ok(AuthSyncResponse::Status {
+                    digest,
+                    users,
+                    roles,
+                    enabled,
+                    ..
+                }) => format!(
                     "member {:x}: {} users, {} roles, auth {} (digest {})",
                     s.id,
                     users.len(),
@@ -247,8 +257,15 @@ fn apply_error(e: AuthApplyError) -> Status {
 /// a `UserGet` sees the new role. Returns the revision for the header.
 pub async fn propose_auth(state: &ServerState, op: AuthOp) -> Result<i64, Status> {
     let resp = state.propose(FastetcdLogEntry::Auth(op)).await?;
-    let FastetcdLogResponse::Auth { revision, log_index, result } = resp else {
-        return Err(Status::internal(format!("auth entry got a non-auth response: {resp:?}")));
+    let FastetcdLogResponse::Auth {
+        revision,
+        log_index,
+        result,
+    } = resp
+    else {
+        return Err(Status::internal(format!(
+            "auth entry got a non-auth response: {resp:?}"
+        )));
     };
     state
         .raft
@@ -265,9 +282,18 @@ pub async fn propose_auth(state: &ServerState, op: AuthOp) -> Result<i64, Status
 }
 
 fn member_pb(s: &Surveyed) -> apb::AuthMember {
-    let mut m = apb::AuthMember { member_id: s.id, ..Default::default() };
+    let mut m = apb::AuthMember {
+        member_id: s.id,
+        ..Default::default()
+    };
     match &s.status {
-        Ok(AuthSyncResponse::Status { version, digest, users, roles, enabled }) => {
+        Ok(AuthSyncResponse::Status {
+            version,
+            digest,
+            users,
+            roles,
+            enabled,
+        }) => {
             m.version = version.clone();
             m.digest = digest.clone();
             m.users = users.clone();
@@ -275,9 +301,7 @@ fn member_pb(s: &Surveyed) -> apb::AuthMember {
             m.enabled = *enabled;
         }
         Ok(AuthSyncResponse::Export(_)) => m.error = "unexpected export".into(),
-        Err(AuthSyncError::Older) => {
-            m.error = "runs a fastetcd older than replicated auth".into()
-        }
+        Err(AuthSyncError::Older) => m.error = "runs a fastetcd older than replicated auth".into(),
         Err(AuthSyncError::Unreachable(e)) => m.error = format!("unreachable: {e}"),
     }
     m
@@ -296,7 +320,12 @@ impl AdminService {
 
     async fn root<T>(&self, req: &Request<T>) -> Result<(), Status> {
         let user = req.extensions().get::<UserIdentity>().cloned();
-        require_root(self.state.sm.mvcc().engine(), &self.state.auth, user.as_ref()).await
+        require_root(
+            self.state.sm.mvcc().engine(),
+            &self.state.auth,
+            user.as_ref(),
+        )
+        .await
     }
 }
 
@@ -325,7 +354,9 @@ impl Admin for AdminService {
         let state = &self.state;
         let ids = members(state);
         if !ids.contains(&source) {
-            return Err(Status::not_found(format!("no member {source:x} in this cluster")));
+            return Err(Status::not_found(format!(
+                "no member {source:x} in this cluster"
+            )));
         }
         // Every member must be able to apply the adopt entry; whether
         // their tables match is exactly what this is here to fix.
@@ -338,19 +369,28 @@ impl Admin for AdminService {
                 .await
                 .map_err(|e| Status::internal(format!("read auth tables: {e}")))?
         } else {
-            match state.forwarder.auth_sync(source, &AuthSyncRequest::Export).await {
+            match state
+                .forwarder
+                .auth_sync(source, &AuthSyncRequest::Export)
+                .await
+            {
                 Ok(AuthSyncResponse::Export(t)) => t,
                 Ok(other) => {
-                    return Err(Status::internal(format!("member {source:x} answered {other:?}")))
+                    return Err(Status::internal(format!(
+                        "member {source:x} answered {other:?}"
+                    )));
                 }
                 Err(e) => {
                     return Err(Status::unavailable(format!(
                         "cannot read member {source:x}'s auth tables: {e:?}"
-                    )))
+                    )));
                 }
             }
         };
-        let adopted = Surveyed { id: source, status: Ok(auth_status(&tables)) };
+        let adopted = Surveyed {
+            id: source,
+            status: Ok(auth_status(&tables)),
+        };
         tracing::warn!(
             target: "fastetcd::auth",
             member = %format!("{source:x}"),
@@ -359,6 +399,10 @@ impl Admin for AdminService {
         );
         propose_auth(state, AuthOp::Adopt { tables }).await?;
         state.auth_gate.reset().await;
-        Ok(Response::new(apb::AuthAdoptResponse { adopted: Some(member_pb(&adopted)) }))
+        Ok(Response::new(apb::AuthAdoptResponse {
+            adopted: Some(member_pb(&adopted)),
+        }))
     }
 }
+
+use openraft::async_runtime::WatchReceiver as _;

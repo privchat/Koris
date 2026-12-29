@@ -26,9 +26,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use openraft::Raft;
-
-use crate::types::TypeConfig;
 use crate::wal_log_store::WalLogStore;
 
 /// Proposals applied, per log index, since this process started.
@@ -135,7 +132,7 @@ pub fn default_wal_max_bytes(volume_bytes: Option<u64>) -> u64 {
 
 /// Run the policy for this member until the process ends.
 pub fn spawn(
-    raft: Raft<TypeConfig>,
+    raft: crate::KorisRaft,
     log: Arc<ProposalLog>,
     snapshot_count: u64,
     keep: u64,
@@ -148,17 +145,21 @@ pub fn spawn(
         let mut last_snap: (Option<u64>, std::time::Instant) = (None, std::time::Instant::now());
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let m = raft.metrics().borrow().clone();
+            let m = raft.metrics().borrow_watched().clone();
             let snap = m.snapshot.map(|l| l.index);
             if snap != last_snap.0 {
                 last_snap = (snap, std::time::Instant::now());
             }
-            let since = log.total().saturating_sub(snap.map_or(0, |s| log.cumulative_at(s)));
+            let since = log
+                .total()
+                .saturating_sub(snap.map_or(0, |s| log.cumulative_at(s)));
             // Once per snapshot: openraft builds it in the background, and
             // the next request only once it shows in the metrics.
             // Not `since`: it starts at 0 with the process, and a log from
             // before a restart fills the volume just as well.
-            let over_bytes = bound.as_ref().is_some_and(|b| b.store.bytes_on_disk() > b.max_bytes)
+            let over_bytes = bound
+                .as_ref()
+                .is_some_and(|b| b.store.bytes_on_disk() > b.max_bytes)
                 && m.last_applied.map(|l| l.index) > snap;
             if (over_bytes || snapshot_due(since, snapshot_count, last_snap.1.elapsed(), interval))
                 && asked_after != Some(snap.unwrap_or(0))
@@ -171,9 +172,13 @@ pub fn spawn(
             }
             if let Some(s) = snap.filter(|s| purged_for != Some(*s)) {
                 // The later of the two: keep what both limits allow.
-                let by_bytes = bound.as_ref().and_then(|b| b.store.purge_point_keeping(s, b.keep_bytes));
+                let by_bytes = bound
+                    .as_ref()
+                    .and_then(|b| b.store.purge_point_keeping(s, b.keep_bytes));
                 if let Some(p) = log.purge_point(s, keep).max(by_bytes) {
-                    if Some(p) > m.purged.map(|l| l.index) && raft.trigger().purge_log(p).await.is_err() {
+                    if Some(p) > m.purged.map(|l| l.index)
+                        && raft.trigger().purge_log(p).await.is_err()
+                    {
                         return;
                     }
                     log.forget_upto(p);
@@ -197,14 +202,21 @@ mod tests {
         l.record(4, 200);
         l.record(5, 1);
         assert_eq!(l.total(), 402);
-        assert_eq!((l.cumulative_at(1), l.cumulative_at(3), l.cumulative_at(9)), (0, 201, 402));
+        assert_eq!(
+            (l.cumulative_at(1), l.cumulative_at(3), l.cumulative_at(9)),
+            (0, 201, 402)
+        );
         // Keep 150 proposals after a snapshot at 5: entries 4..=5 hold 201.
         assert_eq!(l.purge_point(5, 150), Some(3));
         assert_eq!(l.purge_point(5, 202), Some(2));
         assert_eq!(l.purge_point(5, 0), Some(5));
         assert_eq!(l.purge_point(5, 1000), None, "fewer than keep recorded");
         l.forget_upto(3);
-        assert_eq!(l.cumulative_at(3), 201, "the floor keeps counts after a forget");
+        assert_eq!(
+            l.cumulative_at(3),
+            201,
+            "the floor keeps counts after a forget"
+        );
         assert_eq!(l.cumulative_at(2), 0);
         assert_eq!(l.cumulative_at(4), 401);
         // Purged right up to a snapshot: nothing new since it.
@@ -227,9 +239,20 @@ mod tests {
         let (young, old) = (Duration::from_secs(10), Duration::from_secs(4000));
         assert!(snapshot_due(5000, 5000, young, hour), "by count");
         assert!(!snapshot_due(10, 5000, young, hour));
-        assert!(snapshot_due(10, 5000, old, hour), "by age, with a proposal since");
-        assert!(!snapshot_due(0, 5000, old, hour), "nothing since: no snapshot");
+        assert!(
+            snapshot_due(10, 5000, old, hour),
+            "by age, with a proposal since"
+        );
+        assert!(
+            !snapshot_due(0, 5000, old, hour),
+            "nothing since: no snapshot"
+        );
         assert!(!snapshot_due(10, 5000, old, None), "age off");
-        assert!(!snapshot_due(10, 0, young, hour) && snapshot_due(10, 0, old, hour), "count off");
+        assert!(
+            !snapshot_due(10, 0, young, hour) && snapshot_due(10, 0, old, hour),
+            "count off"
+        );
     }
 }
+
+use openraft::async_runtime::WatchReceiver as _;

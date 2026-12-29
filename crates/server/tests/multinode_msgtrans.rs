@@ -12,6 +12,7 @@ use tempfile::TempDir;
 use tokio::sync::RwLock;
 use tokio::time::sleep;
 
+use domain::KvClient;
 use koris::server::cluster::ClusterService;
 use koris::server::kv::KvService;
 use koris::server::lease::LeaseService;
@@ -19,7 +20,6 @@ use koris::server::maintenance::MaintenanceService;
 use koris::server::watch::WatchService;
 use koris::server::ServerState;
 use koris_domain::api as pb;
-use domain::KvClient;
 use koris_raft::network::{PeerNetworkFactory, RaftPeerService};
 use koris_raft::types::{NodeId, TypeConfig};
 use koris_raft::wal_log_store::{wal_dir, WalLogOptions, WalLogStore};
@@ -30,7 +30,7 @@ use koris_storage::redb_engine::RedbEngine;
 struct Node {
     _dir: TempDir,
     client_endpoint: String,
-    raft: Raft<TypeConfig>,
+    raft: koris_raft::KorisRaft,
     /// The routes its forwarder and Cluster service share (#211).
     peers: koris_raft::PeerEndpoints,
     state: Arc<ServerState>,
@@ -77,7 +77,7 @@ async fn start_node(
     let peers = Arc::new(RwLock::new(peers.into_iter().collect()));
 
     let factory = PeerNetworkFactory::with_config(peers.clone(), koris_raft::PeerConfig::local(id));
-    let raft = Raft::<TypeConfig>::new(id, config, factory, log, sm.clone())
+    let raft = Raft::<TypeConfig, _>::new(id, config, factory, log, sm.clone())
         .await
         .unwrap();
 
@@ -127,14 +127,13 @@ async fn start_node(
     assert_eq!(peer_addr_bound, peer_addr);
 
     // Client port on an ephemeral address.
-    let mut services=axum::http::Extensions::new();
+    let mut services = axum::http::Extensions::new();
     services.insert(kv);
     services.insert(cluster_svc);
     services.insert(maintenance);
     services.insert(watch);
     services.insert(lease);
-    let client_endpoint=crate::domain::register(services);
-
+    let client_endpoint = crate::domain::register(services);
 
     Node {
         _dir: dir,
@@ -202,7 +201,7 @@ async fn three_node_cluster_replicates_via_msgtrans_transport() {
         if tokio::time::Instant::now() > deadline {
             panic!("no leader elected in 10s");
         }
-        let m = n1.raft.metrics().borrow().clone();
+        let m = n1.raft.metrics().borrow_watched().clone();
         if let Some(l) = m.current_leader {
             leader_id = l;
             break;
@@ -343,7 +342,7 @@ async fn membership_changes_forward_from_a_follower() {
         if tokio::time::Instant::now() > deadline {
             panic!("no leader elected in 10s");
         }
-        if let Some(l) = n1.raft.metrics().borrow().current_leader {
+        if let Some(l) = n1.raft.metrics().borrow_watched().current_leader {
             break l;
         }
         sleep(Duration::from_millis(100)).await;
@@ -392,7 +391,7 @@ async fn membership_changes_forward_from_a_follower() {
     // directory.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let m = by_id(leader_id).raft.metrics().borrow().clone();
+        let m = by_id(leader_id).raft.metrics().borrow_watched().clone();
         if m.membership_config
             .membership()
             .nodes()
@@ -422,7 +421,7 @@ async fn membership_changes_forward_from_a_follower() {
         let voters: Vec<NodeId> = by_id(leader_id)
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .membership_config
             .voter_ids()
             .collect();
@@ -468,7 +467,7 @@ async fn wait_for_value(n: &Node, key: &[u8], value: &[u8], what: &str) {
 async fn wait_for_leader(n: &Node, not: NodeId) -> NodeId {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
-        if let Some(l) = n.raft.metrics().borrow().current_leader {
+        if let Some(l) = n.raft.metrics().borrow_watched().current_leader {
             if l != not {
                 return l;
             }
@@ -636,7 +635,7 @@ async fn a_member_added_through_one_leader_is_replicated_to_by_the_next() {
     let addr_on = |n: &Node| {
         n.raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .membership_config
             .membership()
             .get_node(&id4)
@@ -726,7 +725,7 @@ async fn rmw_cas_loop_has_no_spurious_conflicts() {
         if tokio::time::Instant::now() > deadline {
             panic!("no leader in 10s");
         }
-        if let Some(l) = n1.raft.metrics().borrow().current_leader {
+        if let Some(l) = n1.raft.metrics().borrow_watched().current_leader {
             break l;
         }
         sleep(Duration::from_millis(100)).await;
@@ -764,7 +763,11 @@ async fn rmw_cas_loop_has_no_spurious_conflicts() {
         // retries it. Do the same: settle, re-read, and retry, bounded.
         let mut unavailable = 0;
         let mut retry = |e: koris_domain::Status| {
-            assert_eq!(e.code(), koris_domain::Code::Unavailable, "unexpected error: {e}");
+            assert_eq!(
+                e.code(),
+                koris_domain::Code::Unavailable,
+                "unexpected error: {e}"
+            );
             unavailable += 1;
             assert!(unavailable <= 20, "still unavailable after 20 retries: {e}");
         };
@@ -858,7 +861,7 @@ async fn linearizable_read_without_a_leader_fails_instead_of_serving_stale() {
     let n1 = start_node(1, &members).await;
     sleep(Duration::from_millis(200)).await;
     assert!(
-        n1.raft.metrics().borrow().current_leader.is_none(),
+        n1.raft.metrics().borrow_watched().current_leader.is_none(),
         "precondition: node has no leader"
     );
 
@@ -922,7 +925,7 @@ async fn a_put_names_a_lease_through_any_member() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let leader_id = loop {
         assert!(tokio::time::Instant::now() < deadline, "no leader in 10s");
-        if let Some(l) = n1.raft.metrics().borrow().current_leader {
+        if let Some(l) = n1.raft.metrics().borrow_watched().current_leader {
             break l;
         }
         sleep(Duration::from_millis(100)).await;
@@ -1025,7 +1028,7 @@ async fn list_revision_matches_contents_and_watch_continues_it() {
         if tokio::time::Instant::now() > deadline {
             panic!("no leader in 10s");
         }
-        if let Some(l) = n1.raft.metrics().borrow().current_leader {
+        if let Some(l) = n1.raft.metrics().borrow_watched().current_leader {
             break l;
         }
         sleep(Duration::from_millis(100)).await;
@@ -1250,7 +1253,7 @@ async fn a_refused_request_stops_no_member() {
     let nodes = [&n1, &n2, &n3];
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let leader_id = loop {
-        if let Some(l) = n1.raft.metrics().borrow().current_leader {
+        if let Some(l) = n1.raft.metrics().borrow_watched().current_leader {
             break l;
         }
         assert!(
@@ -1262,7 +1265,7 @@ async fn a_refused_request_stops_no_member() {
     let leader = nodes[leader_id as usize - 1];
     let follower = nodes
         .into_iter()
-        .find(|n| n.raft.metrics().borrow().id != leader_id)
+        .find(|n| n.raft.metrics().borrow_watched().id != leader_id)
         .unwrap();
 
     let put = |key: &str, ignore_value: bool| pb::PutRequest {
@@ -1282,7 +1285,10 @@ async fn a_refused_request_stops_no_member() {
         let s = kv.put(put("missing", true)).await.unwrap_err();
         assert_eq!(
             (s.code(), s.message()),
-            (koris_domain::Code::InvalidArgument, "etcdserver: key not found")
+            (
+                koris_domain::Code::InvalidArgument,
+                "etcdserver: key not found"
+            )
         );
         // Proposed and refused by every member's state machine: the key
         // exists when the leader checks, and the txn deletes it first.
@@ -1306,7 +1312,10 @@ async fn a_refused_request_stops_no_member() {
             .unwrap_err();
         assert_eq!(
             (s.code(), s.message()),
-            (koris_domain::Code::InvalidArgument, "etcdserver: key not found")
+            (
+                koris_domain::Code::InvalidArgument,
+                "etcdserver: key not found"
+            )
         );
         let s = kv
             .compact(pb::CompactionRequest {
@@ -1327,12 +1336,22 @@ async fn a_refused_request_stops_no_member() {
         .put(put("after", false))
         .await
         .expect("the cluster still takes writes");
-    let last = leader.raft.metrics().borrow().last_log_index.unwrap();
+    let last = leader
+        .raft
+        .metrics()
+        .borrow_watched()
+        .last_log_index
+        .unwrap();
     for n in nodes {
         let mut kv = KvClient::connect(n.client_endpoint.clone()).await.unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
-            let applied = n.raft.metrics().borrow().last_applied.map(|l| l.index);
+            let applied = n
+                .raft
+                .metrics()
+                .borrow_watched()
+                .last_applied
+                .map(|l| l.index);
             let r = kv
                 .range(pb::RangeRequest {
                     key: b"after".to_vec(),
@@ -1528,7 +1547,7 @@ async fn voter_adds_and_removes_through_followers_in_quick_succession() {
         let voters: Vec<NodeId> = by_id(leader_id)
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .membership_config
             .voter_ids()
             .collect();
@@ -1549,7 +1568,7 @@ async fn voter_adds_and_removes_through_followers_in_quick_succession() {
     let voters: std::collections::BTreeSet<NodeId> = by_id(leader_id)
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .membership_config
         .voter_ids()
         .collect();
@@ -1561,4 +1580,7 @@ async fn voter_adds_and_removes_through_followers_in_quick_succession() {
 }
 
 mod domain;
-#[allow(unused_imports)] use domain::ReadMessage;
+#[allow(unused_imports)]
+use domain::ReadMessage;
+
+use openraft::async_runtime::WatchReceiver as _;

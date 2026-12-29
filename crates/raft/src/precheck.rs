@@ -33,9 +33,8 @@ use std::future::Future;
 use std::pin::Pin;
 
 use koris_storage::mvcc::{Compare, LeaseId, Mutation, MvccStore, Refusal, TxnOp};
-use openraft::Raft;
 
-use crate::types::{FastetcdLogEntry, TypeConfig};
+use crate::types::FastetcdLogEntry;
 
 /// etcd's `ErrGRPCLeaseNotFound` message (gRPC code NotFound).
 pub const LEASE_NOT_FOUND: &str = "etcdserver: requested lease not found";
@@ -61,14 +60,18 @@ impl std::fmt::Display for PrecheckError {
 }
 
 /// Whether this node currently believes it is the leader.
-pub fn is_leader(raft: &Raft<TypeConfig>) -> bool {
-    let m = raft.metrics().borrow().clone();
+pub fn is_leader(raft: &crate::KorisRaft) -> bool {
+    let m = raft.metrics().borrow_watched().clone();
     m.current_leader == Some(m.id)
 }
 
 fn put_lease(m: &Mutation) -> Option<LeaseId> {
     match m {
-        Mutation::Put { lease, ignore_lease: false, .. } if *lease != 0 => Some(*lease),
+        Mutation::Put {
+            lease,
+            ignore_lease: false,
+            ..
+        } if *lease != 0 => Some(*lease),
         _ => None,
     }
 }
@@ -78,7 +81,11 @@ fn put_lease(m: &Mutation) -> Option<LeaseId> {
 async fn leases_named(mvcc: &MvccStore, entry: &FastetcdLogEntry) -> Result<Vec<LeaseId>, String> {
     Ok(match entry {
         FastetcdLogEntry::Apply { mutations } => mutations.iter().filter_map(put_lease).collect(),
-        FastetcdLogEntry::Txn { compares, success, failure } => {
+        FastetcdLogEntry::Txn {
+            compares,
+            success,
+            failure,
+        } => {
             // Most txns name no lease; they need no compare evaluation.
             let names_a_lease = |m: &Mutation| put_lease(m).is_some();
             if !any_mutation(success, &names_a_lease) && !any_mutation(failure, &names_a_lease) {
@@ -146,7 +153,8 @@ fn any_mutation(ops: &[TxnOp], pred: &dyn Fn(&Mutation) -> bool) -> bool {
 }
 
 /// What [`chosen_mutations`] returns: boxed, as it recurses into nested txns.
-type ChosenMutations<'a> = Pin<Box<dyn Future<Output = Result<Vec<&'a Mutation>, String>> + Send + 'a>>;
+type ChosenMutations<'a> =
+    Pin<Box<dyn Future<Output = Result<Vec<&'a Mutation>, String>> + Send + 'a>>;
 
 /// The mutations a txn would run now, in order: the branch its compares
 /// choose, and inside it the branches its nested txns' compares choose
@@ -159,7 +167,11 @@ fn chosen_mutations<'a>(
     failure: &'a [TxnOp],
 ) -> ChosenMutations<'a> {
     Box::pin(async move {
-        let ops = if mvcc.txn_would_succeed(compares).await.map_err(|e| e.to_string())? {
+        let ops = if mvcc
+            .txn_would_succeed(compares)
+            .await
+            .map_err(|e| e.to_string())?
+        {
             success
         } else {
             failure
@@ -183,13 +195,19 @@ fn chosen_mutations<'a>(
 async fn refusal(mvcc: &MvccStore, entry: &FastetcdLogEntry) -> Result<Option<Refusal>, String> {
     Ok(match entry {
         FastetcdLogEntry::Apply { mutations } => {
-            if mutations.iter().any(ignores_prev) && keeps_missing_key(mvcc, mutations.iter()).await? {
+            if mutations.iter().any(ignores_prev)
+                && keeps_missing_key(mvcc, mutations.iter()).await?
+            {
                 Some(Refusal::KeyNotFound)
             } else {
                 None
             }
         }
-        FastetcdLogEntry::Txn { compares, success, failure } => {
+        FastetcdLogEntry::Txn {
+            compares,
+            success,
+            failure,
+        } => {
             if !any_mutation(success, &ignores_prev) && !any_mutation(failure, &ignores_prev) {
                 return Ok(None);
             }
@@ -202,7 +220,9 @@ async fn refusal(mvcc: &MvccStore, entry: &FastetcdLogEntry) -> Result<Option<Re
         }
         FastetcdLogEntry::Compact { rev } => {
             if *rev <= 0 {
-                Some(Refusal::InvalidArgument(format!("compact rev must be > 0, got {rev}")))
+                Some(Refusal::InvalidArgument(format!(
+                    "compact rev must be > 0, got {rev}"
+                )))
             } else if *rev > mvcc.current_revision().await {
                 Some(Refusal::FutureRevision)
             } else if *rev < mvcc.compact_revision().await {
@@ -244,20 +264,29 @@ async fn find(mvcc: &MvccStore, entry: &FastetcdLogEntry) -> Result<Option<Prech
 /// (#19), or if the state machine would refuse it (#49). Call on the
 /// leader, before proposing.
 pub async fn check(
-    raft: &Raft<TypeConfig>,
+    raft: &crate::KorisRaft,
     local: Option<&crate::read_index::LocalReadIndex>,
     mvcc: &MvccStore,
     entry: &FastetcdLogEntry,
 ) -> Result<(), PrecheckError> {
-    if find(mvcc, entry).await.map_err(PrecheckError::Unavailable)?.is_none() {
+    if find(mvcc, entry)
+        .await
+        .map_err(PrecheckError::Unavailable)?
+        .is_none()
+    {
         return Ok(());
     }
     // Refused: make sure that is not just this leader lagging.
     crate::read_index::read_barrier(raft, local)
         .await
         .map_err(|e| PrecheckError::Unavailable(format!("precheck read barrier: {e}")))?;
-    match find(mvcc, entry).await.map_err(PrecheckError::Unavailable)? {
+    match find(mvcc, entry)
+        .await
+        .map_err(PrecheckError::Unavailable)?
+    {
         Some(e) => Err(e),
         None => Ok(()),
     }
 }
+
+use openraft::async_runtime::WatchReceiver as _;

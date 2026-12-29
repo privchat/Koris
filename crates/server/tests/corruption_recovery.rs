@@ -10,12 +10,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use koris_domain::api as pb;
-use koris_domain::api::maintenance_server::Maintenance;
-use koris_raft::types::NodeId;
 use koris::server::backup;
 use koris::server::maintenance::MaintenanceService;
 use koris::server::recovery::{open_or_recover, OnCorruption, OpenOptions, RecoveryAlarm};
+use koris_domain::api as pb;
+use koris_domain::api::maintenance_server::Maintenance;
+use koris_raft::types::NodeId;
 use koris_storage::mvcc::{Mutation, MvccStore};
 use koris_storage::redb_engine::RedbEngine;
 use koris_storage::{KvStore, StorageError, WriteBatch, WriteOptions};
@@ -79,17 +79,28 @@ async fn set_members(mvcc: &MvccStore, members: &[NodeId]) {
         .map(|id| (*id, openraft::BasicNode::new(format!("http://node-{id}"))))
         .collect();
     let voters: std::collections::BTreeSet<NodeId> = members.iter().copied().collect();
-    let membership = openraft::StoredMembership::new(
-        Some(openraft::LogId::new(openraft::CommittedLeaderId::new(1, NODE), 1)),
-        openraft::Membership::new(vec![voters], nodes),
-    );
+    let membership: openraft::alias::StoredMembershipOf<koris_raft::TypeConfig> =
+        openraft::StoredMembership::new(
+            Some(openraft::LogId::new(
+                openraft::impls::leader_id_adv::LeaderId {
+                    term: 1,
+                    node_id: NODE,
+                },
+                1,
+            )),
+            openraft::Membership::new(vec![voters], nodes).unwrap(),
+        );
     mvcc.persist_membership(&bincode::serialize(&membership).unwrap())
         .await
         .unwrap();
 }
 
 async fn visible(mvcc: &MvccStore) -> usize {
-    mvcc.range(b"key/", b"key0", 0, 0, true, false).await.unwrap().kvs.len()
+    mvcc.range(b"key/", b"key0", 0, 0, true, false)
+        .await
+        .unwrap()
+        .kvs
+        .len()
 }
 
 /// Leave the file as a power cut on a lying device did: the header says
@@ -153,7 +164,11 @@ async fn a_lone_member_restores_its_newest_backup_and_raises_the_alarm() {
     let engine: Arc<dyn KvStore> = Arc::new(engine);
     let mvcc = MvccStore::open(engine.clone()).await.unwrap();
     assert_eq!(mvcc.current_revision().await, 50);
-    assert_eq!(visible(&mvcc).await, 50, "everything up to the backup is back");
+    assert_eq!(
+        visible(&mvcc).await,
+        50,
+        "everything up to the backup is back"
+    );
 
     // The corrupt file is kept, never deleted; the snapshots and the
     // raft WAL went with it (#85).
@@ -168,7 +183,10 @@ async fn a_lone_member_restores_its_newest_backup_and_raises_the_alarm() {
     }
 
     // The node-local cluster id came back with the store.
-    assert_eq!(koris::server::cluster_id::read(&engine).await.unwrap(), Some(cluster_id));
+    assert_eq!(
+        koris::server::cluster_id::read(&engine).await.unwrap(),
+        Some(cluster_id)
+    );
 
     // The alarm is on record, and survives a restart.
     let alarm = RecoveryAlarm::load(&engine).await.unwrap();
@@ -208,12 +226,22 @@ async fn a_restore_interrupted_mid_swap_is_finished_on_the_next_start() {
     std::fs::create_dir_all(d.data_dir.join("snapshots")).unwrap();
 
     let (engine, again) = open_or_recover(&d.data_file, &opts(&d, 1)).await.unwrap();
-    assert!(again.is_none(), "the swap is finished, not a second restore");
+    assert!(
+        again.is_none(),
+        "the swap is finished, not a second restore"
+    );
     assert!(!restored.exists());
-    assert!(!d.data_dir.join("snapshots").exists(), "snapshots moved aside");
+    assert!(
+        !d.data_dir.join("snapshots").exists(),
+        "snapshots moved aside"
+    );
     let engine: Arc<dyn KvStore> = Arc::new(engine);
     let alarm = RecoveryAlarm::load(&engine).await.unwrap();
-    assert_eq!(alarm.active(), Some(record), "the alarm came with the restored file");
+    assert_eq!(
+        alarm.active(),
+        Some(record),
+        "the alarm came with the restored file"
+    );
     let mvcc = MvccStore::open(engine).await.unwrap();
     assert_eq!(mvcc.current_revision().await, 50);
     assert_eq!(visible(&mvcc).await, 50);
@@ -239,11 +267,18 @@ async fn a_backup_that_fails_its_checksum_is_skipped_for_the_next_older() {
     let mid = bytes.len() / 2;
     bytes[mid] ^= 0xFF;
     std::fs::write(&newest, bytes).unwrap();
-    assert!(backup::verify(&newest).is_err(), "a flipped byte must fail the checksum");
+    assert!(
+        backup::verify(&newest).is_err(),
+        "a flipped byte must fail the checksum"
+    );
 
     zero_the_roots(&d.data_file);
     let (engine, record) = open_or_recover(&d.data_file, &opts(&d, 1)).await.unwrap();
-    assert_eq!(record.unwrap().backup_revision, 30, "fell back to the older backup");
+    assert_eq!(
+        record.unwrap().backup_revision,
+        30,
+        "fell back to the older backup"
+    );
     let mvcc = MvccStore::open(Arc::new(engine)).await.unwrap();
     assert_eq!(visible(&mvcc).await, 30);
 }
@@ -256,10 +291,17 @@ async fn a_member_of_a_cluster_refuses_and_leaves_the_file() {
     lone_member_then_corruption(&d).await;
     let before = std::fs::read(&d.data_file).unwrap();
 
-    let err = open_or_recover(&d.data_file, &opts(&d, 3)).await.err().expect("must refuse");
+    let err = open_or_recover(&d.data_file, &opts(&d, 3))
+        .await
+        .err()
+        .expect("must refuse");
     let msg = err.to_string();
     assert!(msg.contains("member remove"), "{msg}");
-    assert_eq!(std::fs::read(&d.data_file).unwrap(), before, "file untouched");
+    assert_eq!(
+        std::fs::read(&d.data_file).unwrap(),
+        before,
+        "file untouched"
+    );
     assert!(d.data_dir.join("snapshots").exists());
 }
 
@@ -281,13 +323,16 @@ async fn a_backup_showing_other_members_refuses() {
     assert_eq!(std::fs::read(&d.data_file).unwrap(), before);
 }
 
-fn membership(voters: &[NodeId], learners: &[NodeId]) -> openraft::Membership<NodeId, openraft::BasicNode> {
+fn membership(
+    voters: &[NodeId],
+    learners: &[NodeId],
+) -> openraft::Membership<NodeId, openraft::BasicNode> {
     let nodes: std::collections::BTreeMap<NodeId, openraft::BasicNode> = voters
         .iter()
         .chain(learners)
         .map(|id| (*id, openraft::BasicNode::new(format!("http://node-{id}"))))
         .collect();
-    openraft::Membership::new(vec![voters.iter().copied().collect()], nodes)
+    openraft::Membership::new(vec![voters.iter().copied().collect()], nodes).unwrap()
 }
 
 /// Write membership entries into the node's raft WAL, as the log store
@@ -296,8 +341,14 @@ fn wal_with(d: &Dirs, entries: &[(u64, openraft::Membership<NodeId, openraft::Ba
     use koris_storage::raft_wal::{Wal, WalOptions, KIND_ENTRY};
     let (mut wal, _) = Wal::open(&d.data_dir.join("wal"), WalOptions::default()).unwrap();
     for (index, m) in entries {
-        let entry = openraft::Entry::<koris_raft::types::TypeConfig> {
-            log_id: openraft::LogId::new(openraft::CommittedLeaderId::new(1, NODE), *index),
+        let entry: openraft::alias::EntryOf<koris_raft::types::TypeConfig> = openraft::Entry {
+            log_id: openraft::LogId::new(
+                openraft::impls::leader_id_adv::LeaderId {
+                    term: 1,
+                    node_id: NODE,
+                },
+                *index,
+            ),
             payload: openraft::EntryPayload::Membership(m.clone()),
         };
         let bytes = bincode::serialize(&entry).unwrap();
@@ -314,12 +365,25 @@ fn wal_with(d: &Dirs, entries: &[(u64, openraft::Membership<NodeId, openraft::Ba
 async fn a_join_after_the_newest_backup_refuses() {
     let d = dirs();
     lone_member_then_corruption(&d).await;
-    wal_with(&d, &[(1, membership(&[NODE], &[])), (4, membership(&[NODE], &[2]))]);
+    wal_with(
+        &d,
+        &[
+            (1, membership(&[NODE], &[])),
+            (4, membership(&[NODE], &[2])),
+        ],
+    );
     let before = std::fs::read(&d.data_file).unwrap();
 
-    let err = open_or_recover(&d.data_file, &opts(&d, 1)).await.err().expect("must refuse");
+    let err = open_or_recover(&d.data_file, &opts(&d, 1))
+        .await
+        .err()
+        .expect("must refuse");
     assert!(err.to_string().contains("member remove"), "{err}");
-    assert_eq!(std::fs::read(&d.data_file).unwrap(), before, "file untouched");
+    assert_eq!(
+        std::fs::read(&d.data_file).unwrap(),
+        before,
+        "file untouched"
+    );
     assert!(d.data_dir.join("wal").exists(), "raft state left in place");
 }
 
@@ -331,11 +395,16 @@ async fn a_join_recorded_by_a_raft_snapshot_refuses() {
     lone_member_then_corruption(&d).await;
     let store =
         koris_raft::snapshot_store::SnapshotStore::open(d.data_dir.join("snapshots"), 1).unwrap();
-    let log_id = openraft::LogId::new(openraft::CommittedLeaderId::new(1, NODE), 9);
+    let log_id = openraft::LogId::new(
+        openraft::impls::leader_id_adv::LeaderId {
+            term: 1,
+            node_id: NODE,
+        },
+        9,
+    );
     let meta = openraft::SnapshotMeta {
         last_log_id: Some(log_id),
         last_membership: openraft::StoredMembership::new(Some(log_id), membership(&[NODE, 2], &[])),
-        snapshot_id: "t".into(),
     };
     store.store(&meta, b"body").unwrap();
     assert!(open_or_recover(&d.data_file, &opts(&d, 1)).await.is_err());
@@ -365,13 +434,22 @@ async fn no_backup_dir_refuse_policy_and_no_usable_backup_all_refuse() {
     lone_member_then_corruption(&d).await;
     let before = std::fs::read(&d.data_file).unwrap();
 
-    let no_dir = OpenOptions { backup_dir: None, ..opts(&d, 1) };
+    let no_dir = OpenOptions {
+        backup_dir: None,
+        ..opts(&d, 1)
+    };
     assert!(open_or_recover(&d.data_file, &no_dir).await.is_err());
 
-    let refuse = OpenOptions { on_corruption: OnCorruption::Refuse, ..opts(&d, 1) };
+    let refuse = OpenOptions {
+        on_corruption: OnCorruption::Refuse,
+        ..opts(&d, 1)
+    };
     assert!(open_or_recover(&d.data_file, &refuse).await.is_err());
 
-    let other_node = OpenOptions { node_id: 99, ..opts(&d, 1) };
+    let other_node = OpenOptions {
+        node_id: 99,
+        ..opts(&d, 1)
+    };
     assert!(
         open_or_recover(&d.data_file, &other_node).await.is_err(),
         "another node's backups are not used"
@@ -385,7 +463,10 @@ async fn no_backup_dir_refuse_policy_and_no_usable_backup_all_refuse() {
 async fn an_empty_data_file_is_corruption_not_a_new_store() {
     let d = dirs();
     std::fs::write(&d.data_file, b"").unwrap();
-    assert!(matches!(RedbEngine::open(&d.data_file), Err(StorageError::Corrupted(_))));
+    assert!(matches!(
+        RedbEngine::open(&d.data_file),
+        Err(StorageError::Corrupted(_))
+    ));
 }
 
 /// A backup is every table, from one point in time: restoring it gives
@@ -407,10 +488,15 @@ async fn a_backup_restores_every_table_exactly() {
     let info = backup::take(&engine, &d.backup_dir, NODE, 4).await.unwrap();
     assert_eq!(info.header.cluster_id, Some(42));
     let restored_file = d.data_dir.join("restored.redb");
-    backup::restore_to(&info.path, &restored_file).await.unwrap();
+    backup::restore_to(&info.path, &restored_file)
+        .await
+        .unwrap();
 
     let restored: Arc<dyn KvStore> = Arc::new(RedbEngine::open(&restored_file).unwrap());
-    let (a, b) = (engine.snapshot().await.unwrap(), restored.snapshot().await.unwrap());
+    let (a, b) = (
+        engine.snapshot().await.unwrap(),
+        restored.snapshot().await.unwrap(),
+    );
     let mut names = a.table_names().await.unwrap();
     names.sort();
     let mut restored_names = b.table_names().await.unwrap();
@@ -421,9 +507,14 @@ async fn a_backup_restores_every_table_exactly() {
             let s = s.clone();
             let name = name.clone();
             async move {
-                s.range(&name, std::ops::Bound::Unbounded, std::ops::Bound::Unbounded, 0)
-                    .await
-                    .unwrap()
+                s.range(
+                    &name,
+                    std::ops::Bound::Unbounded,
+                    std::ops::Bound::Unbounded,
+                    0,
+                )
+                .await
+                .unwrap()
             }
         };
         assert_eq!(all(&a).await, all(&b).await, "table {name} differs");
@@ -444,7 +535,11 @@ async fn the_corrupt_alarm_is_visible_and_can_be_disarmed() {
         backup_revision: 50,
     };
     let mut batch = WriteBatch::new();
-    batch.put("node_meta", b"recovered_from_backup", &bincode::serialize(&record).unwrap());
+    batch.put(
+        "node_meta",
+        b"recovered_from_backup",
+        &bincode::serialize(&record).unwrap(),
+    );
     batch.put("node_meta", b"recoveries_total", &1u64.to_be_bytes());
     engine.commit(batch, WriteOptions::default()).await.unwrap();
     let alarm = Arc::new(RecoveryAlarm::load(&engine).await.unwrap());
@@ -470,14 +565,24 @@ async fn the_corrupt_alarm_is_visible_and_can_be_disarmed() {
         .await
         .unwrap()
         .into_inner();
-    assert!(status.errors.contains(&"CORRUPT".to_string()), "{:?}", status.errors);
+    assert!(
+        status.errors.contains(&"CORRUPT".to_string()),
+        "{:?}",
+        status.errors
+    );
 
     let metrics = koris::server::metrics::Metrics::new();
     metrics.refresh(&state).await;
     let mut text = String::new();
     prometheus_client::encoding::text::encode(&mut text, &*metrics.registry.lock().await).unwrap();
-    assert!(text.contains("\nfastetcd_recovered_from_backup_total 1\n"), "{text}");
-    assert!(text.contains("\nfastetcd_recovered_revision 50\n"), "{text}");
+    assert!(
+        text.contains("\nfastetcd_recovered_from_backup_total 1\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\nfastetcd_recovered_revision 50\n"),
+        "{text}"
+    );
 
     // `etcdctl alarm disarm`
     svc.alarm(koris_domain::Request::new(pb::AlarmRequest {
@@ -488,13 +593,24 @@ async fn the_corrupt_alarm_is_visible_and_can_be_disarmed() {
     .await
     .unwrap();
     assert!(list(svc.clone()).await.is_empty());
-    assert!(RecoveryAlarm::load(&engine).await.unwrap().active().is_none(), "persisted");
+    assert!(
+        RecoveryAlarm::load(&engine)
+            .await
+            .unwrap()
+            .active()
+            .is_none(),
+        "persisted"
+    );
     metrics.refresh(&state).await;
     let mut text = String::new();
     prometheus_client::encoding::text::encode(&mut text, &*metrics.registry.lock().await).unwrap();
     assert!(text.contains("\nfastetcd_recovered_revision 0\n"), "{text}");
-    assert!(text.contains("\nfastetcd_recovered_from_backup_total 1\n"), "{text}");
+    assert!(
+        text.contains("\nfastetcd_recovered_from_backup_total 1\n"),
+        "{text}"
+    );
 }
 
 mod domain;
-#[allow(unused_imports)] use domain::ReadMessage;
+#[allow(unused_imports)]
+use domain::ReadMessage;

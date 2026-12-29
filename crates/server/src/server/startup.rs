@@ -24,9 +24,6 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use koris_raft::TypeConfig;
-use openraft::Raft;
-
 /// The phases of a start, in order: each is named when it ends.
 pub const PHASES: [&str; 8] = [
     "data_file_open",
@@ -176,7 +173,10 @@ impl StartupStatus {
     fn ended(&self, ended: &str) {
         let now = Instant::now();
         let mut s = self.inner.lock().unwrap();
-        let next = PHASES.iter().position(|p| *p == ended).and_then(|i| PHASES.get(i + 1));
+        let next = PHASES
+            .iter()
+            .position(|p| *p == ended)
+            .and_then(|i| PHASES.get(i + 1));
         s.phase = next.copied().unwrap_or("serving");
         s.phase_started = now;
         s.last_progress = now;
@@ -199,7 +199,8 @@ impl StartupStatus {
     /// since the last sample is progress. Called every [`SAMPLE_EVERY`] on
     /// the monitor thread.
     pub fn sample(&self) {
-        let repair_steps = koris_storage::redb_engine::RedbEngine::repair_progress().map_or(0, |(_, n)| n);
+        let repair_steps =
+            koris_storage::redb_engine::RedbEngine::repair_progress().map_or(0, |(_, n)| n);
         // No /proc (not Linux), or no monitor thread to leave out: count
         // every sample as progress rather than fail a start we cannot see
         // into.
@@ -207,7 +208,10 @@ impl StartupStatus {
             .monitor_tid
             .get()
             .and_then(|tid| threads_but(*tid))
-            .map(|c| Counters { repair: repair_steps, ..c });
+            .map(|c| Counters {
+                repair: repair_steps,
+                ..c
+            });
         self.observe(sample, Instant::now());
     }
 
@@ -290,9 +294,11 @@ pub(crate) fn spawn_monitor_until(
             }
         });
     });
-    spawned.inspect_err(|e| {
-        tracing::error!(target: "fastetcd::startup", "the startup monitor's thread: {e}");
-    }).ok()
+    spawned
+        .inspect_err(|e| {
+            tracing::error!(target: "fastetcd::startup", "the startup monitor's thread: {e}");
+        })
+        .ok()
 }
 
 /// This thread's id (`/proc/thread-self` names `<pid>/task/<tid>`).
@@ -309,14 +315,21 @@ fn threads_but(skip: u64) -> Option<Counters> {
     let mut sum = Counters::default();
     for entry in std::fs::read_dir("/proc/self/task").ok()? {
         let Ok(entry) = entry else { continue };
-        let Some(tid) = entry.file_name().to_str().and_then(|n| n.parse::<u64>().ok()) else { continue };
+        let Some(tid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u64>().ok())
+        else {
+            continue;
+        };
         if tid == skip {
             continue;
         }
         let dir = entry.path();
-        if let (Ok(i), Ok(st)) =
-            (std::fs::read_to_string(dir.join("io")), std::fs::read_to_string(dir.join("stat")))
-        {
+        if let (Ok(i), Ok(st)) = (
+            std::fs::read_to_string(dir.join("io")),
+            std::fs::read_to_string(dir.join("stat")),
+        ) {
             let (chars, storage) = io_counts(&i).unwrap_or((0, 0));
             sum.chars += chars;
             sum.storage += storage;
@@ -329,9 +342,13 @@ fn threads_but(skip: u64) -> Option<Counters> {
 /// (`rchar` + `wchar`, `read_bytes` + `write_bytes`) of an `io` file.
 fn io_counts(io: &str) -> Option<(u64, u64)> {
     let field = |name: &str| {
-        io.lines().find_map(|l| l.strip_prefix(name)?.trim().parse::<u64>().ok())
+        io.lines()
+            .find_map(|l| l.strip_prefix(name)?.trim().parse::<u64>().ok())
     };
-    Some((field("rchar:")? + field("wchar:")?, field("read_bytes:")? + field("write_bytes:")?))
+    Some((
+        field("rchar:")? + field("wchar:")?,
+        field("read_bytes:")? + field("write_bytes:")?,
+    ))
 }
 
 /// User + system CPU ticks of a `stat` file (fields 14 and 15).
@@ -359,7 +376,12 @@ impl Startup {
     /// sampled every `sample_every` (tests use seconds, not minutes).
     pub fn with_timing(stall: Duration, sample_every: Duration) -> Self {
         let now = Instant::now();
-        Self { start: now, last: now, phases: Vec::new(), status: StartupStatus::new(now, stall, sample_every) }
+        Self {
+            start: now,
+            last: now,
+            phases: Vec::new(),
+            status: StartupStatus::new(now, stall, sample_every),
+        }
     }
 
     /// What a probe sees while this start runs (#176).
@@ -424,7 +446,7 @@ impl Startup {
 
 /// Log `raft_ready` once this member knows a leader, measured from
 /// `start`. Gives up quietly if raft stops first.
-pub fn log_raft_ready(raft: Raft<TypeConfig>, start: Instant) {
+pub fn log_raft_ready(raft: koris_raft::KorisRaft, start: Instant) {
     tokio::spawn(async move {
         let mut metrics = raft.metrics();
         loop {
@@ -456,7 +478,7 @@ pub fn log_raft_ready(raft: Raft<TypeConfig>, start: Instant) {
 /// as etcd does after it has joined: tools that start etcd and wait for
 /// the line (etcd's e2e and robustness harnesses, #195) can start
 /// fastetcd. Gives up quietly if raft stops first.
-pub fn log_ready_to_serve(raft: Raft<TypeConfig>) {
+pub fn log_ready_to_serve(raft: koris_raft::KorisRaft) {
     tokio::spawn(async move {
         let mut metrics = raft.metrics();
         loop {
@@ -482,7 +504,10 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         s.phase_with("b", "note");
         let summary = s.summary();
-        assert!(summary.starts_with("a=") && summary.contains(" b="), "{summary}");
+        assert!(
+            summary.starts_with("a=") && summary.contains(" b="),
+            "{summary}"
+        );
         assert!(s.phases[1].1 >= Duration::from_millis(20));
     }
 
@@ -503,7 +528,12 @@ mod tests {
     }
 
     fn c(chars: u64, storage: u64, cpu: u64, repair: u64) -> Option<Counters> {
-        Some(Counters { chars, storage, cpu, repair })
+        Some(Counters {
+            chars,
+            storage,
+            cpu,
+            repair,
+        })
     }
 
     #[test]
@@ -580,3 +610,5 @@ mod tests {
         );
     }
 }
+
+use openraft::async_runtime::WatchReceiver as _;

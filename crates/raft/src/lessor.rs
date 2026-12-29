@@ -39,11 +39,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use koris_storage::mvcc::{LeaseId, LeaseTtlResult, MvccResult, MvccStore};
-use openraft::Raft;
 
 use crate::network::WriteForwarder;
 use crate::read_index::LocalReadIndex;
-use crate::types::TypeConfig;
 use crate::version_gate::MembersAtLeast;
 
 /// The first version whose leader honours RAM deadlines.
@@ -89,7 +87,7 @@ struct Ram {
 }
 
 struct Shared {
-    raft: Raft<TypeConfig>,
+    raft: crate::KorisRaft,
     mvcc: MvccStore,
     forwarder: WriteForwarder,
     read_index: Option<LocalReadIndex>,
@@ -142,7 +140,7 @@ fn remaining_secs(deadline: Instant, now: Instant) -> i64 {
 
 impl Lessor {
     pub fn new(
-        raft: Raft<TypeConfig>,
+        raft: crate::KorisRaft,
         mvcc: MvccStore,
         forwarder: WriteForwarder,
         read_index: Option<LocalReadIndex>,
@@ -169,7 +167,7 @@ impl Lessor {
     }
 
     fn is_leader(&self) -> bool {
-        let m = self.inner.raft.metrics().borrow().clone();
+        let m = self.inner.raft.metrics().borrow_watched().clone();
         m.current_leader == Some(m.id)
     }
 
@@ -181,8 +179,12 @@ impl Lessor {
             return true;
         }
         let alone = {
-            let m = s.raft.metrics().borrow().clone();
-            let alone = m.membership_config.membership().nodes().all(|(id, _)| *id == m.id);
+            let m = s.raft.metrics().borrow_watched().clone();
+            let alone = m
+                .membership_config
+                .membership()
+                .nodes()
+                .all(|(id, _)| *id == m.id);
             alone
         };
         if alone {
@@ -190,7 +192,9 @@ impl Lessor {
         }
         {
             let mut last = s.last_probe.lock().unwrap();
-            if last.is_some_and(|t| t.elapsed() < PROBE_EVERY) || s.probing.swap(true, Ordering::AcqRel) {
+            if last.is_some_and(|t| t.elapsed() < PROBE_EVERY)
+                || s.probing.swap(true, Ordering::AcqRel)
+            {
                 return false;
             }
             *last = Some(Instant::now());
@@ -219,7 +223,7 @@ impl Lessor {
     async fn promote(&self) -> MvccResult<bool> {
         let s = &self.inner;
         let (leader, term) = {
-            let m = s.raft.metrics().borrow().clone();
+            let m = s.raft.metrics().borrow_watched().clone();
             (m.current_leader == Some(m.id), m.current_term)
         };
         if !leader {
@@ -232,7 +236,10 @@ impl Lessor {
         let now = Instant::now();
         let mut ram = s.ram.lock().unwrap();
         if ram.term != term {
-            ram.deadlines = records.iter().map(|r| (r.id, deadline(now, r.ttl_secs))).collect();
+            ram.deadlines = records
+                .iter()
+                .map(|r| (r.id, deadline(now, r.ttl_secs)))
+                .collect();
             ram.term = term;
             s.stats.promotions.fetch_add(1, Ordering::Relaxed);
             tracing::info!(
@@ -251,9 +258,16 @@ impl Lessor {
     /// the current term; a lease with no RAM deadline yet (granted since)
     /// gets its TTL from that apply, or from now.
     fn effective_deadline(&self, id: LeaseId, ttl_secs: i64, now: Instant) -> Instant {
-        let applied = self.inner.mvcc.lease_applied_at(id).map(|at| deadline(at, ttl_secs));
+        let applied = self
+            .inner
+            .mvcc
+            .lease_applied_at(id)
+            .map(|at| deadline(at, ttl_secs));
         let mut ram = self.inner.ram.lock().unwrap();
-        let held = *ram.deadlines.entry(id).or_insert(applied.unwrap_or_else(|| deadline(now, ttl_secs)));
+        let held = *ram
+            .deadlines
+            .entry(id)
+            .or_insert(applied.unwrap_or_else(|| deadline(now, ttl_secs)));
         applied.map_or(held, |a| held.max(a))
     }
 
@@ -269,7 +283,10 @@ impl Lessor {
         }
         // etcd confirms leadership before renewing (`ensureLeadership`):
         // a deposed leader must not tell a client its lease is safe.
-        if crate::read_index::read_barrier(&s.raft, s.read_index.as_ref()).await.is_err() {
+        if crate::read_index::read_barrier(&s.raft, s.read_index.as_ref())
+            .await
+            .is_err()
+        {
             return Renewal::Propose;
         }
         match self.promote().await {
@@ -286,7 +303,11 @@ impl Lessor {
         if self.effective_deadline(id, t.granted_ttl_secs, now) <= now {
             return Renewal::NotFound;
         }
-        s.ram.lock().unwrap().deadlines.insert(id, deadline(now, t.granted_ttl_secs));
+        s.ram
+            .lock()
+            .unwrap()
+            .deadlines
+            .insert(id, deadline(now, t.granted_ttl_secs));
         s.stats.renewed_in_ram.fetch_add(1, Ordering::Relaxed);
         Renewal::Renewed(LeaseTtlResult {
             id,
@@ -299,13 +320,18 @@ impl Lessor {
     /// TimeToLive with the effective deadline on the leader; elsewhere
     /// (only asked when the leader is older than 1.23) the persisted one,
     /// against this member's wall clock.
-    pub async fn time_to_live(&self, id: LeaseId, keys: bool) -> MvccResult<Option<LeaseTtlResult>> {
+    pub async fn time_to_live(
+        &self,
+        id: LeaseId,
+        keys: bool,
+    ) -> MvccResult<Option<LeaseTtlResult>> {
         let leading = self.promote().await?;
         let mut found = self.inner.mvcc.lease_ttl(id, keys, now_unix()).await?;
         if leading {
             if let Some(t) = &mut found {
                 let now = Instant::now();
-                t.remaining_ttl_secs = remaining_secs(self.effective_deadline(id, t.granted_ttl_secs, now), now);
+                t.remaining_ttl_secs =
+                    remaining_secs(self.effective_deadline(id, t.granted_ttl_secs, now), now);
             }
         }
         Ok(found)
@@ -323,7 +349,8 @@ impl Lessor {
         {
             let mut ram = self.inner.ram.lock().unwrap();
             if ram.deadlines.len() > records.len() {
-                let live: std::collections::HashSet<LeaseId> = records.iter().map(|r| r.id).collect();
+                let live: std::collections::HashSet<LeaseId> =
+                    records.iter().map(|r| r.id).collect();
                 ram.deadlines.retain(|id, _| live.contains(id));
             }
         }
@@ -352,3 +379,5 @@ mod tests {
         assert!(remaining_secs(deadline(now, i64::MAX), now) >= MAX_LEASE_TTL_SECS - 1);
     }
 }
+
+use openraft::async_runtime::WatchReceiver as _;

@@ -11,7 +11,7 @@ use koris::server::{
     maintenance::MaintenanceService,
     watch::WatchService,
 };
-use koris_domain::{api::*, admin::*, elections::*, locks::*};
+use koris_domain::{admin::*, api::*, elections::*, locks::*};
 use koris_domain::{Interceptor, Request, Response, Status, Streaming};
 use std::collections::HashMap;
 use std::sync::{

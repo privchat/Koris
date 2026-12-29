@@ -30,9 +30,9 @@ use std::sync::Arc;
 
 use koris_domain::api as pb;
 use koris_domain::api::maintenance_server::Maintenance;
+use koris_domain::{Request, Response, Status};
 use sha2::{Digest, Sha256};
 use tokio_stream::wrappers::ReceiverStream;
-use koris_domain::{Request, Response, Status};
 
 use crate::server::state::{response_header, ServerState};
 
@@ -42,7 +42,6 @@ use crate::server::state::{response_header, ServerState};
 /// see a compatible value. The build-time fastetcd version goes into
 /// `dbSizeInUse` reporting and metrics, not the wire response.
 const ETCD_COMPAT_VERSION: &str = "3.6.0";
-
 
 #[derive(Clone)]
 pub struct MaintenanceService {
@@ -71,10 +70,10 @@ impl Maintenance for MaintenanceService {
         }
         let req = request.into_inner();
         let targets_this_member = req.member_id == 0 || req.member_id == self.state.member_id;
-        let targets_nospace = req.alarm == pb::AlarmType::None as i32
-            || req.alarm == pb::AlarmType::Nospace as i32;
-        let targets_corrupt = req.alarm == pb::AlarmType::None as i32
-            || req.alarm == pb::AlarmType::Corrupt as i32;
+        let targets_nospace =
+            req.alarm == pb::AlarmType::None as i32 || req.alarm == pb::AlarmType::Nospace as i32;
+        let targets_corrupt =
+            req.alarm == pb::AlarmType::None as i32 || req.alarm == pb::AlarmType::Corrupt as i32;
 
         // Re-sample before answering so `etcdctl alarm list` reflects
         // the store as it is now, not as it was up to one monitor tick
@@ -141,7 +140,7 @@ impl Maintenance for MaintenanceService {
         _request: Request<pb::StatusRequest>,
     ) -> Result<Response<pb::StatusResponse>, Status> {
         let revision = self.state.sm.mvcc().current_revision().await;
-        let metrics = self.state.raft.metrics().borrow().clone();
+        let metrics = self.state.raft.metrics().borrow_watched().clone();
 
         let db_size = self
             .state
@@ -163,7 +162,10 @@ impl Maintenance for MaintenanceService {
         let stats = space.refresh(&self.state).await;
         let db_size_in_use = if space.is_enabled() {
             space
-                .in_use_bytes(self.state.sm.mvcc().engine(), crate::server::space::IN_USE_MAX_AGE)
+                .in_use_bytes(
+                    self.state.sm.mvcc().engine(),
+                    crate::server::space::IN_USE_MAX_AGE,
+                )
                 .await
         } else {
             db_size
@@ -294,9 +296,10 @@ impl Maintenance for MaintenanceService {
         // write-behind layer, so it holds every applied write. It is
         // encoded straight into the stream: no temp file on a volume
         // that may be bounded (#14), no second copy in memory.
-        let dump = crate::server::backup::Dump::read(self.state.sm.mvcc().engine(), self.state.member_id)
-            .await
-            .map_err(|e| Status::internal(format!("snapshot read: {e}")))?;
+        let dump =
+            crate::server::backup::Dump::read(self.state.sm.mvcc().engine(), self.state.member_id)
+                .await
+                .map_err(|e| Status::internal(format!("snapshot read: {e}")))?;
         let total = dump
             .encoded_len()
             .map_err(|e| Status::internal(format!("snapshot size: {e}")))?;
@@ -304,7 +307,13 @@ impl Maintenance for MaintenanceService {
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<pb::SnapshotResponse, Status>>(4);
         tokio::task::spawn_blocking(move || {
-            let w = SnapshotChunks { tx: tx.clone(), header, total, sent: 0, buf: Vec::new() };
+            let w = SnapshotChunks {
+                tx: tx.clone(),
+                header,
+                total,
+                sent: 0,
+                buf: Vec::new(),
+            };
             let result = dump.write_to(w).and_then(|mut w| w.send_buf());
             // A closed stream (the client went away) is not an error to
             // report; anything else is, in place of the missing bytes.
@@ -339,7 +348,9 @@ impl Maintenance for MaintenanceService {
         .map_err(move_leader_status)?;
         let revision = self.state.sm.mvcc().current_revision().await;
         let header = response_header(&self.state, revision).await;
-        Ok(Response::new(pb::MoveLeaderResponse { header: Some(header) }))
+        Ok(Response::new(pb::MoveLeaderResponse {
+            header: Some(header),
+        }))
     }
 
     async fn downgrade(
@@ -351,7 +362,10 @@ impl Maintenance for MaintenanceService {
         let version = crate::server::downgrade::serve(&self.state, request.get_ref()).await?;
         let revision = self.state.sm.mvcc().current_revision().await;
         let header = response_header(&self.state, revision).await;
-        Ok(Response::new(pb::DowngradeResponse { header: Some(header), version }))
+        Ok(Response::new(pb::DowngradeResponse {
+            header: Some(header),
+            version,
+        }))
     }
 }
 
@@ -457,3 +471,5 @@ fn move_leader_status(e: koris_raft::leader_transfer::TransferError) -> Status {
         E::Fatal(why) => Status::unavailable(format!("raft: {why}")),
     }
 }
+
+use openraft::async_runtime::WatchReceiver as _;

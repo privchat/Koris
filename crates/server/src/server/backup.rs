@@ -99,7 +99,7 @@ pub struct MembershipRoles {
 
 impl MembershipRoles {
     pub fn of(m: &openraft::Membership<NodeId, openraft::BasicNode>) -> Self {
-        let mut learners: Vec<NodeId> = m.learner_ids().collect();
+        let mut learners: Vec<NodeId> = m.non_write_voter_ids().collect();
         learners.sort_unstable();
         MembershipRoles {
             voter_sets: m
@@ -112,10 +112,11 @@ impl MembershipRoles {
     }
 }
 
-type StoredMembership = openraft::StoredMembership<NodeId, openraft::BasicNode>;
+type StoredMembership = openraft::alias::StoredMembershipOf<koris_raft::types::TypeConfig>;
 
-fn decode_membership(bytes: &[u8]) -> Option<StoredMembership> {
-    bincode::deserialize::<StoredMembership>(bytes).ok()
+fn decode_membership(bytes: &[u8]) -> anyhow::Result<StoredMembership> {
+    // Corrupt membership is never evidence of a standalone backup.
+    Ok(bincode::deserialize::<StoredMembership>(bytes)?)
 }
 
 /// The roles in the membership `engine` holds now: what a backup taken
@@ -126,7 +127,8 @@ pub async fn current_roles(engine: &Arc<dyn KvStore>) -> anyhow::Result<Option<M
         .await?
         .get("mvcc_meta", META_KEY_RAFT_MEMBERSHIP)
         .await?
-        .and_then(|v| decode_membership(&v))
+        .map(|v| decode_membership(&v))
+        .transpose()?
         .map(|m| MembershipRoles::of(m.membership())))
 }
 
@@ -192,14 +194,20 @@ impl Dump {
             let mut tables = Vec::new();
             for name in snap.table_names().await? {
                 let rows = snap
-                    .range(&name, std::ops::Bound::Unbounded, std::ops::Bound::Unbounded, 0)
+                    .range(
+                        &name,
+                        std::ops::Bound::Unbounded,
+                        std::ops::Bound::Unbounded,
+                        0,
+                    )
                     .await?;
                 tables.push(TableDump { name, rows });
             }
             tables
         };
-        let membership =
-            find(&tables, "mvcc_meta", META_KEY_RAFT_MEMBERSHIP).and_then(decode_membership);
+        let membership = find(&tables, "mvcc_meta", META_KEY_RAFT_MEMBERSHIP)
+            .map(decode_membership)
+            .transpose()?;
         let header = BackupHeader {
             fastetcd_version: env!("CARGO_PKG_VERSION").to_string(),
             created_unix_ms: unix_ms(),
@@ -215,7 +223,9 @@ impl Dump {
                 .as_ref()
                 .map(|m| m.membership().nodes().map(|(id, _)| *id).collect())
                 .unwrap_or_default(),
-            roles: membership.as_ref().map(|m| MembershipRoles::of(m.membership())),
+            roles: membership
+                .as_ref()
+                .map(|m| MembershipRoles::of(m.membership())),
         };
         Ok(Dump { header, tables })
     }
@@ -235,7 +245,10 @@ impl Dump {
     /// reads, from a file in `--backup-dir` or from `Maintenance.Snapshot`
     /// (fastetcd#61).
     pub fn write_to<W: Write>(&self, w: W) -> io::Result<W> {
-        let mut w = HashingWriter { inner: w, hash: Sha256::new() };
+        let mut w = HashingWriter {
+            inner: w,
+            hash: Sha256::new(),
+        };
         w.write_all(MAGIC)?;
         w.write_all(&FORMAT.to_le_bytes())?;
         bincode::serialize_into(&mut w, &self.header).map_err(bincode_io)?;
@@ -347,7 +360,9 @@ pub fn list(dir: &Path) -> Vec<PathBuf> {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_str()?.to_string();
-            let stem = name.strip_prefix(PREFIX)?.strip_suffix(&format!(".{EXT}"))?;
+            let stem = name
+                .strip_prefix(PREFIX)?
+                .strip_suffix(&format!(".{EXT}"))?;
             let ms = stem.split('-').next()?.parse::<u64>().ok()?;
             Some((ms, e.path()))
         })
@@ -562,7 +577,10 @@ impl Scheduler {
     pub fn resume(dir: &Path) -> Scheduler {
         let newest = list(dir).into_iter().find_map(|p| verify(&p).ok());
         Scheduler {
-            last: newest.as_ref().map(|h| Last { revision: h.revision, roles: h.roles.clone() }),
+            last: newest.as_ref().map(|h| Last {
+                revision: h.revision,
+                roles: h.roles.clone(),
+            }),
             last_at: newest.as_ref().and_then(|h| {
                 let age = unix_ms().saturating_sub(h.created_unix_ms);
                 Instant::now().checked_sub(Duration::from_millis(age))
@@ -585,7 +603,10 @@ impl Scheduler {
         }
         let info = take(engine, &cfg.dir, cfg.node_id, cfg.retain).await?;
         // What the backup holds, read from the same snapshot as its data.
-        self.last = Some(Last { revision: info.header.revision, roles: info.header.roles.clone() });
+        self.last = Some(Last {
+            revision: info.header.revision,
+            roles: info.header.roles.clone(),
+        });
         self.last_at = Some(Instant::now());
         Ok(Some(info))
     }
@@ -595,7 +616,10 @@ impl Scheduler {
 pub fn spawn(cfg: BackupConfig, engine: Arc<dyn KvStore>, mvcc: MvccStore) {
     tokio::spawn(async move {
         let mut scheduler = Scheduler::resume(&cfg.dir);
-        let tick = cfg.interval.min(Duration::from_secs(10)).max(Duration::from_secs(1));
+        let tick = cfg
+            .interval
+            .min(Duration::from_secs(10))
+            .max(Duration::from_secs(1));
         loop {
             tokio::time::sleep(tick).await;
             let started = Instant::now();
@@ -651,7 +675,10 @@ mod tests {
                 members: vec![1, 2],
                 roles,
             },
-            tables: vec![TableDump { name: "t".into(), rows: vec![(b"k".to_vec(), b"v".to_vec())] }],
+            tables: vec![TableDump {
+                name: "t".into(),
+                rows: vec![(b"k".to_vec(), b"v".to_vec())],
+            }],
         }
     }
 
@@ -661,7 +688,10 @@ mod tests {
     #[test]
     fn the_roles_trailer_round_trips_and_older_readers_ignore_it() {
         let dir = tempfile::tempdir().unwrap();
-        let roles = MembershipRoles { voter_sets: vec![vec![1], vec![1, 2]], learners: vec![] };
+        let roles = MembershipRoles {
+            voter_sets: vec![vec![1], vec![1, 2]],
+            learners: vec![],
+        };
         for (name, roles) in [("with", Some(roles)), ("without", None)] {
             let d = dump(roles.clone());
             let path = dir.path().join(name);
@@ -684,26 +714,59 @@ mod tests {
     #[test]
     fn a_backup_is_due_on_time_revisions_or_membership() {
         let c = cfg();
-        let a = MembershipRoles { voter_sets: vec![vec![1]], learners: vec![2] };
-        let promoted = MembershipRoles { voter_sets: vec![vec![1, 2]], learners: vec![] };
-        let joint = MembershipRoles { voter_sets: vec![vec![1], vec![1, 2]], learners: vec![] };
-        let last = Last { revision: 10, roles: Some(a.clone()) };
+        let a = MembershipRoles {
+            voter_sets: vec![vec![1]],
+            learners: vec![2],
+        };
+        let promoted = MembershipRoles {
+            voter_sets: vec![vec![1, 2]],
+            learners: vec![],
+        };
+        let joint = MembershipRoles {
+            voter_sets: vec![vec![1], vec![1, 2]],
+            learners: vec![],
+        };
+        let last = Last {
+            revision: 10,
+            roles: Some(a.clone()),
+        };
         let last = Some(&last);
         let fresh = Some(Duration::from_secs(5));
         let old = Some(Duration::from_secs(901));
 
         assert!(due(&c, None, None, 0, Some(&a)), "no backup yet");
-        assert!(!due(&c, last, old, 10, Some(&a)), "nothing changed, however long");
-        assert!(!due(&c, last, fresh, 11, Some(&a)), "a change, but not yet due");
+        assert!(
+            !due(&c, last, old, 10, Some(&a)),
+            "nothing changed, however long"
+        );
+        assert!(
+            !due(&c, last, fresh, 11, Some(&a)),
+            "a change, but not yet due"
+        );
         assert!(due(&c, last, old, 11, Some(&a)), "interval elapsed");
         assert!(due(&c, last, fresh, 110, Some(&a)), "revision trigger");
         // fastetcd#225: same ids, same revision, different roles.
-        assert!(due(&c, last, fresh, 10, Some(&promoted)), "a learner promoted");
-        assert!(due(&c, last, fresh, 10, Some(&joint)), "a joint configuration");
-        let unknown = Last { revision: 10, roles: None };
-        assert!(due(&c, Some(&unknown), fresh, 10, Some(&a)), "roles unknown");
+        assert!(
+            due(&c, last, fresh, 10, Some(&promoted)),
+            "a learner promoted"
+        );
+        assert!(
+            due(&c, last, fresh, 10, Some(&joint)),
+            "a joint configuration"
+        );
+        let unknown = Last {
+            revision: 10,
+            roles: None,
+        };
+        assert!(
+            due(&c, Some(&unknown), fresh, 10, Some(&a)),
+            "roles unknown"
+        );
 
-        let no_rev_trigger = BackupConfig { every_revisions: 0, ..cfg() };
+        let no_rev_trigger = BackupConfig {
+            every_revisions: 0,
+            ..cfg()
+        };
         assert!(!due(&no_rev_trigger, last, fresh, 1_000_000, Some(&a)));
     }
 }

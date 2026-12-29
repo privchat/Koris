@@ -170,14 +170,25 @@ RT-06、08 已在 macOS ARM64 验证回环 TLS、错误 CA 拒绝、鉴权写入
 ### REL 本地发布演练
 - [x] REL-01 更新撤回的 pin-project-lite、validit、serde 系列锁定版本。
 - [x] REL-02 msgtrans 2.1.0 本地候选，Rust 与 FFI 全量测试、独立打包。
-- [x] REL-03 分发独立的 koris-openraft 候选，保留 0.9.24 修复与库名，移除根 patch，独立运行 192 项测试。
-- [x] REL-04 联合打包 protocol、client、domain、storage、raft、migrate、koris、msgtrans、koris-openraft。
+- [x] REL-03 切换官方 OpenRaft 0.10.2，删除内置源码和自有发行包。
+- [x] REL-04 联合打包 protocol、client、domain、storage、raft、migrate、koris、msgtrans。
 - [x] REL-05 Kotlin 本地 Maven 签名和独立消费。详见 SDK SPEC。
 - [ ] 正式上传、真实多主机和独占物理机 NVMe 仍待验。
 - [x] REL-06 已推送 DR 基线六个工作流成功，本地候选全量回归与 Release 灾备通过。详见 SPEC 的 REL-06 验收记录。后续候选推送后需独立复验 CI。
 
 ### 0.1.0 与上游
 - [x] 统一七个自有 Rust 包与 Kotlin SDK 的默认版本，分开产品标识和 Raft 日志能力。
-- [ ] OpenRaft 0.10 隔离迁移验证，覆盖单选民刷盘、慢盘追赶、指定 Leader 移交及故障回退。只对可复现的上游差异提 PR。
+- [x] OpenRaft 0.10.2 隔离迁移验证，覆盖单选民刷盘、慢盘追赶、指定 Leader 移交及故障回退。只对可复现的上游差异提 PR。
 - [ ] 0.1.0 候选尚未上传。真实多主机和独占物理机 NVMe 保留待验。
 - [x] REL 基线 7 个工作流成功。本地 0.1.0 回归、联合打包、签名及恢复通过，详见 SPEC 版本统一验收记录。
+
+### REL-07 官方 OpenRaft 迁移
+
+- [x] 0.1.0 两仓推送、SDK 固定服务端提交及四个工作流验收。链接见 SPEC。
+- [x] 删除自有共识包和根路径依赖，锁定官方 0.10.2，更新 CI 和本地联合打包。
+- [x] KRP v2 握手、WAL 持久化门槛、成员备份、线性化读、首次多数派确认、Leader 移交、慢盘及快照重传验收。
+- [x] 旧版写入新版恢复、同版单节点和三成员演练、跨 SDK 及故障恢复。
+- [ ] 迁移提交后在新提交复验 CI。发布到 crates.io 和 Maven Central 另行授权。
+- [ ] 真实多主机故障演练、独占物理机 NVMe 尾延迟继续待验。
+- [x] 本地 Linux ARM64 Release 长稳 history 6 组、cache 9 组、每组 8 轮；两轮构建差异、堆和 RSS 见 SPEC。
+- [x] 迁移后工作区 603 通过、0 失败、2 默认忽略，Release 磁盘测试单跑通过，Raft 111 项通过。

@@ -19,11 +19,11 @@ use tempfile::TempDir;
 use tokio::sync::RwLock;
 use tokio::time::sleep;
 
+use domain::KvClient;
 use koris::server::kv::KvService;
 use koris::server::tls::TlsFiles;
 use koris::server::ServerState;
 use koris_domain::api as pb;
-use domain::KvClient;
 use koris_raft::kv_log_store::KvLogStore;
 use koris_raft::network::{PeerNetworkFactory, RaftPeerService};
 use koris_raft::types::{NodeId, TypeConfig};
@@ -86,7 +86,7 @@ struct Node {
     _dir: TempDir,
     members: koris_raft::PeerEndpoints,
     client_endpoint: String,
-    raft: Raft<TypeConfig>,
+    raft: koris_raft::KorisRaft,
 }
 
 async fn start_node(
@@ -124,7 +124,7 @@ async fn start_node(
     dial_tls.members = Some(peers.clone());
     assert!(dial_tls.tls.is_some());
     let factory = PeerNetworkFactory::with_config(peers.clone(), dial_tls.clone());
-    let raft = Raft::<TypeConfig>::new(id, config, factory, log, sm.clone())
+    let raft = Raft::<TypeConfig, _>::new(id, config, factory, log, sm.clone())
         .await
         .unwrap();
     let forwarder = koris_raft::WriteForwarder::with_config(peers.clone(), dial_tls.clone());
@@ -137,10 +137,9 @@ async fn start_node(
     tokio::spawn(koris_raft::serve_peer(addr, dial_tls, peer_service));
 
     // The client port stays plaintext: only the peer port is under test.
-    let mut services=axum::http::Extensions::new();
+    let mut services = axum::http::Extensions::new();
     services.insert(kv);
-    let client_endpoint=crate::domain::register(services);
-
+    let client_endpoint = crate::domain::register(services);
 
     Node {
         _dir: dir,
@@ -196,7 +195,20 @@ async fn wait_for_leader(nodes: &[Node]) -> NodeId {
         );
         let leaders: Vec<_> = nodes
             .iter()
-            .map(|n| n.raft.metrics().borrow().current_leader)
+            .map(|n| {
+                let metrics = n.raft.metrics().borrow_watched().clone();
+                // A heartbeat can reveal the leader before initial membership
+                // reaches this follower. OpenRaft can forward only to a member.
+                metrics.current_leader.filter(|id| {
+                    metrics.last_applied.is_some()
+                        && metrics
+                            .membership_config
+                            .membership()
+                            .nodes()
+                            .any(|(member, _)| member == id)
+                        && (*id != metrics.id || metrics.last_quorum_acked.is_some())
+                })
+            })
             .collect();
         if let Some(Some(l)) = leaders.first() {
             if leaders.iter().all(|x| *x == Some(*l)) {
@@ -223,7 +235,7 @@ async fn members_form_a_cluster_and_replicate_over_peer_mtls() {
     let follower = c
         .nodes
         .iter()
-        .find(|n| n.raft.metrics().borrow().id != leader)
+        .find(|n| n.raft.metrics().borrow_watched().id != leader)
         .unwrap();
     let mut kv = KvClient::connect(follower.client_endpoint.clone())
         .await
@@ -372,7 +384,8 @@ async fn reject_vote_from_a_different_member_on_an_authenticated_session() {
         koris_raft::peer::PeerClient::dial(&cluster.peer_urls[&1], 1, &cfg, Default::default())
             .await
             .unwrap();
-    let req = openraft::raft::VoteRequest::<NodeId> {
+    let req = openraft::raft::VoteRequest::<TypeConfig> {
+        leadership_transfer_from: None,
         vote: openraft::Vote::new(9, 3),
         last_log_id: None,
     };
@@ -385,4 +398,7 @@ async fn reject_vote_from_a_different_member_on_an_authenticated_session() {
 }
 
 mod domain;
-#[allow(unused_imports)] use domain::ReadMessage;
+#[allow(unused_imports)]
+use domain::ReadMessage;
+
+use openraft::async_runtime::WatchReceiver as _;

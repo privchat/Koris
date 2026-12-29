@@ -17,12 +17,13 @@ use std::sync::Arc;
 
 use openraft::storage::RaftStateMachine;
 use openraft::{
-    BasicNode, Entry, EntryPayload, LeaderId, LogId, Membership, RaftLogReader, StoredMembership,
+    impls::leader_id_adv::LeaderId, BasicNode, Entry, EntryPayload, LogId, Membership,
+    RaftLogReader, StoredMembership,
 };
 use tempfile::tempdir;
 
 use koris_raft::kv_log_store::KvLogStore;
-use koris_raft::types::{NodeId, TypeConfig};
+use koris_raft::types::NodeId;
 use koris_raft::FastetcdStateMachine;
 use koris_storage::mvcc::{Mutation, MvccStore};
 use koris_storage::redb_engine::RedbEngine;
@@ -31,11 +32,15 @@ use koris_storage::{KvStore, WriteBatch, WriteOptions};
 async fn open_sm(path: &std::path::Path) -> (FastetcdStateMachine, MvccStore) {
     let engine: Arc<dyn KvStore> = Arc::new(RedbEngine::open(path).unwrap());
     let mvcc = MvccStore::open(engine).await.unwrap();
-    let sm = FastetcdStateMachine::open(mvcc.clone(), path.parent().unwrap().join("snapshots")).await.unwrap();
+    let sm = FastetcdStateMachine::open(mvcc.clone(), path.parent().unwrap().join("snapshots"))
+        .await
+        .unwrap();
     (sm, mvcc)
 }
 
-fn config_membership(ids: &[NodeId]) -> StoredMembership<NodeId, BasicNode> {
+fn config_membership(
+    ids: &[NodeId],
+) -> openraft::alias::StoredMembershipOf<koris_raft::types::TypeConfig> {
     let voters: BTreeSet<NodeId> = ids.iter().copied().collect();
     let nodes: BTreeMap<NodeId, BasicNode> = ids
         .iter()
@@ -43,10 +48,13 @@ fn config_membership(ids: &[NodeId]) -> StoredMembership<NodeId, BasicNode> {
         .collect();
     StoredMembership::new(
         Some(LogId {
-            leader_id: LeaderId::new(1, 1),
+            leader_id: LeaderId {
+                term: 1,
+                node_id: 1,
+            },
             index: 5,
         }),
-        Membership::new(vec![voters], nodes),
+        Membership::new(vec![voters], nodes).unwrap(),
     )
 }
 
@@ -153,16 +161,22 @@ async fn recovers_actual_membership_from_the_retained_log() {
         .iter()
         .map(|id| (*id, BasicNode::new(format!("http://10.0.0.{id}:2380"))))
         .collect();
-    let membership_entry: Entry<TypeConfig> = Entry {
+    let membership_entry: openraft::alias::EntryOf<koris_raft::types::TypeConfig> = Entry {
         log_id: LogId {
-            leader_id: LeaderId::new(2, 2),
+            leader_id: LeaderId {
+                term: 2,
+                node_id: 2,
+            },
             index: 40,
         },
-        payload: EntryPayload::Membership(Membership::new(vec![voters.clone()], nodes)),
+        payload: EntryPayload::Membership(Membership::new(vec![voters.clone()], nodes).unwrap()),
     };
-    let tail_entry: Entry<TypeConfig> = Entry {
+    let tail_entry: openraft::alias::EntryOf<koris_raft::types::TypeConfig> = Entry {
         log_id: LogId {
-            leader_id: LeaderId::new(2, 2),
+            leader_id: LeaderId {
+                term: 2,
+                node_id: 2,
+            },
             index: 41,
         },
         payload: EntryPayload::Blank,
@@ -179,7 +193,8 @@ async fn recovers_actual_membership_from_the_retained_log() {
 
     // The same scan startup performs over the retained log.
     let mut log = KvLogStore::new(engine);
-    let mut latest: Option<StoredMembership<NodeId, BasicNode>> = None;
+    let mut latest: Option<openraft::alias::StoredMembershipOf<koris_raft::types::TypeConfig>> =
+        None;
     for entry in log.try_get_log_entries(0..42).await.unwrap() {
         if let EntryPayload::Membership(m) = entry.payload {
             latest = Some(StoredMembership::new(Some(entry.log_id), m));

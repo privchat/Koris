@@ -8,12 +8,12 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use openraft::storage::RaftLogStorage;
-use openraft::{BasicNode, EntryPayload, LogId, Membership, StoredMembership};
+use openraft::{BasicNode, EntryPayload, Membership, StoredMembership};
 
-use koris_raft::wal_log_store::{wal_dir, WalLogOptions, WalLogStore};
-use koris_raft::TypeConfig;
 use koris_raft::types::NodeId;
+use koris_raft::wal_log_store::{wal_dir, WalLogOptions, WalLogStore};
 use koris_raft::FastetcdStateMachine;
+use koris_raft::TypeConfig;
 use koris_storage::fs_space::FsSpace;
 use koris_storage::mvcc::store::FORMAT_VERSION;
 use koris_storage::mvcc::MvccStore;
@@ -37,7 +37,7 @@ fn unix_secs() -> u64 {
 /// What `recover_data_dir` did, for logging / fsck reporting.
 #[derive(Debug, Default)]
 pub struct RecoveryReport {
-    pub adopted_applied: Option<LogId<NodeId>>,
+    pub adopted_applied: Option<koris_raft::KorisLogId>,
     pub membership_source: Option<&'static str>,
     pub membership_voters: Vec<NodeId>,
     pub stamped_format: bool,
@@ -45,9 +45,7 @@ pub struct RecoveryReport {
 
 impl RecoveryReport {
     pub fn did_something(&self) -> bool {
-        self.adopted_applied.is_some()
-            || self.membership_source.is_some()
-            || self.stamped_format
+        self.adopted_applied.is_some() || self.membership_source.is_some() || self.stamped_format
     }
 }
 
@@ -68,7 +66,10 @@ pub async fn recover_data_dir<LS: RaftLogStorage<TypeConfig>>(
     let log_state = log.get_log_state().await?;
     let has_data = sm.mvcc().current_revision().await > 0;
 
-    if let Some(adopted) = sm.recover_applied_floor(log_state.last_purged_log_id).await? {
+    if let Some(adopted) = sm
+        .recover_applied_floor(log_state.last_purged_log_id)
+        .await?
+    {
         report.adopted_applied = Some(adopted);
         tracing::warn!(
             last_applied = ?adopted,
@@ -88,32 +89,40 @@ pub async fn recover_data_dir<LS: RaftLogStorage<TypeConfig>>(
     // startup hang. Membership entries are near cluster events, so the
     // newest one is in the recent tail; older ones (bootstrap) live in the
     // purged prefix and are covered by the --initial-cluster fallback.
-    let need_membership_recovery =
-        !force_new_cluster && has_data && sm.membership_is_empty().await;
-    let membership_from_log: Option<StoredMembership<NodeId, BasicNode>> =
-        if need_membership_recovery {
-            const WINDOW: u64 = 20_000;
-            let hi = log_state.last_log_id.map(|l| l.index + 1).unwrap_or(0);
-            let lo_floor = log_state.last_purged_log_id.map(|l| l.index + 1).unwrap_or(0);
-            let lo = lo_floor.max(hi.saturating_sub(WINDOW));
-            let mut latest = None;
-            if hi > lo {
-                for entry in log.try_get_log_entries(lo..hi).await? {
-                    if let EntryPayload::Membership(m) = entry.payload {
-                        latest = Some(StoredMembership::new(Some(entry.log_id), m));
-                    }
+    let need_membership_recovery = !force_new_cluster && has_data && sm.membership_is_empty().await;
+    let membership_from_log: Option<
+        openraft::alias::StoredMembershipOf<koris_raft::types::TypeConfig>,
+    > = if need_membership_recovery {
+        const WINDOW: u64 = 20_000;
+        let hi = log_state.last_log_id.map(|l| l.index + 1).unwrap_or(0);
+        let lo_floor = log_state
+            .last_purged_log_id
+            .map(|l| l.index + 1)
+            .unwrap_or(0);
+        let lo = lo_floor.max(hi.saturating_sub(WINDOW));
+        let mut latest = None;
+        if hi > lo {
+            for entry in log
+                .get_log_reader()
+                .await
+                .try_get_log_entries(lo..hi)
+                .await?
+            {
+                if let EntryPayload::Membership(m) = entry.payload {
+                    latest = Some(StoredMembership::new(Some(entry.log_id), m));
                 }
             }
-            latest
-        } else {
-            None
-        };
+        }
+        latest
+    } else {
+        None
+    };
 
     if force_new_cluster {
         let node = all_members.get(&node_id).cloned().unwrap_or_default();
         let members: std::collections::BTreeSet<NodeId> = std::iter::once(node_id).collect();
         let nodes: BTreeMap<NodeId, BasicNode> = std::iter::once((node_id, node)).collect();
-        let stored = StoredMembership::new(recovery_log_id, Membership::new(vec![members], nodes));
+        let stored = StoredMembership::new(recovery_log_id, Membership::new(vec![members], nodes)?);
         report.membership_voters = stored.membership().voter_ids().collect();
         report.membership_source = Some("--force-new-cluster (single node)");
         sm.recover_membership(stored).await?;
@@ -131,7 +140,7 @@ pub async fn recover_data_dir<LS: RaftLogStorage<TypeConfig>>(
                 (
                     StoredMembership::new(
                         recovery_log_id,
-                        Membership::new(vec![members], all_members.clone()),
+                        Membership::new(vec![members], all_members.clone())?,
                     ),
                     "--initial-cluster (log purged clean of membership; best effort)",
                 )
@@ -196,7 +205,10 @@ pub async fn backup_before_version(
     let src = data_file(data_dir);
     let size = std::fs::metadata(&src)?.len().saturating_add(wal_bytes);
     if let Some(space) = koris_storage::fs_space::probe(backup_dir) {
-        let freed: u64 = prune_plan(backup_dir, keep).iter().map(|(_, bytes)| bytes).sum();
+        let freed: u64 = prune_plan(backup_dir, keep)
+            .iter()
+            .map(|(_, bytes)| bytes)
+            .sum();
         if !backup_fits(space, freed, size, high_water_percent) {
             tracing::warn!(
                 from_version = from,
@@ -239,7 +251,11 @@ pub async fn backup_before_version(
         let to = backup_wal(&dst);
         if let Err(e) = copy_dir(&wal, &to) {
             let _ = std::fs::remove_file(&dst);
-            return Err(anyhow::anyhow!("copying {} to {}: {e}", wal.display(), to.display()));
+            return Err(anyhow::anyhow!(
+                "copying {} to {}: {e}",
+                wal.display(),
+                to.display()
+            ));
         }
         Some(to)
     } else {
@@ -260,9 +276,17 @@ pub async fn backup_before_version(
 /// Whether a `file_bytes` copy fits on `space` once `freed_bytes` of old
 /// backups are rolled off: the filesystem's use afterwards at most
 /// `high_water_percent` of its size, and within what is available.
-pub fn backup_fits(space: FsSpace, freed_bytes: u64, file_bytes: u64, high_water_percent: u8) -> bool {
+pub fn backup_fits(
+    space: FsSpace,
+    freed_bytes: u64,
+    file_bytes: u64,
+    high_water_percent: u8,
+) -> bool {
     let available = space.available.saturating_add(freed_bytes);
-    let used_after = space.used().saturating_sub(freed_bytes).saturating_add(file_bytes);
+    let used_after = space
+        .used()
+        .saturating_sub(freed_bytes)
+        .saturating_add(file_bytes);
     let limit = (space.total as u128 * high_water_percent.min(100) as u128 / 100) as u64;
     file_bytes <= available && used_after <= limit
 }
@@ -278,7 +302,12 @@ fn dir_bytes(dir: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
-    entries.flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
+    entries
+        .flatten()
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum()
 }
 
 /// Copy the files directly in `from` to a new directory `to`: into
@@ -317,7 +346,10 @@ pub fn prune_plan(backup_dir: &Path, keep: usize) -> Vec<(PathBuf, u64)> {
     let mut backups = list_backups(backup_dir);
     let drop_count = backups.len().saturating_sub(keep);
     backups.truncate(drop_count);
-    backups.into_iter().map(|(_, path, bytes)| (path, bytes)).collect()
+    backups
+        .into_iter()
+        .map(|(_, path, bytes)| (path, bytes))
+        .collect()
 }
 
 /// Upgrade safety backups in `backup_dir`, oldest first. Only files this
@@ -366,7 +398,13 @@ pub fn prune_backups(backup_dir: &Path, keep: usize) {
 
 fn sanitize(v: &str) -> String {
     v.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -400,7 +438,10 @@ pub async fn cmd_backup(data_dir: &Path, node_id: NodeId, out: &Path) -> anyhow:
         }
     }
     // Never truncate a prior backup, a symlink target or the source itself.
-    let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     let bytes = std::io::copy(&mut std::fs::File::open(&src)?, &mut tmp)?;
     tmp.as_file().sync_all()?;
@@ -493,13 +534,17 @@ async fn check_restore_wal(dir: &Path, mvcc: MvccStore) -> anyhow::Result<()> {
         return Ok(());
     }
     let (bytes, _) = mvcc.read_raft_meta().await?;
-    let applied = bytes.as_deref().map(bincode::deserialize::<Option<LogId<NodeId>>>)
-        .transpose()?.flatten().map(|id| id.index);
+    let applied = bytes
+        .as_deref()
+        .map(bincode::deserialize::<Option<koris_raft::KorisLogId>>)
+        .transpose()?
+        .flatten()
+        .map(|id| id.index);
     let mut high = None;
     let torn = scan_records(&wal, |kind, index, payload| {
         let seen = match kind {
             KIND_ENTRY | KIND_PURGE => Some(index),
-            KIND_COMMITTED => bincode::deserialize::<Option<LogId<NodeId>>>(payload)
+            KIND_COMMITTED => bincode::deserialize::<Option<koris_raft::KorisLogId>>(payload)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
                 .map(|id| id.index),
             _ => None,
@@ -507,11 +552,18 @@ async fn check_restore_wal(dir: &Path, mvcc: MvccStore) -> anyhow::Result<()> {
         high = high.max(seen);
         Ok(())
     })?;
-    anyhow::ensure!(!torn, "torn WAL tail; preserve the store and recover separately");
-    anyhow::ensure!(high <= applied,
-        "WAL ahead of checkpoint (highest {high:?}, applied {applied:?}); recover before restoring");
-    anyhow::ensure!(high.is_some() || std::fs::read_dir(&wal)?.next().is_none(),
-        "cannot establish WAL position; use a fresh directory");
+    anyhow::ensure!(
+        !torn,
+        "torn WAL tail; preserve the store and recover separately"
+    );
+    anyhow::ensure!(
+        high <= applied,
+        "WAL ahead of checkpoint (highest {high:?}, applied {applied:?}); recover before restoring"
+    );
+    anyhow::ensure!(
+        high.is_some() || std::fs::read_dir(&wal)?.next().is_none(),
+        "cannot establish WAL position; use a fresh directory"
+    );
     Ok(())
 }
 
@@ -520,38 +572,55 @@ pub async fn cmd_restore(data_dir: &Path, backup: &Path, force: bool) -> anyhow:
     restore_inner(data_dir, backup, force, |_| Ok(())).await
 }
 
-async fn restore_inner(data_dir: &Path, backup: &Path, force: bool,
-    step: impl Fn(&str) -> anyhow::Result<()>) -> anyhow::Result<()> {
+async fn restore_inner(
+    data_dir: &Path,
+    backup: &Path,
+    force: bool,
+    step: impl Fn(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     if !backup.exists() {
         anyhow::bail!("backup file {} does not exist", backup.display());
     }
     // A backup file — periodic from `--backup-dir` (fastetcd#37), or a
     // live one from `Maintenance.Snapshot` (#61) — or a raw copy of the
     // data file from `koris backup`.
-    anyhow::ensure!(backup.is_file() && backup.metadata()?.len() > 0, "empty or invalid backup");
+    anyhow::ensure!(
+        backup.is_file() && backup.metadata()?.len() > 0,
+        "empty or invalid backup"
+    );
     let periodic = crate::server::backup::is_backup_file(backup);
     let dst = data_file(data_dir);
     std::fs::create_dir_all(data_dir)?;
     if dst.try_exists()? {
-        anyhow::ensure!(dst.canonicalize()? != backup.canonicalize()?, "backup is the target data file");
+        anyhow::ensure!(
+            dst.canonicalize()? != backup.canonicalize()?,
+            "backup is the target data file"
+        );
     }
-    anyhow::ensure!(!data_dir.join(RESTORE_PENDING).try_exists()?, "interrupted restore");
+    anyhow::ensure!(
+        !data_dir.join(RESTORE_PENDING).try_exists()?,
+        "interrupted restore"
+    );
     let staged = tempfile::tempdir_in(data_dir)?;
     let image = data_file(staged.path());
     let wal = backup_wal(backup);
     let sidecar = !periodic && wal.is_dir();
     let backup_rev = if periodic {
-        crate::server::backup::restore_to(backup, &image).await?.revision
+        crate::server::backup::restore_to(backup, &image)
+            .await?
+            .revision
     } else {
         // Opening redb can perform recovery. Never open the operator's only copy.
         let mut file = std::fs::File::create(&image)?;
         std::io::copy(&mut std::fs::File::open(backup)?, &mut file)?;
         file.sync_all()?;
         drop(file);
-        let rev = revision_of(&image).await.map_err(|e| anyhow::anyhow!(
+        let rev = revision_of(&image).await.map_err(|e| {
+            anyhow::anyhow!(
             "invalid Koris backup ({e}). Legacy Raft snapshots (fastetcd#61) cannot be restored. \
              Import upstream BoltDB snapshots with koris-migrate."
-        ))?;
+        )
+        })?;
         if sidecar {
             copy_dir(&wal, &wal_dir(staged.path()))?;
         }
@@ -564,10 +633,17 @@ async fn restore_inner(data_dir: &Path, backup: &Path, force: bool,
     }
     std::fs::File::open(&image)?.sync_all()?;
     step("staged")?;
-    let tag = format!("replaced-{}-{}", unix_secs(), staged.path().file_name().unwrap().to_string_lossy());
+    let tag = format!(
+        "replaced-{}-{}",
+        unix_secs(),
+        staged.path().file_name().unwrap().to_string_lossy()
+    );
     // An open failure may mean a live node. --force only authorizes revision rollback.
     let _guard = if dst.try_exists()? {
-        anyhow::ensure!(dst.is_file() && dst.metadata()?.len() > 0, "unreadable target; restore into a fresh directory");
+        anyhow::ensure!(
+            dst.is_file() && dst.metadata()?.len() > 0,
+            "unreadable target; restore into a fresh directory"
+        );
         let engine: Arc<dyn KvStore> = Arc::new(open_or_hint(&dst)?);
         let mvcc = MvccStore::open(engine.clone()).await?;
         let cur_rev = mvcc.current_revision().await;
@@ -586,8 +662,10 @@ async fn restore_inner(data_dir: &Path, backup: &Path, force: bool,
         println!("restore: saved current data as {}", saved.display());
         Some(engine)
     } else {
-        anyhow::ensure!(!wal_dir(data_dir).try_exists()? && !data_dir.join("snapshots").try_exists()?,
-            "orphan Raft state; restore into a fresh directory");
+        anyhow::ensure!(
+            !wal_dir(data_dir).try_exists()? && !data_dir.join("snapshots").try_exists()?,
+            "orphan Raft state; restore into a fresh directory"
+        );
         None
     };
     // Installing the database and a possible WAL is not a single rename.
@@ -603,14 +681,23 @@ async fn restore_inner(data_dir: &Path, backup: &Path, force: bool,
     step("installed")?;
     if sidecar {
         std::fs::rename(wal_dir(staged.path()), wal_dir(data_dir))?;
-        println!("restore: {} -> {}", wal.display(), wal_dir(data_dir).display());
+        println!(
+            "restore: {} -> {}",
+            wal.display(),
+            wal_dir(data_dir).display()
+        );
     }
     sync_install_dir(data_dir)?;
     step("wal-installed")?;
     std::fs::remove_file(pending)?;
     step("cleared")?;
     sync_install_dir(data_dir)?;
-    println!("restore: {} (rev {}) -> {}", backup.display(), backup_rev, dst.display());
+    println!(
+        "restore: {} (rev {}) -> {}",
+        backup.display(),
+        backup_rev,
+        dst.display()
+    );
     Ok(())
 }
 
@@ -624,7 +711,10 @@ pub async fn cmd_fsck(
 ) -> anyhow::Result<i32> {
     let src = data_file(data_dir);
     if !src.exists() {
-        println!("fsck: no data directory at {} (nothing to check)", src.display());
+        println!(
+            "fsck: no data directory at {} (nothing to check)",
+            src.display()
+        );
         return Ok(0);
     }
     let engine: Arc<dyn KvStore> = match RedbEngine::open(&src) {
@@ -641,13 +731,18 @@ pub async fn cmd_fsck(
     let sm = FastetcdStateMachine::open(mvcc.clone(), data_dir.join("snapshots")).await?;
     // The raft log (fastetcd#85). Opening it builds it from the data
     // file if this version has not run here yet, as a start would.
-    let mut log = match WalLogStore::open(&wal_dir(data_dir), engine, WalLogOptions::default()).await {
+    let mut log = match WalLogStore::open(&wal_dir(data_dir), engine, WalLogOptions::default())
+        .await
+    {
         Ok(log) => {
             println!("ok    raft WAL: {} opens", wal_dir(data_dir).display());
             log
         }
         Err(e) => {
-            println!("FAIL  raft WAL: cannot open {}: {e}", wal_dir(data_dir).display());
+            println!(
+                "FAIL  raft WAL: cannot open {}: {e}",
+                wal_dir(data_dir).display()
+            );
             println!("      a damaged segment that is not the last one is not repairable here;");
             println!("      replace the member (member remove / add) or restore from a backup.");
             return Ok(2);
@@ -676,7 +771,9 @@ pub async fn cmd_fsck(
     // Raft membership.
     if has_data && sm.membership_is_empty().await {
         problems += 1;
-        println!("FAIL  raft membership: empty voter set with data present — would not elect a leader (#11)");
+        println!(
+            "FAIL  raft membership: empty voter set with data present — would not elect a leader (#11)"
+        );
     } else if has_data {
         println!("ok    raft membership: non-empty voter set");
     }
@@ -698,7 +795,9 @@ pub async fn cmd_fsck(
     };
     if has_data && applied.is_none() && ls.last_purged_log_id.is_some() {
         problems += 1;
-        println!("FAIL  raft last_applied: absent but log is purged — would crash-loop on restart (#9)");
+        println!(
+            "FAIL  raft last_applied: absent but log is purged — would crash-loop on restart (#9)"
+        );
     } else {
         println!("ok    raft last_applied: {applied:?}");
     }
@@ -735,11 +834,15 @@ pub async fn cmd_fsck(
             println!("fsck: repaired {problems} problem(s). Re-run fsck to confirm.");
         } else {
             println!("fsck: nothing was auto-repairable ({problems} problem(s) remain).");
-            println!("      deep MVCC key-index damage is not auto-repaired; restore from a backup.");
+            println!(
+                "      deep MVCC key-index damage is not auto-repaired; restore from a backup."
+            );
         }
         Ok(1)
     } else {
-        println!("\nfsck: {problems} problem(s) found. Re-run with --repair to fix repairable ones.");
+        println!(
+            "\nfsck: {problems} problem(s) found. Re-run with --repair to fix repairable ones."
+        );
         Ok(1)
     }
 }
@@ -780,36 +883,47 @@ pub async fn catch_up_from_wal(
     let mut log = WalLogStore::open(&wal, engine, WalLogOptions::default()).await?;
     let applied_index = |sm: &FastetcdStateMachine| {
         let mut sm = sm.clone();
-        async move { sm.applied_state().await.map(|(a, _)| a.map_or(0, |l| l.index)) }
+        async move {
+            sm.applied_state()
+                .await
+                .map(|(a, _)| a.map_or(0, |l| l.index))
+        }
     };
     let applied_before = applied_index(&sm).await?;
     let state = log.get_log_state().await?;
     let committed = log.read_committed().await?.map_or(0, |l| l.index);
     let last = state.last_log_id.map_or(0, |l| l.index);
     if last <= applied_before {
-        return Ok(Some(CatchUp { applied_before, applied_after: applied_before }));
+        return Ok(Some(CatchUp {
+            applied_before,
+            applied_after: applied_before,
+        }));
     }
     let config = openraft::Config {
+        // A restored leader campaigns and appends a blank entry in 0.10.
+        // Offline replay must not race that append against shutdown.
+        enable_leader_restore: Some(false),
         enable_heartbeat: false,
         enable_elect: false,
         snapshot_policy: openraft::SnapshotPolicy::Never,
         ..Default::default()
     }
     .validate()?;
-    let raft = openraft::Raft::<TypeConfig>::new(node_id, Arc::new(config), OfflinePeers, log, sm.clone())
-        .await
-        .map_err(|e| anyhow::anyhow!("raft over the data dir: {e}"))?;
-    // Once openraft's startup has run: a member that was leader with a
-    // quorum of itself is restored as leader and commits its whole log;
-    // a sole voter that was not elects itself, as on a restart. Any other
-    // member applies what it knew to be committed.
-    let (was_leader, sole_voter, members) = raft
+    let raft = openraft::Raft::<TypeConfig, _>::new(
+        node_id,
+        Arc::new(config),
+        OfflinePeers,
+        log,
+        sm.clone(),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("raft over the data dir: {e}"))?;
+    let (sole_voter, members) = raft
         .with_raft_state(move |st| {
-            let v = st.vote_ref();
             let m = st.membership_state.effective();
             let voters: Vec<NodeId> = m.voter_ids().collect();
             let members: Vec<NodeId> = m.nodes().map(|(id, _)| *id).collect();
-            (v.is_committed() && v.leader_id().voted_for() == Some(node_id), voters == [node_id], members)
+            (voters == [node_id], members)
         })
         .await
         .map_err(|e| anyhow::anyhow!("raft over the data dir: {e}"))?;
@@ -821,13 +935,26 @@ pub async fn catch_up_from_wal(
              the server is started with"
         );
     }
-    if sole_voter && !was_leader {
-        raft.trigger().elect().await.map_err(|e| anyhow::anyhow!("raft over the data dir: {e}"))?;
+    let campaign = sole_voter && committed < last;
+    if campaign {
+        raft.trigger()
+            .elect(false)
+            .await
+            .map_err(|e| anyhow::anyhow!("raft over the data dir: {e}"))?;
     }
-    let target = if sole_voter { last } else { committed.max(applied_before) };
+    let target = if campaign {
+        // The election commits the outstanding suffix and its own blank entry.
+        last.checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("log index exhausted"))?
+    } else {
+        committed.max(applied_before)
+    };
     let waited = raft
         .wait(Some(CATCH_UP_TIMEOUT))
-        .metrics(|m| m.last_applied.map_or(0, |l| l.index) >= target, "WAL replayed")
+        .metrics(
+            |m| m.last_applied.map_or(0, |l| l.index) >= target,
+            "WAL replayed",
+        )
         .await;
     let _ = raft.shutdown().await;
     if let Err(e) = waited {
@@ -838,59 +965,14 @@ pub async fn catch_up_from_wal(
         );
     }
     let applied_after = applied_index(&sm).await?;
-    Ok(Some(CatchUp { applied_before, applied_after }))
+    Ok(Some(CatchUp {
+        applied_before,
+        applied_after,
+    }))
 }
 
-/// The peers of an offline replay: none. Elections and heartbeats are
-/// off, so nothing is sent; a call that is made fails as unreachable.
-#[derive(Clone)]
-struct OfflinePeers;
-
-fn offline<E: std::error::Error>() -> openraft::error::RPCError<NodeId, BasicNode, E> {
-    openraft::error::RPCError::Unreachable(openraft::error::Unreachable::new(&std::io::Error::other(
-        "offline: no peers",
-    )))
-}
-
-impl openraft::network::RaftNetworkFactory<TypeConfig> for OfflinePeers {
-    type Network = OfflinePeers;
-    async fn new_client(&mut self, _target: NodeId, _node: &BasicNode) -> Self::Network {
-        OfflinePeers
-    }
-}
-
-type RaftRpcError = openraft::error::RPCError<NodeId, BasicNode, openraft::error::RaftError<NodeId>>;
-
-impl openraft::network::RaftNetwork<TypeConfig> for OfflinePeers {
-    async fn append_entries(
-        &mut self,
-        _: openraft::raft::AppendEntriesRequest<TypeConfig>,
-        _: openraft::network::RPCOption,
-    ) -> Result<openraft::raft::AppendEntriesResponse<NodeId>, RaftRpcError> {
-        Err(offline())
-    }
-    async fn install_snapshot(
-        &mut self,
-        _: openraft::raft::InstallSnapshotRequest<TypeConfig>,
-        _: openraft::network::RPCOption,
-    ) -> Result<
-        openraft::raft::InstallSnapshotResponse<NodeId>,
-        openraft::error::RPCError<
-            NodeId,
-            BasicNode,
-            openraft::error::RaftError<NodeId, openraft::error::InstallSnapshotError>,
-        >,
-    > {
-        Err(offline())
-    }
-    async fn vote(
-        &mut self,
-        _: openraft::raft::VoteRequest<NodeId>,
-        _: openraft::network::RPCOption,
-    ) -> Result<openraft::raft::VoteResponse<NodeId>, RaftRpcError> {
-        Err(offline())
-    }
-}
+use koris_raft::network::OfflinePeers;
+use openraft::RaftLogReader;
 
 fn open_or_hint(src: &Path) -> anyhow::Result<RedbEngine> {
     RedbEngine::open(src).map_err(|e| {
@@ -914,16 +996,29 @@ mod restore_faults {
     use koris_storage::mvcc::Mutation;
 
     async fn seed(path: &Path, value: u8) {
-        let db = MvccStore::open(Arc::new(RedbEngine::open(path).unwrap())).await.unwrap();
+        let db = MvccStore::open(Arc::new(RedbEngine::open(path).unwrap()))
+            .await
+            .unwrap();
         db.apply(&[Mutation::Put {
-            key: b"sentinel".to_vec(), value: vec![value], lease: 0,
-            ignore_value: false, ignore_lease: false, prev_kv: false,
-        }]).await.unwrap();
+            key: b"sentinel".to_vec(),
+            value: vec![value],
+            lease: 0,
+            ignore_value: false,
+            ignore_lease: false,
+            prev_kv: false,
+        }])
+        .await
+        .unwrap();
     }
 
     async fn verify(path: &Path, value: u8) {
-        let db = MvccStore::open(Arc::new(RedbEngine::open(path).unwrap())).await.unwrap();
-        let rows = db.range(b"sentinel", b"", 1, 0, false, false).await.unwrap();
+        let db = MvccStore::open(Arc::new(RedbEngine::open(path).unwrap()))
+            .await
+            .unwrap();
+        let rows = db
+            .range(b"sentinel", b"", 1, 0, false, false)
+            .await
+            .unwrap();
         assert_eq!(rows.kvs[0].value, [value]);
         assert_eq!(db.current_revision().await, 1);
     }
@@ -932,13 +1027,27 @@ mod restore_faults {
     async fn crash_boundaries() {
         if let Ok(point) = std::env::var("KORIS_UNIT_RESTORE_CHILD") {
             restore_inner(Path::new("dst"), Path::new("image.redb"), false, |stage| {
-                if stage == point { std::process::exit(73); }
+                if stage == point {
+                    std::process::exit(73);
+                }
                 Ok(())
-            }).await.unwrap();
+            })
+            .await
+            .unwrap();
             panic!("fault point not reached");
         }
-        for (i, point) in ["staged", "saved", "marked", "retired", "installed", "wal-installed", "cleared"]
-            .iter().enumerate() {
+        for (i, point) in [
+            "staged",
+            "saved",
+            "marked",
+            "retired",
+            "installed",
+            "wal-installed",
+            "cleared",
+        ]
+        .iter()
+        .enumerate()
+        {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path();
             let dst = root.join("dst");
@@ -950,19 +1059,31 @@ mod restore_faults {
             std::fs::create_dir(root.join("image.wal")).unwrap();
             std::fs::write(root.join("image.wal/part"), b"new").unwrap();
             let code = std::process::Command::new(std::env::current_exe().unwrap())
-                .current_dir(root).arg("restore_faults::crash_boundaries")
-                .env("KORIS_UNIT_RESTORE_CHILD", point).status().unwrap();
+                .current_dir(root)
+                .arg("restore_faults::crash_boundaries")
+                .env("KORIS_UNIT_RESTORE_CHILD", point)
+                .status()
+                .unwrap();
             assert_eq!(code.code(), Some(73), "{point}");
             assert_eq!(dst.join(RESTORE_PENDING).exists(), (2..6).contains(&i));
             verify(&data_file(&dst), if i < 4 { 1 } else { 2 }).await;
-            let old = std::fs::read_dir(&dst).unwrap().flatten().find(|e|
-                e.file_name().to_string_lossy().starts_with("fastetcd.redb.replaced-"));
+            let old = std::fs::read_dir(&dst).unwrap().flatten().find(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("fastetcd.redb.replaced-")
+            });
             assert_eq!(old.is_some(), i > 0);
-            if let Some(old) = old { verify(&old.path(), 1).await; }
+            if let Some(old) = old {
+                verify(&old.path(), 1).await;
+            }
             assert_eq!(dst.join("snapshots/old").exists(), i < 3);
             assert_eq!(dst.join("wal/part").exists(), i >= 5);
-            if i >= 5 { assert_eq!(std::fs::read(dst.join("wal/part")).unwrap(), b"new"); }
-            if (2..6).contains(&i) { assert!(cmd_restore(&dst, &image, true).await.is_err()); }
+            if i >= 5 {
+                assert_eq!(std::fs::read(dst.join("wal/part")).unwrap(), b"new");
+            }
+            if (2..6).contains(&i) {
+                assert!(cmd_restore(&dst, &image, true).await.is_err());
+            }
             let fresh = root.join("fresh");
             cmd_restore(&fresh, &image, false).await.unwrap();
             verify(&data_file(&fresh), 2).await;

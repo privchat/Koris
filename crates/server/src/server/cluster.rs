@@ -11,10 +11,10 @@ use std::sync::Arc;
 
 use koris_domain::api as pb;
 use koris_domain::api::cluster_server::Cluster;
+use koris_domain::{Request, Response, Status};
 use koris_raft::network::PeerEndpoints;
 use koris_raft::types::NodeId;
 use tokio::sync::RwLock;
-use koris_domain::{Request, Response, Status};
 
 use crate::server::state::{response_header, ServerState};
 
@@ -168,7 +168,15 @@ impl Cluster for ClusterService {
             // until that view holds the learner just added, so it holds
             // every membership entry before it too (#234).
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-            while self.state.raft.metrics().borrow().membership_config.membership().get_node(&new_id).is_none()
+            while self
+                .state
+                .raft
+                .metrics()
+                .borrow_watched()
+                .membership_config
+                .membership()
+                .get_node(&new_id)
+                .is_none()
                 && tokio::time::Instant::now() < deadline
             {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -257,9 +265,19 @@ impl Cluster for ClusterService {
             .ok_or_else(|| Status::invalid_argument("MemberUpdateRequest.peer_urls empty"))?;
         // The address is the replicated membership's (#211): raft dials
         // it, and every member's routes and MemberList follow it.
-        let known = self.state.raft.metrics().borrow().membership_config.membership().get_node(&req.id).is_some();
+        let known = self
+            .state
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .membership()
+            .get_node(&req.id)
+            .is_some();
         if !known {
-            return Err(Status::not_found(crate::server::etcd_errors::MEMBER_NOT_FOUND));
+            return Err(Status::not_found(
+                crate::server::etcd_errors::MEMBER_NOT_FOUND,
+            ));
         }
         self.state.propose_set_node_addr(req.id, &first_url).await?;
         if req.id != self.self_node_id {
@@ -316,9 +334,12 @@ impl Cluster for ClusterService {
 }
 
 async fn current_voter_set(
-    raft: &openraft::Raft<koris_raft::types::TypeConfig>,
+    raft: &openraft::Raft<
+        koris_raft::types::TypeConfig,
+        koris_raft::state_machine::FastetcdStateMachine,
+    >,
 ) -> BTreeSet<NodeId> {
-    let m = raft.metrics().borrow().membership_config.clone();
+    let m = raft.metrics().borrow_watched().membership_config.clone();
     m.voter_ids().collect()
 }
 
@@ -361,7 +382,11 @@ pub fn reconcile(
             peers.insert(*id, node.addr.clone());
         }
         let row = dir.entry(*id).or_insert_with(|| MemberInfo {
-            peer_urls: if node.addr.is_empty() { Vec::new() } else { vec![node.addr.clone()] },
+            peer_urls: if node.addr.is_empty() {
+                Vec::new()
+            } else {
+                vec![node.addr.clone()]
+            },
             ..MemberInfo::default()
         });
         row.is_learner = !voters.contains(id);
@@ -376,7 +401,10 @@ pub fn reconcile(
 /// before it started (which may differ from `--initial-cluster`), and
 /// again on every change, until raft shuts down.
 pub fn follow_membership(
-    raft: openraft::Raft<koris_raft::types::TypeConfig>,
+    raft: openraft::Raft<
+        koris_raft::types::TypeConfig,
+        koris_raft::state_machine::FastetcdStateMachine,
+    >,
     peers: PeerEndpoints,
     directory: MemberDirectory,
     self_id: NodeId,
@@ -390,8 +418,11 @@ pub fn follow_membership(
         loop {
             let m = rx.borrow_and_update().membership_config.clone();
             if seen.as_ref() != Some(&m) {
-                let nodes: BTreeMap<NodeId, openraft::BasicNode> =
-                    m.membership().nodes().map(|(id, n)| (*id, n.clone())).collect();
+                let nodes: BTreeMap<NodeId, openraft::BasicNode> = m
+                    .membership()
+                    .nodes()
+                    .map(|(id, n)| (*id, n.clone()))
+                    .collect();
                 let voters: BTreeSet<NodeId> = m.voter_ids().collect();
                 let members: BTreeSet<NodeId> = nodes.keys().copied().collect();
                 let gone: BTreeSet<NodeId> = known.difference(&members).copied().collect();
@@ -430,19 +461,34 @@ mod tests {
     use std::collections::HashMap;
 
     fn nodes(list: &[(NodeId, &str)]) -> BTreeMap<NodeId, openraft::BasicNode> {
-        list.iter().map(|(id, a)| (*id, openraft::BasicNode::new(*a))).collect()
+        list.iter()
+            .map(|(id, a)| (*id, openraft::BasicNode::new(*a)))
+            .collect()
     }
     fn set(ids: &[NodeId]) -> BTreeSet<NodeId> {
         ids.iter().copied().collect()
     }
     fn seeded() -> (HashMap<NodeId, String>, BTreeMap<NodeId, MemberInfo>) {
-        let peers: HashMap<NodeId, String> =
-            [(2, "http://b:2380".to_string()), (3, "http://c:2380".to_string())].into_iter().collect();
+        let peers: HashMap<NodeId, String> = [
+            (2, "http://b:2380".to_string()),
+            (3, "http://c:2380".to_string()),
+        ]
+        .into_iter()
+        .collect();
         let mut dir = BTreeMap::new();
-        for (id, name, url) in [(1, "a", "http://a:2380"), (2, "b", "http://b:2380"), (3, "c", "http://c:2380")] {
+        for (id, name, url) in [
+            (1, "a", "http://a:2380"),
+            (2, "b", "http://b:2380"),
+            (3, "c", "http://c:2380"),
+        ] {
             dir.insert(
                 id,
-                MemberInfo { name: name.into(), peer_urls: vec![url.into()], client_urls: Vec::new(), is_learner: false },
+                MemberInfo {
+                    name: name.into(),
+                    peer_urls: vec![url.into()],
+                    client_urls: Vec::new(),
+                    is_learner: false,
+                },
             );
         }
         (peers, dir)
@@ -452,8 +498,20 @@ mod tests {
     #[test]
     fn a_member_added_elsewhere_gets_a_route_and_a_row() {
         let (mut peers, mut dir) = seeded();
-        let m = nodes(&[(1, "http://a:2380"), (2, "http://b:2380"), (3, "http://c:2380"), (9, "http://d:2380")]);
-        reconcile(&mut peers, &mut dir, &m, &set(&[1, 2, 3]), &BTreeSet::new(), 1);
+        let m = nodes(&[
+            (1, "http://a:2380"),
+            (2, "http://b:2380"),
+            (3, "http://c:2380"),
+            (9, "http://d:2380"),
+        ]);
+        reconcile(
+            &mut peers,
+            &mut dir,
+            &m,
+            &set(&[1, 2, 3]),
+            &BTreeSet::new(),
+            1,
+        );
         assert_eq!(peers.get(&9).map(String::as_str), Some("http://d:2380"));
         assert!(!peers.contains_key(&1), "no route to itself");
         let row = &dir[&9];
@@ -461,7 +519,14 @@ mod tests {
         assert_eq!(row.peer_urls, vec!["http://d:2380".to_string()]);
         assert_eq!(row.name, "");
         // Its promotion turns the flag off; the seeded names stay.
-        reconcile(&mut peers, &mut dir, &m, &set(&[1, 2, 3, 9]), &BTreeSet::new(), 1);
+        reconcile(
+            &mut peers,
+            &mut dir,
+            &m,
+            &set(&[1, 2, 3, 9]),
+            &BTreeSet::new(),
+            1,
+        );
         assert!(!dir[&9].is_learner);
         assert_eq!(dir[&2].name, "b");
     }
@@ -485,13 +550,31 @@ mod tests {
     fn a_pending_add_and_an_unjoined_member_keep_their_routes() {
         let (mut peers, mut dir) = seeded();
         peers.insert(7, "http://new:2380".into());
-        let m = nodes(&[(1, "http://a:2380"), (2, "http://b:2380"), (3, "http://c:2380")]);
-        reconcile(&mut peers, &mut dir, &m, &set(&[1, 2, 3]), &set(&[1, 2, 3]), 1);
+        let m = nodes(&[
+            (1, "http://a:2380"),
+            (2, "http://b:2380"),
+            (3, "http://c:2380"),
+        ]);
+        reconcile(
+            &mut peers,
+            &mut dir,
+            &m,
+            &set(&[1, 2, 3]),
+            &set(&[1, 2, 3]),
+            1,
+        );
         assert_eq!(peers.get(&7).map(String::as_str), Some("http://new:2380"));
 
         let (mut peers, mut dir) = seeded();
         let before = (peers.clone(), dir.len());
-        reconcile(&mut peers, &mut dir, &BTreeMap::new(), &BTreeSet::new(), &set(&[2, 3]), 1);
+        reconcile(
+            &mut peers,
+            &mut dir,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &set(&[2, 3]),
+            1,
+        );
         assert_eq!((peers, dir.len()), before);
     }
 
@@ -501,8 +584,17 @@ mod tests {
     fn an_empty_address_keeps_the_seeded_route() {
         let (mut peers, mut dir) = seeded();
         let m = nodes(&[(1, ""), (2, ""), (3, "")]);
-        reconcile(&mut peers, &mut dir, &m, &set(&[1, 2, 3]), &BTreeSet::new(), 1);
+        reconcile(
+            &mut peers,
+            &mut dir,
+            &m,
+            &set(&[1, 2, 3]),
+            &BTreeSet::new(),
+            1,
+        );
         assert_eq!(peers[&2], "http://b:2380");
         assert_eq!(dir[&3].peer_urls, vec!["http://c:2380".to_string()]);
     }
 }
+
+use openraft::async_runtime::WatchReceiver as _;

@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use koris_raft::types::NodeId;
 use koris::server::backup::{self, BackupConfig, MembershipRoles, Scheduler};
+use koris_raft::types::NodeId;
 use koris_storage::mvcc::{Mutation, MvccStore};
 use koris_storage::redb_engine::RedbEngine;
 use koris_storage::KvStore;
@@ -38,7 +38,12 @@ async fn node() -> Node {
         retain: 8,
         node_id: 1,
     };
-    Node { _tmp: tmp, cfg, engine, mvcc }
+    Node {
+        _tmp: tmp,
+        cfg,
+        engine,
+        mvcc,
+    }
 }
 
 /// Record a membership in the store, as the state machine does when it
@@ -51,13 +56,24 @@ async fn set_membership(mvcc: &MvccStore, configs: &[&[NodeId]], learners: &[Nod
         .chain(learners)
         .map(|id| (*id, openraft::BasicNode::new(format!("http://node-{id}"))))
         .collect();
-    let configs: Vec<BTreeSet<NodeId>> =
-        configs.iter().map(|c| c.iter().copied().collect()).collect();
-    let membership = openraft::StoredMembership::new(
-        Some(openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), 1)),
-        openraft::Membership::new(configs, nodes),
-    );
-    mvcc.persist_membership(&bincode::serialize(&membership).unwrap()).await.unwrap();
+    let configs: Vec<BTreeSet<NodeId>> = configs
+        .iter()
+        .map(|c| c.iter().copied().collect())
+        .collect();
+    let membership: openraft::alias::StoredMembershipOf<koris_raft::TypeConfig> =
+        openraft::StoredMembership::new(
+            Some(openraft::LogId::new(
+                openraft::impls::leader_id_adv::LeaderId {
+                    term: 1,
+                    node_id: 1,
+                },
+                1,
+            )),
+            openraft::Membership::new(configs, nodes).unwrap(),
+        );
+    mvcc.persist_membership(&bincode::serialize(&membership).unwrap())
+        .await
+        .unwrap();
 }
 
 async fn put(mvcc: &MvccStore, key: &str) {
@@ -87,18 +103,33 @@ async fn a_promotion_with_no_kv_write_is_backed_up() {
     put(&n.mvcc, "a").await;
 
     let mut s = Scheduler::resume(&n.cfg.dir);
-    let first = s.tick(&n.cfg, &n.engine, &n.mvcc).await.unwrap().expect("first backup");
+    let first = s
+        .tick(&n.cfg, &n.engine, &n.mvcc)
+        .await
+        .unwrap()
+        .expect("first backup");
     assert_eq!(first.header.roles, Some(roles(&[&[1]], &[2])));
-    assert!(s.tick(&n.cfg, &n.engine, &n.mvcc).await.unwrap().is_none(), "nothing changed");
+    assert!(
+        s.tick(&n.cfg, &n.engine, &n.mvcc).await.unwrap().is_none(),
+        "nothing changed"
+    );
 
     // The joint step and then the promotion: same ids, same revision.
     set_membership(&n.mvcc, &[&[1], &[1, 2]], &[]).await;
-    let joint = s.tick(&n.cfg, &n.engine, &n.mvcc).await.unwrap().expect("joint backed up");
+    let joint = s
+        .tick(&n.cfg, &n.engine, &n.mvcc)
+        .await
+        .unwrap()
+        .expect("joint backed up");
     assert_eq!(joint.header.revision, first.header.revision);
     assert_eq!(joint.header.roles, Some(roles(&[&[1], &[1, 2]], &[])));
 
     set_membership(&n.mvcc, &[&[1, 2]], &[]).await;
-    let promoted = s.tick(&n.cfg, &n.engine, &n.mvcc).await.unwrap().expect("promotion backed up");
+    let promoted = s
+        .tick(&n.cfg, &n.engine, &n.mvcc)
+        .await
+        .unwrap()
+        .expect("promotion backed up");
     assert_eq!(promoted.header.members, first.header.members, "same ids");
     assert_eq!(promoted.header.roles, Some(roles(&[&[1, 2]], &[])));
     assert!(s.tick(&n.cfg, &n.engine, &n.mvcc).await.unwrap().is_none());
@@ -115,7 +146,10 @@ async fn a_member_added_before_a_restart_is_backed_up_after_it() {
     put(&n.mvcc, "a").await;
     {
         let mut s = Scheduler::resume(&n.cfg.dir);
-        s.tick(&n.cfg, &n.engine, &n.mvcc).await.unwrap().expect("lone member backed up");
+        s.tick(&n.cfg, &n.engine, &n.mvcc)
+            .await
+            .unwrap()
+            .expect("lone member backed up");
     }
 
     // A restart with nothing changed takes no backup ...
@@ -125,7 +159,19 @@ async fn a_member_added_before_a_restart_is_backed_up_after_it() {
     // ... but a member that joined before it does, with no KV write.
     set_membership(&n.mvcc, &[&[1]], &[2]).await;
     let mut s = Scheduler::resume(&n.cfg.dir);
-    let after = s.tick(&n.cfg, &n.engine, &n.mvcc).await.unwrap().expect("join backed up");
+    let after = s
+        .tick(&n.cfg, &n.engine, &n.mvcc)
+        .await
+        .unwrap()
+        .expect("join backed up");
     assert_eq!(after.header.members, vec![1, 2]);
     assert_eq!(backup::list(&n.cfg.dir).len(), 2);
+}
+
+#[tokio::test]
+async fn invalid_membership_cannot_be_backed_up_as_an_empty_cluster() {
+    let n = node().await;
+    n.mvcc.persist_membership(&[1]).await.unwrap();
+    assert!(backup::current_roles(&n.engine).await.is_err());
+    assert!(backup::Dump::read(&n.engine, 1).await.is_err());
 }

@@ -57,7 +57,11 @@ pub const IN_USE_WALK_PACE: u32 = 200;
 
 /// Whether a live-bytes walk is due: never measured (or invalidated), or
 /// `max_age` and [`IN_USE_WALK_PACE`] times the last walk have passed.
-pub fn in_use_walk_due(since_last: Option<Duration>, max_age: Duration, last_walk: Duration) -> bool {
+pub fn in_use_walk_due(
+    since_last: Option<Duration>,
+    max_age: Duration,
+    last_walk: Duration,
+) -> bool {
     match since_last {
         None => true,
         Some(since) => since >= max_age.max(last_walk.saturating_mul(IN_USE_WALK_PACE)),
@@ -114,7 +118,12 @@ pub struct RewriteConfig {
 
 impl Default for RewriteConfig {
     fn default() -> Self {
-        Self { free_percent: 50, min_file_bytes: 64 << 20, interval: Duration::from_secs(600), pace: 4 }
+        Self {
+            free_percent: 50,
+            min_file_bytes: 64 << 20,
+            interval: Duration::from_secs(600),
+            pace: 4,
+        }
     }
 }
 
@@ -141,7 +150,8 @@ pub fn rewrite_decision(
         return Err("free share below --defrag-free-percent");
     }
     if capacity > 0
-        && (used.saturating_add(in_use) as u128) * 100 > (capacity as u128) * high_water_percent as u128
+        && (used.saturating_add(in_use) as u128) * 100
+            > (capacity as u128) * high_water_percent as u128
     {
         return Err("no room for the copy under the high-water mark");
     }
@@ -318,13 +328,18 @@ impl SpaceGuard {
 
     fn mark_in_use_measured(&self) {
         let at = self.clock.elapsed().as_nanos() as u64;
-        self.in_use_measured_at.store(at.saturating_add(1), Ordering::Relaxed);
+        self.in_use_measured_at
+            .store(at.saturating_add(1), Ordering::Relaxed);
     }
 
     fn since_in_use_measured(&self) -> Option<Duration> {
         match self.in_use_measured_at.load(Ordering::Relaxed) {
             0 => None,
-            at => Some(self.clock.elapsed().saturating_sub(Duration::from_nanos(at - 1))),
+            at => Some(
+                self.clock
+                    .elapsed()
+                    .saturating_sub(Duration::from_nanos(at - 1)),
+            ),
         }
     }
 
@@ -510,7 +525,8 @@ impl SpaceGuard {
                     self.db_in_use_bytes
                         .store(usage.in_use_bytes, Ordering::Relaxed);
                     self.mark_in_use_measured();
-                    self.in_use_walk_nanos.store(took.as_nanos() as u64, Ordering::Relaxed);
+                    self.in_use_walk_nanos
+                        .store(took.as_nanos() as u64, Ordering::Relaxed);
                     if took >= Duration::from_secs(1) {
                         tracing::info!(
                             target: "fastetcd::space",
@@ -660,15 +676,27 @@ pub async fn rewrite_under_pressure(state: &ServerState, cfg: &SpaceConfig) -> a
     rewrite_checked(state, cfg, true).await
 }
 
-async fn rewrite_checked(state: &ServerState, cfg: &SpaceConfig, pressure: bool) -> anyhow::Result<()> {
+async fn rewrite_checked(
+    state: &ServerState,
+    cfg: &SpaceConfig,
+    pressure: bool,
+) -> anyhow::Result<()> {
     let guard = &state.space;
     let engine = state.sm.mvcc().engine().clone();
     let stats = guard.refresh(state).await;
     let in_use = guard.in_use_bytes(&engine, IN_USE_MAX_AGE).await;
     let file = engine.size_on_disk().await?;
-    let free_pct = (file.saturating_sub(in_use) * 100).checked_div(file).unwrap_or(0);
+    let free_pct = (file.saturating_sub(in_use) * 100)
+        .checked_div(file)
+        .unwrap_or(0);
     let decision = if pressure {
-        pressure_rewrite_decision(cfg, file, in_use, stats.fs_total_bytes, stats.fs_available_bytes)
+        pressure_rewrite_decision(
+            cfg,
+            file,
+            in_use,
+            stats.fs_total_bytes,
+            stats.fs_available_bytes,
+        )
     } else {
         rewrite_decision(
             &cfg.rewrite,
@@ -707,10 +735,14 @@ async fn rewrite_checked(state: &ServerState, cfg: &SpaceConfig, pressure: bool)
         Ok(Some(report)) => {
             guard.invalidate_in_use();
             r.ok.fetch_add(1, Ordering::Relaxed);
-            r.last_millis.store(report.took.as_millis() as u64, Ordering::Relaxed);
-            r.last_pause_millis.store(report.switch_pause.as_millis() as u64, Ordering::Relaxed);
-            r.last_before_bytes.store(report.before_bytes, Ordering::Relaxed);
-            r.last_after_bytes.store(report.after_bytes, Ordering::Relaxed);
+            r.last_millis
+                .store(report.took.as_millis() as u64, Ordering::Relaxed);
+            r.last_pause_millis
+                .store(report.switch_pause.as_millis() as u64, Ordering::Relaxed);
+            r.last_before_bytes
+                .store(report.before_bytes, Ordering::Relaxed);
+            r.last_after_bytes
+                .store(report.after_bytes, Ordering::Relaxed);
             tracing::info!(
                 target: "fastetcd::space",
                 before_bytes = report.before_bytes,
@@ -829,7 +861,7 @@ fn reclaim_retention(cfg: &SpaceConfig, nospace: bool) -> i64 {
 /// the first thing to go (#182: a log of large values outweighs the rest).
 async fn snapshot_and_purge(state: &ServerState) {
     let (applied, have) = {
-        let m = state.raft.metrics().borrow().clone();
+        let m = state.raft.metrics().borrow_watched().clone();
         (m.last_applied.map(|l| l.index), m.snapshot.map(|l| l.index))
     };
     // Nothing new: writing the same database out again frees nothing.
@@ -842,13 +874,21 @@ async fn snapshot_and_purge(state: &ServerState) {
     let done = state
         .raft
         .wait(Some(RECLAIM_SNAPSHOT_WAIT))
-        .metrics(|m| m.snapshot.map(|l| l.index) >= applied, "reclaim's snapshot")
+        .metrics(
+            |m| m.snapshot.map(|l| l.index) >= applied,
+            "reclaim's snapshot",
+        )
         .await;
     let snapshot = match done {
         Ok(m) => m.snapshot.map(|l| l.index),
         Err(e) => {
             tracing::warn!(target: "fastetcd::space", "reclaim's snapshot: {e}");
-            state.raft.metrics().borrow().snapshot.map(|l| l.index)
+            state
+                .raft
+                .metrics()
+                .borrow_watched()
+                .snapshot
+                .map(|l| l.index)
         }
     };
     if let Some(s) = snapshot {
@@ -876,14 +916,21 @@ mod tests {
 
     #[test]
     fn under_the_alarm_the_reclaim_keeps_no_history() {
-        let cfg = SpaceConfig { reclaim_retention: 1000, ..SpaceConfig::default() };
+        let cfg = SpaceConfig {
+            reclaim_retention: 1000,
+            ..SpaceConfig::default()
+        };
         assert_eq!(reclaim_retention(&cfg, false), 1000);
         assert_eq!(reclaim_retention(&cfg, true), 0);
     }
 
     #[test]
     fn used_is_what_the_directory_holds_on_the_device() {
-        assert_eq!(used_bytes(400, 800, 100), 400, "lengths with holes are no measure");
+        assert_eq!(
+            used_bytes(400, 800, 100),
+            400,
+            "lengths with holes are no measure"
+        );
         assert_eq!(used_bytes(0, 800, 100), 900, "the directory unreadable");
     }
 
@@ -916,7 +963,11 @@ mod tests {
         let s = Duration::from_secs;
         assert!(in_use_walk_due(None, s(300), s(10)), "never measured");
         assert!(!in_use_walk_due(Some(s(299)), s(300), Duration::ZERO));
-        assert!(in_use_walk_due(Some(s(300)), s(300), Duration::from_millis(500)));
+        assert!(in_use_walk_due(
+            Some(s(300)),
+            s(300),
+            Duration::from_millis(500)
+        ));
         // A 3 s walk: not again for 600 s, past the 300 s max age.
         assert!(!in_use_walk_due(Some(s(599)), s(300), s(3)));
         assert!(in_use_walk_due(Some(s(600)), s(300), s(3)));
@@ -933,36 +984,62 @@ mod tests {
         let walk = |walks: Arc<AtomicUsize>, bytes: u64| async move {
             walks.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(200)).await;
-            Ok(koris_storage::StoreUsage { file_bytes: bytes, in_use_bytes: bytes, fragmented_bytes: 0 })
+            Ok(koris_storage::StoreUsage {
+                file_bytes: bytes,
+                in_use_bytes: bytes,
+                fragmented_bytes: 0,
+            })
         };
         let mut callers = Vec::new();
         for _ in 0..5 {
             let (g, walks) = (g.clone(), walks.clone());
             callers.push(tokio::spawn(async move {
-                g.measure_in_use_if_due(Duration::ZERO, || walk(walks, 7)).await
+                g.measure_in_use_if_due(Duration::ZERO, || walk(walks, 7))
+                    .await
             }));
         }
         for c in callers {
             c.await.unwrap();
         }
-        assert_eq!(walks.load(Ordering::SeqCst), 1, "concurrent callers each walked");
+        assert_eq!(
+            walks.load(Ordering::SeqCst),
+            1,
+            "concurrent callers each walked"
+        );
         assert_eq!(g.db_in_use_bytes.load(Ordering::Relaxed), 7);
 
         // A 200 ms walk: not due again for 40 s, even with max age 0.
-        g.measure_in_use_if_due(Duration::ZERO, || walk(walks.clone(), 8)).await;
-        assert_eq!(walks.load(Ordering::SeqCst), 1, "walked again within the pace");
+        g.measure_in_use_if_due(Duration::ZERO, || walk(walks.clone(), 8))
+            .await;
+        assert_eq!(
+            walks.load(Ordering::SeqCst),
+            1,
+            "walked again within the pace"
+        );
 
         g.invalidate_in_use();
         let dropped = {
             let (g, walks) = (g.clone(), walks.clone());
-            tokio::spawn(async move { g.measure_in_use_if_due(Duration::ZERO, || walk(walks, 9)).await })
+            tokio::spawn(async move {
+                g.measure_in_use_if_due(Duration::ZERO, || walk(walks, 9))
+                    .await
+            })
         };
         tokio::time::sleep(Duration::from_millis(50)).await;
         dropped.abort();
         let _ = dropped.await;
-        assert_eq!(walks.load(Ordering::SeqCst), 2, "the invalidated measurement did not start");
-        g.measure_in_use_if_due(Duration::ZERO, || walk(walks.clone(), 10)).await;
-        assert_eq!(walks.load(Ordering::SeqCst), 3, "a walk dropped half-way stopped later ones");
+        assert_eq!(
+            walks.load(Ordering::SeqCst),
+            2,
+            "the invalidated measurement did not start"
+        );
+        g.measure_in_use_if_due(Duration::ZERO, || walk(walks.clone(), 10))
+            .await;
+        assert_eq!(
+            walks.load(Ordering::SeqCst),
+            3,
+            "a walk dropped half-way stopped later ones"
+        );
         assert_eq!(g.db_in_use_bytes.load(Ordering::Relaxed), 10);
     }
 
@@ -1000,3 +1077,5 @@ mod tests {
         assert!(g.check_write().is_ok());
     }
 }
+
+use openraft::async_runtime::WatchReceiver as _;

@@ -12,23 +12,30 @@
 use std::sync::Arc;
 
 use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine};
-use openraft::{Entry, EntryPayload, LeaderId, LogId};
+use openraft::{impls::leader_id_adv::LeaderId, Entry, EntryPayload, LogId};
 use tempfile::tempdir;
 
-use koris_raft::types::{FastetcdLogEntry, NodeId, TypeConfig};
+use koris_raft::types::FastetcdLogEntry;
 use koris_raft::FastetcdStateMachine;
 use koris_storage::mvcc::{Mutation, MvccStore};
 use koris_storage::redb_engine::RedbEngine;
 use koris_storage::KvStore;
 
-fn log_id(term: u64, index: u64) -> LogId<NodeId> {
+fn log_id(term: u64, index: u64) -> koris_raft::KorisLogId {
     LogId {
-        leader_id: LeaderId::new(term, 1),
+        leader_id: LeaderId {
+            term: term,
+            node_id: 1,
+        },
         index,
     }
 }
 
-fn put_entry(index: u64, key: &str, value: &str) -> Entry<TypeConfig> {
+fn put_entry(
+    index: u64,
+    key: &str,
+    value: &str,
+) -> openraft::alias::EntryOf<koris_raft::types::TypeConfig> {
     Entry {
         log_id: log_id(1, index),
         payload: EntryPayload::Normal(FastetcdLogEntry::Apply {
@@ -49,7 +56,9 @@ async fn open_sm(path: &std::path::Path) -> (FastetcdStateMachine, MvccStore) {
     let mvcc = MvccStore::open(engine).await.unwrap();
     // Each node gets its own snapshot directory, as on a real host:
     // `s.redb` keeps its snapshots in `s.snapshots/`.
-    let sm = FastetcdStateMachine::open(mvcc.clone(), snap_dir_of(path)).await.unwrap();
+    let sm = FastetcdStateMachine::open(mvcc.clone(), snap_dir_of(path))
+        .await
+        .unwrap();
     (sm, mvcc)
 }
 
@@ -75,14 +84,19 @@ async fn learner_serves_installed_snapshot_data() {
     let (mut leader, leader_mvcc) = open_sm(&dir.path().join("leader.redb")).await;
     for i in 1..=50u64 {
         leader
-            .apply(vec![put_entry(i, &format!("k{i:03}"), "v")])
+            .apply_entries(vec![put_entry(i, &format!("k{i:03}"), "v")])
             .await
             .unwrap();
     }
     assert_eq!(leader_mvcc.current_revision().await, 50);
     assert_eq!(visible_keys(&leader_mvcc).await, 50);
 
-    let snapshot = leader.get_snapshot_builder().await.build_snapshot().await.unwrap();
+    let snapshot = leader
+        .get_snapshot_builder()
+        .await
+        .build_snapshot()
+        .await
+        .unwrap();
     let meta = snapshot.meta.clone();
     let data = snapshot.snapshot;
 
@@ -103,7 +117,10 @@ async fn learner_serves_installed_snapshot_data() {
         50,
         "every key in the snapshot must be visible after install"
     );
-    assert_eq!(learner.applied_state().await.unwrap().0, Some(log_id(1, 50)));
+    assert_eq!(
+        learner.applied_state().await.unwrap().0,
+        Some(log_id(1, 50))
+    );
 }
 
 /// After installing, the learner applies the log tail. Those entries
@@ -115,11 +132,16 @@ async fn applies_after_install_do_not_collide_with_snapshot_revisions() {
     let (mut leader, _leader_mvcc) = open_sm(&dir.path().join("leader.redb")).await;
     for i in 1..=20u64 {
         leader
-            .apply(vec![put_entry(i, &format!("k{i:03}"), "v")])
+            .apply_entries(vec![put_entry(i, &format!("k{i:03}"), "v")])
             .await
             .unwrap();
     }
-    let snapshot = leader.get_snapshot_builder().await.build_snapshot().await.unwrap();
+    let snapshot = leader
+        .get_snapshot_builder()
+        .await
+        .build_snapshot()
+        .await
+        .unwrap();
     let (meta, data) = (snapshot.meta.clone(), snapshot.snapshot);
 
     let (mut learner, learner_mvcc) = open_sm(&dir.path().join("learner.redb")).await;
@@ -127,7 +149,7 @@ async fn applies_after_install_do_not_collide_with_snapshot_revisions() {
 
     // Apply the tail, as a catching-up learner does.
     learner
-        .apply(vec![put_entry(21, "k021", "v"), put_entry(22, "k022", "v")])
+        .apply_entries(vec![put_entry(21, "k021", "v"), put_entry(22, "k022", "v")])
         .await
         .unwrap();
 
@@ -152,11 +174,16 @@ async fn installed_snapshot_survives_restart() {
     let (mut leader, _m) = open_sm(&dir.path().join("leader.redb")).await;
     for i in 1..=10u64 {
         leader
-            .apply(vec![put_entry(i, &format!("k{i:03}"), "v")])
+            .apply_entries(vec![put_entry(i, &format!("k{i:03}"), "v")])
             .await
             .unwrap();
     }
-    let snapshot = leader.get_snapshot_builder().await.build_snapshot().await.unwrap();
+    let snapshot = leader
+        .get_snapshot_builder()
+        .await
+        .build_snapshot()
+        .await
+        .unwrap();
     let (meta, data) = (snapshot.meta.clone(), snapshot.snapshot);
 
     {
@@ -187,13 +214,21 @@ async fn snapshot_persists_to_disk_and_survives_restart() {
 
     {
         let (mut sm, _mvcc) = open_sm(&path).await;
-        sm.apply(vec![put_entry(1, "a", "1"), put_entry(2, "b", "2")])
+        sm.apply_entries(vec![put_entry(1, "a", "1"), put_entry(2, "b", "2")])
             .await
             .unwrap();
-        let s = sm.get_snapshot_builder().await.build_snapshot().await.unwrap();
+        let s = sm
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .unwrap();
         assert_eq!(s.meta.last_log_id.map(|l| l.index), Some(2));
     }
-    assert!(snap_file.exists(), "snapshot body must be persisted to disk");
+    assert!(
+        snap_file.exists(),
+        "snapshot body must be persisted to disk"
+    );
 
     // Reopen (simulated restart): the snapshot must still be available.
     {
@@ -219,7 +254,7 @@ async fn repeated_snapshots_do_not_accumulate_on_disk() {
     let (mut sm, _mvcc) = open_sm(&path).await;
     let mut sizes = Vec::new();
     for index in 1..=5u64 {
-        sm.apply(vec![put_entry(index, &format!("k{index}"), "v")])
+        sm.apply_entries(vec![put_entry(index, &format!("k{index}"), "v")])
             .await
             .unwrap();
         sm.get_snapshot_builder()
@@ -235,7 +270,10 @@ async fn repeated_snapshots_do_not_accumulate_on_disk() {
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "snap"))
         .count();
-    assert_eq!(bodies, 1, "the default retention keeps exactly one snapshot");
+    assert_eq!(
+        bodies, 1,
+        "the default retention keeps exactly one snapshot"
+    );
 
     // Five snapshots of a store that grew by one small key each time
     // must not have produced five snapshots' worth of files.
@@ -268,7 +306,7 @@ async fn retention_above_one_keeps_that_many_snapshots() {
     assert_eq!(sm.snapshot_retention(), 3);
 
     for index in 1..=6u64 {
-        sm.apply(vec![put_entry(index, &format!("k{index}"), "v")])
+        sm.apply_entries(vec![put_entry(index, &format!("k{index}"), "v")])
             .await
             .unwrap();
         sm.get_snapshot_builder()
@@ -321,7 +359,7 @@ async fn a_snapshot_that_cannot_be_written_does_not_fail_the_node() {
     let snap_dir = snap_dir_of(&path);
 
     let (mut sm, mvcc) = open_sm(&path).await;
-    sm.apply(vec![put_entry(1, "a", "1"), put_entry(2, "b", "2")])
+    sm.apply_entries(vec![put_entry(1, "a", "1"), put_entry(2, "b", "2")])
         .await
         .unwrap();
 
@@ -337,7 +375,10 @@ async fn a_snapshot_that_cannot_be_written_does_not_fail_the_node() {
         .await
         .expect("an unwritable snapshot must not surface as a storage error");
     assert_eq!(built.meta.last_log_id.map(|l| l.index), Some(2));
-    assert!(built.snapshot.is_in_memory(), "the fallback holds it in memory");
+    assert!(
+        built.snapshot.is_in_memory(),
+        "the fallback holds it in memory"
+    );
 
     // Nothing but the parked directory is on disk: no body, no meta, no
     // temp file left holding space.
@@ -357,18 +398,28 @@ async fn a_snapshot_that_cannot_be_written_does_not_fail_the_node() {
     assert_eq!(current.meta.last_log_id.map(|l| l.index), Some(2));
 
     // And the state machine keeps working — which is the whole point.
-    sm.apply(vec![put_entry(3, "c", "3")])
+    sm.apply_entries(vec![put_entry(3, "c", "3")])
         .await
         .expect("applies must continue after a failed snapshot write");
     assert_eq!(mvcc.current_revision().await, 3);
     assert_eq!(visible_keys(&mvcc).await, 3);
 }
 
-fn entry(index: u64, data: FastetcdLogEntry) -> Entry<TypeConfig> {
-    Entry { log_id: log_id(1, index), payload: EntryPayload::Normal(data) }
+fn entry(
+    index: u64,
+    data: FastetcdLogEntry,
+) -> openraft::alias::EntryOf<koris_raft::types::TypeConfig> {
+    Entry {
+        log_id: log_id(1, index),
+        payload: EntryPayload::Normal(data),
+    }
 }
 
-fn leased_put(index: u64, key: &str, lease: i64) -> Entry<TypeConfig> {
+fn leased_put(
+    index: u64,
+    key: &str,
+    lease: i64,
+) -> openraft::alias::EntryOf<koris_raft::types::TypeConfig> {
     entry(
         index,
         FastetcdLogEntry::Apply {
@@ -384,8 +435,20 @@ fn leased_put(index: u64, key: &str, lease: i64) -> Entry<TypeConfig> {
     )
 }
 
-fn grant(index: u64, id: i64, ttl_secs: i64, now_unix: i64) -> Entry<TypeConfig> {
-    entry(index, FastetcdLogEntry::LeaseGrant { id, ttl_secs, now_unix })
+fn grant(
+    index: u64,
+    id: i64,
+    ttl_secs: i64,
+    now_unix: i64,
+) -> openraft::alias::EntryOf<koris_raft::types::TypeConfig> {
+    entry(
+        index,
+        FastetcdLogEntry::LeaseGrant {
+            id,
+            ttl_secs,
+            now_unix,
+        },
+    )
 }
 
 /// fastetcd#41: a snapshot carries the lease tables. A learner caught up
@@ -402,43 +465,93 @@ async fn an_installed_snapshot_carries_the_leases_and_their_keys() {
 
     // Leader: lease 100 (TTL 600) with two keys, then a key with no lease.
     let (mut leader, _) = open_sm(&dir.path().join("leader.redb")).await;
-    leader.apply(vec![grant(1, 100, 600, now)]).await.unwrap();
-    leader.apply(vec![leased_put(2, "a", 100), leased_put(3, "b", 100)]).await.unwrap();
-    leader.apply(vec![put_entry(4, "plain", "v")]).await.unwrap();
-    let snapshot = leader.get_snapshot_builder().await.build_snapshot().await.unwrap();
+    leader
+        .apply_entries(vec![grant(1, 100, 600, now)])
+        .await
+        .unwrap();
+    leader
+        .apply_entries(vec![leased_put(2, "a", 100), leased_put(3, "b", 100)])
+        .await
+        .unwrap();
+    leader
+        .apply_entries(vec![put_entry(4, "plain", "v")])
+        .await
+        .unwrap();
+    let snapshot = leader
+        .get_snapshot_builder()
+        .await
+        .build_snapshot()
+        .await
+        .unwrap();
 
     // Learner: a stale lease 999 of its own, with a key on it. A
     // snapshot that did not carry leases left it there (and left 100
     // missing).
     let (mut learner, mvcc) = open_sm(&dir.path().join("learner.redb")).await;
-    learner.apply(vec![grant(1, 999, 60, now), leased_put(2, "stale", 999)]).await.unwrap();
-    learner.install_snapshot(&snapshot.meta, snapshot.snapshot).await.unwrap();
+    learner
+        .apply_entries(vec![grant(1, 999, 60, now), leased_put(2, "stale", 999)])
+        .await
+        .unwrap();
+    learner
+        .install_snapshot(&snapshot.meta, snapshot.snapshot)
+        .await
+        .unwrap();
 
-    assert_eq!(mvcc.lease_list().await.unwrap(), vec![100], "the leader's leases, and only those");
-    let ttl = mvcc.lease_ttl(100, true, now).await.unwrap().expect("lease 100 on the learner");
-    assert_eq!((ttl.granted_ttl_secs, ttl.remaining_ttl_secs), (600, 600), "same deadline");
+    assert_eq!(
+        mvcc.lease_list().await.unwrap(),
+        vec![100],
+        "the leader's leases, and only those"
+    );
+    let ttl = mvcc
+        .lease_ttl(100, true, now)
+        .await
+        .unwrap()
+        .expect("lease 100 on the learner");
+    assert_eq!(
+        (ttl.granted_ttl_secs, ttl.remaining_ttl_secs),
+        (600, 600),
+        "same deadline"
+    );
     assert_eq!(ttl.keys, vec![b"a".to_vec(), b"b".to_vec()]);
     let snap = mvcc.engine().snapshot().await.unwrap();
     let rows = |t| snap.range(t, Bound::Unbounded, Bound::Unbounded, 0);
     assert_eq!(rows(TABLE_LEASE).await.unwrap().len(), 1);
-    assert_eq!(rows(TABLE_LEASE_KEYS).await.unwrap().len(), 2, "no stale lease_keys rows");
+    assert_eq!(
+        rows(TABLE_LEASE_KEYS).await.unwrap().len(),
+        2,
+        "no stale lease_keys rows"
+    );
     drop(snap);
 
     // Once it leads, expiry revokes lease 100: the keys go, as on the
     // other members.
-    let out = learner.apply(vec![entry(5, FastetcdLogEntry::LeaseRevoke { id: 100 })]).await.unwrap();
-    let FastetcdLogResponse::LeaseRevoke(r) = &out[0] else { panic!("{out:?}") };
+    let out = learner
+        .apply_entries(vec![entry(5, FastetcdLogEntry::LeaseRevoke { id: 100 })])
+        .await
+        .unwrap();
+    let FastetcdLogResponse::LeaseRevoke(r) = &out[0] else {
+        panic!("{out:?}")
+    };
     assert_eq!(r.deleted_keys, 2);
-    assert_eq!(visible_keys(&mvcc).await, 1, "only the key with no lease is left");
+    assert_eq!(
+        visible_keys(&mvcc).await,
+        1,
+        "only the key with no lease is left"
+    );
     assert!(mvcc.lease_list().await.unwrap().is_empty());
 
     // The next lease id it allocates follows the leader's, not its own.
-    let out = learner.apply(vec![grant(6, 0, 30, now)]).await.unwrap();
-    let FastetcdLogResponse::LeaseGrant(g) = &out[0] else { panic!("{out:?}") };
+    let out = learner
+        .apply_entries(vec![grant(6, 0, 30, now)])
+        .await
+        .unwrap();
+    let FastetcdLogResponse::LeaseGrant(g) = &out[0] else {
+        panic!("{out:?}")
+    };
     assert!(g.id > 100 && g.id != 999, "allocated {}", g.id);
 }
 
-fn put_bytes(index: u64, key: &[u8]) -> Entry<TypeConfig> {
+fn put_bytes(index: u64, key: &[u8]) -> openraft::alias::EntryOf<koris_raft::types::TypeConfig> {
     Entry {
         log_id: log_id(1, index),
         payload: EntryPayload::Normal(FastetcdLogEntry::Apply {
@@ -470,26 +583,61 @@ async fn an_install_clears_keys_at_and_above_64_ff_bytes() {
     // This member has both keys; the leader, which deleted and compacted
     // them away, has neither.
     let (mut member, member_mvcc) = open_sm(&dir.path().join("member.redb")).await;
-    member.apply(vec![put_bytes(1, &ff), put_bytes(2, &longer)]).await.unwrap();
-    assert_eq!(member_mvcc.range(&ff, b"", 0, 0, false, false).await.unwrap().kvs.len(), 1);
+    member
+        .apply_entries(vec![put_bytes(1, &ff), put_bytes(2, &longer)])
+        .await
+        .unwrap();
+    assert_eq!(
+        member_mvcc
+            .range(&ff, b"", 0, 0, false, false)
+            .await
+            .unwrap()
+            .kvs
+            .len(),
+        1
+    );
 
     let (mut leader, leader_mvcc) = open_sm(&dir.path().join("leader.redb")).await;
-    leader.apply(vec![put_bytes(1, &ff), put_bytes(2, &longer)]).await.unwrap();
+    leader
+        .apply_entries(vec![put_bytes(1, &ff), put_bytes(2, &longer)])
+        .await
+        .unwrap();
     let del = |index, key: &[u8]| Entry {
         log_id: log_id(1, index),
         payload: EntryPayload::Normal(FastetcdLogEntry::Apply {
-            mutations: vec![Mutation::DeleteRange { key: key.to_vec(), range_end: Vec::new(), prev_kv: false }],
+            mutations: vec![Mutation::DeleteRange {
+                key: key.to_vec(),
+                range_end: Vec::new(),
+                prev_kv: false,
+            }],
         }),
     };
-    leader.apply(vec![del(3, &ff), del(4, &longer), put_entry(5, "other", "v")]).await.unwrap();
+    leader
+        .apply_entries(vec![
+            del(3, &ff),
+            del(4, &longer),
+            put_entry(5, "other", "v"),
+        ])
+        .await
+        .unwrap();
     let compact = Entry {
         log_id: log_id(1, 6),
-        payload: EntryPayload::Normal(FastetcdLogEntry::Compact { rev: leader_mvcc.current_revision().await }),
+        payload: EntryPayload::Normal(FastetcdLogEntry::Compact {
+            rev: leader_mvcc.current_revision().await,
+        }),
     };
-    leader.apply(vec![compact]).await.unwrap();
-    let snapshot = leader.get_snapshot_builder().await.build_snapshot().await.unwrap();
+    leader.apply_entries(vec![compact]).await.unwrap();
+    let snapshot = leader
+        .get_snapshot_builder()
+        .await
+        .build_snapshot()
+        .await
+        .unwrap();
 
-    member.install_snapshot(&snapshot.meta, snapshot.snapshot).await.unwrap();
+    member
+        .install_snapshot(&snapshot.meta, snapshot.snapshot)
+        .await
+        .unwrap();
     for (what, key) in [("64 0xFF bytes", &ff), ("64 0xFF bytes and more", &longer)] {
         let got = member_mvcc
             .range(key, b"", 0, 0, false, false)
@@ -500,8 +648,11 @@ async fn an_install_clears_keys_at_and_above_64_ff_bytes() {
     assert_eq!(visible_keys(&member_mvcc).await, 1, "only `other`");
 
     // The key can be written again, as a new key.
-    member.apply(vec![put_bytes(7, &ff)]).await.unwrap();
-    let got = member_mvcc.range(&ff, b"", 0, 0, false, false).await.unwrap();
+    member.apply_entries(vec![put_bytes(7, &ff)]).await.unwrap();
+    let got = member_mvcc
+        .range(&ff, b"", 0, 0, false, false)
+        .await
+        .unwrap();
     assert_eq!(got.kvs.len(), 1);
     assert_eq!(got.kvs[0].version, 1, "a new generation, not the old one's");
 }

@@ -18,71 +18,13 @@ use koris_storage::redb_engine::RedbEngine;
 
 /// Minimal in-process "network" that errors on any peer message. A
 /// single-node cluster never sends peer messages once it's elected.
-#[derive(Clone)]
-struct NopNetwork;
-
-impl openraft::network::RaftNetworkFactory<TypeConfig> for NopNetwork {
-    type Network = NopNet;
-    async fn new_client(&mut self, _target: NodeId, _node: &openraft::BasicNode) -> Self::Network {
-        NopNet
-    }
-}
-
-struct NopNet;
-
-impl openraft::network::RaftNetwork<TypeConfig> for NopNet {
-    async fn append_entries(
-        &mut self,
-        _rpc: openraft::raft::AppendEntriesRequest<TypeConfig>,
-        _option: openraft::network::RPCOption,
-    ) -> Result<
-        openraft::raft::AppendEntriesResponse<NodeId>,
-        openraft::error::RPCError<NodeId, openraft::BasicNode, openraft::error::RaftError<NodeId>>,
-    > {
-        Err(openraft::error::RPCError::Network(
-            openraft::error::NetworkError::new(&std::io::Error::other(
-                "no network in single-node test",
-            )),
-        ))
-    }
-
-    async fn install_snapshot(
-        &mut self,
-        _rpc: openraft::raft::InstallSnapshotRequest<TypeConfig>,
-        _option: openraft::network::RPCOption,
-    ) -> Result<
-        openraft::raft::InstallSnapshotResponse<NodeId>,
-        openraft::error::RPCError<
-            NodeId,
-            openraft::BasicNode,
-            openraft::error::RaftError<NodeId, openraft::error::InstallSnapshotError>,
-        >,
-    > {
-        Err(openraft::error::RPCError::Network(
-            openraft::error::NetworkError::new(&std::io::Error::other(
-                "no network in single-node test",
-            )),
-        ))
-    }
-
-    async fn vote(
-        &mut self,
-        _rpc: openraft::raft::VoteRequest<NodeId>,
-        _option: openraft::network::RPCOption,
-    ) -> Result<
-        openraft::raft::VoteResponse<NodeId>,
-        openraft::error::RPCError<NodeId, openraft::BasicNode, openraft::error::RaftError<NodeId>>,
-    > {
-        Err(openraft::error::RPCError::Network(
-            openraft::error::NetworkError::new(&std::io::Error::other(
-                "no network in single-node test",
-            )),
-        ))
-    }
-}
+use koris_raft::network::OfflinePeers as NopNetwork;
 
 async fn wait_for_leader(
-    metrics_rx: &mut tokio::sync::watch::Receiver<RaftMetrics<NodeId, openraft::BasicNode>>,
+    metrics_rx: &mut openraft::alias::WatchReceiverOf<
+        TypeConfig,
+        RaftMetrics<koris_raft::types::TypeConfig>,
+    >,
 ) {
     // Tick the metrics channel until we see ourselves as Leader.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -106,7 +48,9 @@ async fn one_node_cluster_applies_entries_to_mvcc() {
     let path = dir.path().join("raft.redb");
     let engine = Arc::new(RedbEngine::open(&path).unwrap());
     let mvcc = MvccStore::open(engine).await.unwrap();
-    let sm = FastetcdStateMachine::open(mvcc.clone(), path.parent().unwrap().join("snapshots")).await.unwrap();
+    let sm = FastetcdStateMachine::open(mvcc.clone(), path.parent().unwrap().join("snapshots"))
+        .await
+        .unwrap();
     let log = MemLogStore::new();
 
     let config = Arc::new(
@@ -121,14 +65,16 @@ async fn one_node_cluster_applies_entries_to_mvcc() {
         .unwrap(),
     );
 
-    let raft = Raft::<TypeConfig>::new(1, config, NopNetwork, log, sm.clone())
+    let raft = Raft::<TypeConfig, _>::new(1, config, NopNetwork, log, sm.clone())
         .await
         .unwrap();
 
     // Bootstrap as a one-member cluster.
     let mut members: BTreeSet<NodeId> = BTreeSet::new();
     members.insert(1);
-    raft.initialize(members).await.unwrap();
+    raft.initialize(openraft::Membership::new_with_defaults(vec![members], []))
+        .await
+        .unwrap();
 
     let mut metrics_rx = raft.metrics();
     wait_for_leader(&mut metrics_rx).await;
@@ -161,3 +107,5 @@ async fn one_node_cluster_applies_entries_to_mvcc() {
     assert_eq!(out.kvs.len(), 1);
     assert_eq!(out.kvs[0].value, b"world");
 }
+
+use openraft::async_runtime::WatchReceiver as _;

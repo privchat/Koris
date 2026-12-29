@@ -39,14 +39,14 @@
 //! membership, auth, cluster id, start revision).
 
 use base64::Engine;
-use openraft::{Entry, EntryPayload};
+use openraft::EntryPayload;
 use serde_json::{json, Value};
 
-use koris_raft::{FastetcdLogEntry, TypeConfig};
+use koris_raft::FastetcdLogEntry;
 use koris_storage::mvcc::{Compare, CompareOp, CompareTarget, Mutation, NestedTxn, TxnOp};
 
 /// The requests in `entries` (the log from its first entry), in order.
-pub fn requests(entries: &[Entry<TypeConfig>]) -> Vec<Value> {
+pub fn requests(entries: &[openraft::alias::EntryOf<koris_raft::types::TypeConfig>]) -> Vec<Value> {
     let mut out = Vec::new();
     let mut leases = LeaseIds::default();
     for entry in entries {
@@ -88,7 +88,11 @@ fn push(entry: &FastetcdLogEntry, leases: &mut LeaseIds, out: &mut Vec<Value>) {
                 "failure": [],
             }})),
         },
-        FastetcdLogEntry::Txn { compares, success, failure } => {
+        FastetcdLogEntry::Txn {
+            compares,
+            success,
+            failure,
+        } => {
             if writes(success) || writes(failure) {
                 out.push(json!({ "txn": txn(compares, success, failure) }));
             }
@@ -132,7 +136,9 @@ fn b64(bytes: &[u8]) -> String {
 
 fn mutation(m: &Mutation) -> Value {
     match m {
-        Mutation::Put { key, value, lease, .. } => {
+        Mutation::Put {
+            key, value, lease, ..
+        } => {
             json!({ "put": { "key": b64(key), "value": b64(value), "lease": lease } })
         }
         Mutation::DeleteRange { key, range_end, .. } => {
@@ -157,7 +163,11 @@ fn op(op: &TxnOp) -> Value {
             "limit": r.limit,
         }}),
         TxnOp::Mutation(m) => mutation(m),
-        TxnOp::Txn(NestedTxn { compares, success, failure }) => {
+        TxnOp::Txn(NestedTxn {
+            compares,
+            success,
+            failure,
+        }) => {
             json!({ "txn": txn(compares, success, failure) })
         }
     }
@@ -205,13 +215,28 @@ pub fn cmd_persisted_requests(data_dir: &std::path::Path) -> anyhow::Result<()> 
 mod tests {
     use super::*;
     use koris_storage::mvcc::RangeOp;
-    use openraft::{CommittedLeaderId, LogId};
+    use openraft::{impls::leader_id_adv::LeaderId, LogId};
 
-    fn entry(index: u64, payload: EntryPayload<TypeConfig>) -> Entry<TypeConfig> {
-        Entry { log_id: LogId::new(CommittedLeaderId::new(1, 1), index), payload }
+    fn entry(
+        index: u64,
+        payload: openraft::alias::EntryPayloadOf<koris_raft::TypeConfig>,
+    ) -> openraft::alias::EntryOf<koris_raft::types::TypeConfig> {
+        openraft::Entry {
+            log_id: LogId::new(
+                LeaderId {
+                    term: 1,
+                    node_id: 1,
+                },
+                index,
+            ),
+            payload,
+        }
     }
 
-    fn normal(index: u64, e: FastetcdLogEntry) -> Entry<TypeConfig> {
+    fn normal(
+        index: u64,
+        e: FastetcdLogEntry,
+    ) -> openraft::alias::EntryOf<koris_raft::types::TypeConfig> {
         entry(index, EntryPayload::Normal(e))
     }
 
@@ -227,7 +252,10 @@ mod tests {
     }
 
     fn range(key: &[u8]) -> TxnOp {
-        TxnOp::Range(RangeOp { key: key.to_vec(), ..Default::default() })
+        TxnOp::Range(RangeOp {
+            key: key.to_vec(),
+            ..Default::default()
+        })
     }
 
     #[test]
@@ -235,7 +263,12 @@ mod tests {
         let log = vec![
             entry(0, EntryPayload::Blank),
             normal(1, FastetcdLogEntry::StartRevision),
-            normal(2, FastetcdLogEntry::Apply { mutations: vec![put(b"a", 0)] }),
+            normal(
+                2,
+                FastetcdLogEntry::Apply {
+                    mutations: vec![put(b"a", 0)],
+                },
+            ),
             normal(
                 3,
                 FastetcdLogEntry::Batch(vec![
@@ -284,13 +317,41 @@ mod tests {
 
     #[test]
     fn read_only_txns_are_left_out_as_etcd_never_logs_them() {
-        let nested_read = TxnOp::Txn(NestedTxn { compares: vec![], success: vec![range(b"x")], failure: vec![] });
-        let nested_write =
-            TxnOp::Txn(NestedTxn { compares: vec![], success: vec![], failure: vec![TxnOp::Mutation(put(b"x", 0))] });
+        let nested_read = TxnOp::Txn(NestedTxn {
+            compares: vec![],
+            success: vec![range(b"x")],
+            failure: vec![],
+        });
+        let nested_write = TxnOp::Txn(NestedTxn {
+            compares: vec![],
+            success: vec![],
+            failure: vec![TxnOp::Mutation(put(b"x", 0))],
+        });
         let log = vec![
-            normal(1, FastetcdLogEntry::Txn { compares: vec![], success: vec![range(b"a")], failure: vec![] }),
-            normal(2, FastetcdLogEntry::Txn { compares: vec![], success: vec![nested_read], failure: vec![] }),
-            normal(3, FastetcdLogEntry::Txn { compares: vec![], success: vec![], failure: vec![nested_write] }),
+            normal(
+                1,
+                FastetcdLogEntry::Txn {
+                    compares: vec![],
+                    success: vec![range(b"a")],
+                    failure: vec![],
+                },
+            ),
+            normal(
+                2,
+                FastetcdLogEntry::Txn {
+                    compares: vec![],
+                    success: vec![nested_read],
+                    failure: vec![],
+                },
+            ),
+            normal(
+                3,
+                FastetcdLogEntry::Txn {
+                    compares: vec![],
+                    success: vec![],
+                    failure: vec![nested_write],
+                },
+            ),
         ];
         let got = requests(&log);
         assert_eq!(got.len(), 1, "{got:?}");
@@ -299,7 +360,11 @@ mod tests {
 
     #[test]
     fn lease_grants_carry_the_id_apply_gives_them() {
-        let grant = |id| FastetcdLogEntry::LeaseGrant { id, ttl_secs: 10, now_unix: 0 };
+        let grant = |id| FastetcdLogEntry::LeaseGrant {
+            id,
+            ttl_secs: 10,
+            now_unix: 0,
+        };
         let log = vec![
             normal(1, grant(0)),
             normal(2, grant(0)),
@@ -312,15 +377,29 @@ mod tests {
             .iter()
             .map(|r| r.get("lease_grant").or(r.get("lease_revoke")).unwrap()["id"].clone())
             .collect();
-        assert_eq!(ids, vec![json!(1), json!(2), json!(100), json!(101), json!(50), json!(102), json!(2)]);
+        assert_eq!(
+            ids,
+            vec![
+                json!(1),
+                json!(2),
+                json!(100),
+                json!(101),
+                json!(50),
+                json!(102),
+                json!(2)
+            ]
+        );
     }
 
     /// The ids worked out here are the ones the store gives.
     #[tokio::test]
     async fn lease_ids_match_the_store() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = koris_storage::redb_engine::RedbEngine::open(dir.path().join("t.redb")).unwrap();
-        let mvcc = koris_storage::mvcc::MvccStore::open(std::sync::Arc::new(engine)).await.unwrap();
+        let engine =
+            koris_storage::redb_engine::RedbEngine::open(dir.path().join("t.redb")).unwrap();
+        let mvcc = koris_storage::mvcc::MvccStore::open(std::sync::Arc::new(engine))
+            .await
+            .unwrap();
         let mut ids = LeaseIds::default();
         for id in [0, 0, 7, 3, 0, 20, 0] {
             let applied = mvcc.apply_lease_grant(id, 10, 0).await.unwrap().id;

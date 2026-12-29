@@ -21,7 +21,7 @@
 | hyper | 1.9.0 |  |  | 1.13.1 |
 | hyper-util | 0.1.20 |  |  | 0.1.23 |
 | libc | 0.2.186 |  |  | 0.2.192 |
-| openraft | 0.9.24 |  |  | 0.10.2 |
+| openraft | 0.10.2 |  |  | 0.10.2 |
 | prometheus-client | 0.22.3 |  |  | 0.26.0 |
 | rand | 0.8.6, 0.9.4 |  |  | 0.10.5 |
 | rcgen | 0.13.2 |  |  | 0.14.12 |
@@ -45,7 +45,7 @@
 
 - REL-01 更新 Koris、独立 OpenRaft 和 msgtrans 锁中的 pin-project-lite 到 0.2.19，前两者的 validit 到 0.2.6，msgtrans 的 serde、serde_core、serde_derive 到 1.0.230。按照 msgtrans、validit、time 的最低要求声明 Rust 1.88。实际演练使用 stable，最低工具链另验。
 - REL-02 msgtrans 2.1.0 候选包含 533505f 的 CA 与 mTLS 能力。msgtrans-ffi 跟随版本且不发布。线上 2.0.0 缺少所需 API。日常开发仍使用已推送的 Git SHA。
-- REL-03 保持 OpenRaft 0.9.24 的代码、许可证和库名。包名改为 koris-openraft，固定精确版本，移除根工作区 patch。不要把带修复的依赖换回同版本上游。补丁来源见 vendor/openraft/FASTETCD.md。
+- REL-03 使用 crates.io 官方 openraft 和 openraft-legacy，均锁定 =0.10.2。后者仅用于分块快照接口适配。
 - REL-04 在同一父目录准备 koris、koris-client、koris-protocol 和 msgtrans 的候选工作树。执行 `python3 tools/package-rehearsal.py --recovery`。脚本将候选源码复制进临时工作区，用精确版本的路径依赖替换三处 Git 来源，交给 Cargo 的临时 registry 联合打包并验证。检查归一化 manifest，再用临时工作区源码编译 Release 执行恢复演练。归档输出在 target/rehearsal/package，仅供本地验证，不可直接上传。
 - REL-05 Kotlin 2.5.0、coroutines 1.11.0、serialization-json 1.13.0、io 0.5.0、tls 0.4.0、openssl 4.1.0-1、msgtrans 0.5.1。签名演练见 koris-kotlin/SPEC.md。
-- REL-06 区分已推送的 DR 基线与本地候选。正式上传前在干净提交核对所有权、名称、版本、许可、签名与校验清单，确认真实 registry 可解析。先发 msgtrans、koris-protocol、koris-openraft、koris-domain，再发 koris-client、koris-storage，最后发 koris-raft、koris-migrate、koris。每一步等待上游可解析，再替换实际清单中的 Git 来源并更新锁，运行 cargo publish --dry-run 和新项目安装测试。Maven Central 另验 org.privchat 权限与公钥可发现性。
+- REL-06 区分已推送的 DR 基线与本地候选。正式上传前在干净提交核对所有权、名称、版本、许可、签名与校验清单，确认真实 registry 可解析。先发 msgtrans、koris-protocol、koris-domain，再发 koris-client、koris-storage，最后发 koris-raft、koris-migrate、koris。每一步等待上游可解析，再替换实际清单中的 Git 来源并更新锁，运行 cargo publish --dry-run 和新项目安装测试。Maven Central 另验 org.privchat 权限与公钥可发现性。

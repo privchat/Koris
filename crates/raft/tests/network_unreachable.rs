@@ -9,13 +9,18 @@ use std::time::Duration;
 
 use koris_raft::network::{unreachable_backoff, PeerNetworkFactory};
 use koris_raft::types::TypeConfig;
-use openraft::error::RPCError;
-use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
+use openraft::errors::RPCError;
+use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
 use openraft::raft::AppendEntriesRequest;
 use tokio::sync::RwLock;
 
 fn heartbeat() -> AppendEntriesRequest<TypeConfig> {
-    AppendEntriesRequest { vote: Default::default(), prev_log_id: None, entries: vec![], leader_commit: None }
+    AppendEntriesRequest {
+        vote: openraft::Vote::new(1, 1),
+        prev_log_id: None,
+        entries: vec![],
+        leader_commit: None,
+    }
 }
 
 /// A local port with nothing listening on it.
@@ -37,6 +42,9 @@ async fn a_member_nothing_listens_for_is_unreachable() {
             other => panic!("attempt {attempt}: want Unreachable, got {other:?}"),
         }
     }
-    let waits: Vec<u64> = unreachable_backoff().take(6).map(|d| d.as_millis() as u64).collect();
+    let waits: Vec<u64> = unreachable_backoff()
+        .take(6)
+        .map(|d| d.as_millis() as u64)
+        .collect();
     assert_eq!(waits, [100, 200, 400, 500, 500, 500]);
 }

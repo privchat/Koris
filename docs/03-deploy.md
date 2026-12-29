@@ -488,14 +488,8 @@ is being made durable and applied, the writes that arrive queue on the
 leader, and the moment it is answered they are proposed together as
 one raft entry, written and synced once. A
 burst of writes pays about one fsync, not one each; a lone write pays
-one. (openraft 0.9 appends one entry at a time and waits for its fsync,
-so the batch is where writes are grouped.) On a multi-member cluster the
-leader sends an entry to the followers while its own fsync runs (since
-1.32, #97, a patch to the vendored openraft, `vendor/openraft/
-FASTETCD.md`): a lone write costs about one fsync, as in etcd, not the
-leader's and then a follower's in series (3 members, every fsync 200 ms:
-~230 ms, was ~435 ms). A write still commits only on a quorum of durable
-copies, and no member applies an entry before its own log holds it. A batch takes everything that
+one. A successful write needs a durable quorum. A member waits for its
+own WAL before applying entries. A batch takes everything that
 queued, up to 4096 writes or 512 KiB, so with a thousand clients waiting
 one fsync carries hundreds of writes, not at most 256 as before 1.17
 (#94). A follower behind is sent the log in AppendEntries of at most
@@ -808,26 +802,17 @@ while auth is on), it hands leadership to another voter, as etcd's
 1. the leader holds new proposals, waits for those already in flight to
    be answered, and waits until the target's log holds everything it has
    appended;
-2. it asks every other voter, over the `TransferLeader` peer RPC, to
-   stop refusing votes by its leader lease (for that leader's vote only,
-   for twice the lease), and does the same itself; a quorum with the
-   target must accept, or nothing more happens. If the leader's log moved
-   meanwhile (a lease expiry or a compaction, which do not go through
-   the held proposals), back to 1: a member holding an entry the target
-   lacks would refuse its votes (1.44.2, #237);
-3. it asks the target, which starts an election at the next term;
-4. it answers once the target leads.
+2. Koris checks the target and invokes the OpenRaft 0.10.2 transfer
+   trigger over the authenticated peer channel;
+3. it reports success only after observing the target lead. A timeout
+   leaves the outcome uncertain. Check current leadership before retrying.
 
-The election is an ordinary raft election: a member grants it only if
-its log is no newer than the target's. Writes wait through it (well
-under a second on a healthy cluster); none is lost. Errors as etcd's:
-`etcdserver: bad leader transferee` (not a voter, or a member older than
-1.36), `etcdserver: request timed out, leader transfer took too long`
-(the target did not catch up or win within 5 s + 2x `--election-timeout`).
-A member older than 1.36 keeps its lease; while the leader and the
-target are still a quorum without it, the transfer works. openraft 0.9
-has no leader transfer: the lease waiver is a patch to the vendored copy
-(`vendor/openraft/FASTETCD.md`). Before stopping a leader on purpose,
+Peer handshakes use KRP v2. To upgrade from KRP v1, drain all writes,
+back up each stopped member, replace every binary, then start a quorum
+and verify leadership and acknowledged data before admitting clients.
+Do not mix peer versions or open upgraded directories with an old binary.
+
+Before stopping a leader on purpose,
 move leadership off it first: the others then do not wait out
 `--election-timeout`.
 
@@ -1038,42 +1023,23 @@ follower cannot decode the refusal); the write is refused either way.
 
 ### Timeouts and slow disks
 
-A leader whose WAL fsync has been running for a heartbeat interval sends
-nothing to its followers, heartbeats included, until it completes (#103;
-since 1.32 a shorter fsync no longer holds replication back, #97, but a
-longer one is treated as a stall, as every fsync was before). If one fsync
-takes longer than the followers' election timeout, plus openraft's leader
-lease, they elect a new leader.
-With the defaults (`--heartbeat-interval 250`, `--election-timeout 1000`)
-that is a stall of about 3–4 s. Each election pauses writes for a few
-seconds. etcd behaves the same way and has the same remedy:
+OpenRaft 0.10.2 can send heartbeats while a local WAL flush is in
+progress. A six-second injected fsync delay on the leader did not force
+an election with a 250 ms heartbeat and a one-second election timeout.
+Scheduler stalls and actual loss of quorum can still interrupt service.
 
-- Read the longest fsync each member has seen, `fastetcd_wal_fsync_max_seconds`.
-  Look for the `slow raft WAL fdatasync` warnings, which name the
-  election timeout when an fsync outlasted it.
-- Set `--election-timeout` above the longest stall, on every member
-  (`ETCD_ELECTION_TIMEOUT` works too). A follower then waits longer before
-  it notices a leader that is really gone: that is the trade.
-- `--replication-timeout` (since 1.35.2, #167; default: the election
-  timeout) is how long the leader waits for one AppendEntries to be sent,
-  appended and fsynced by a follower before sending it again. A follower
-  whose fsync takes longer than this never catches up while writes go
-  on: each request with new entries times out, is resent, and the
-  follower fsyncs again. Before 1.35.2 this was the heartbeat interval
-  (250 ms), so a member on a slow disk could fall behind for good. A long
-  value costs little: a follower in the middle of its fsync could not
-  answer sooner anyway, and while it waits for that fsync it cannot call
-  an election (heartbeats to it queue behind the request meanwhile).
-
-**A peer that stops answering** (since 1.35.3, #168). Every connection
-to another member has a dial timeout (TCP connect, TLS handshake and
-HTTP/2 setup) and an HTTP/2 ping every second, idle or not; both give up after 1 s plus
-`--election-timeout` (etcd's peer dial timeout), so 2 s by default. A
-member that lost power, or whose connection died without a reset, then
-fails the calls waiting on it (a forwarded write or read, a lease
-TimeToLive, a membership change) within that time, and the next call
-dials again; before, they waited for the operating system's TCP timeout
-(minutes).
+- Check WAL sync latency and follower replication progress together.
+- Set the election timeout for the observed gaps in heartbeat delivery.
+- The data-bearing AppendEntries budget defaults to the election timeout.
+  Set `--replication-timeout` above normal end-to-end follower flush latency.
+  Empty heartbeats keep their own budget. Confirm a lagging follower
+  catches up while writes continue.
+- Snapshot installation has a separate 30-second RPC budget. After a
+  segment mismatch the sender must restart at offset zero.
+- A newly elected leader can temporarily lack a quorum lease. Koris
+  permits one more submission after a fresh quorum check only for a
+  definitive pre-append lease rejection. Reconcile uncertain outcomes
+  before a client retries a non-idempotent operation.
 
 **A member that is down** (since 1.44.6, #226). The leader replicates to
 a member it cannot reach (its connection refused or lost, or no dial)

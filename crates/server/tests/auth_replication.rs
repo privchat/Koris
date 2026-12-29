@@ -14,27 +14,27 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::http::HeaderValue as MetadataValue;
+use koris_domain::{Code, Request, Status};
 use openraft::{Config, Raft, SnapshotPolicy};
 use tempfile::TempDir;
 use tokio::sync::RwLock;
 use tokio::time::{sleep, Instant};
-use axum::http::HeaderValue as MetadataValue;
-use koris_domain::{Code, Request, Status};
 
-use koris_domain::permissions;
-use koris_domain::api as pb;
+use domain::AdminClient;
 use domain::AuthClient;
 use domain::KvClient;
-use koris_domain::admin as apb;
-use domain::AdminClient;
-use koris_raft::kv_log_store::KvLogStore;
-use koris_raft::network::{PeerNetworkFactory, PeerEndpoints, RaftPeerService};
-use koris_raft::types::{NodeId, TypeConfig};
-use koris_raft::FastetcdStateMachine;
 use koris::server::auth::{AuthInterceptor, AuthService};
 use koris::server::auth_sync::AdminService;
 use koris::server::kv::KvService;
 use koris::server::ServerState;
+use koris_domain::admin as apb;
+use koris_domain::api as pb;
+use koris_domain::permissions;
+use koris_raft::kv_log_store::KvLogStore;
+use koris_raft::network::{PeerEndpoints, PeerNetworkFactory, RaftPeerService};
+use koris_raft::types::{NodeId, TypeConfig};
+use koris_raft::FastetcdStateMachine;
 use koris_storage::mvcc::auth::AuthOp;
 use koris_storage::mvcc::MvccStore;
 use koris_storage::redb_engine::RedbEngine;
@@ -47,7 +47,7 @@ struct Node {
     peer_url: String,
     client: String,
     peers: PeerEndpoints,
-    raft: Raft<TypeConfig>,
+    raft: koris_raft::KorisRaft,
     state: Arc<ServerState>,
 }
 
@@ -55,7 +55,7 @@ struct Node {
 /// `AuthSync` (answers `Unimplemented`), everything else is real.
 struct OlderPeer(RaftPeerService);
 
-use koris_raft::peer::{RaftPeer,PeerError};
+use koris_raft::peer::{PeerError, RaftPeer};
 type R = Result<Vec<u8>, PeerError>;
 
 #[async_trait::async_trait]
@@ -160,7 +160,9 @@ async fn start_node(id: NodeId, opts: Opts) -> Node {
     let engine: Arc<dyn koris_storage::KvStore> =
         Arc::new(RedbEngine::open(dir.path().join("data.redb")).unwrap());
     let mvcc = MvccStore::open(engine.clone()).await.unwrap();
-    let sm = FastetcdStateMachine::open(mvcc, dir.path().join("snapshots")).await.unwrap();
+    let sm = FastetcdStateMachine::open(mvcc, dir.path().join("snapshots"))
+        .await
+        .unwrap();
     let log = KvLogStore::new(engine);
 
     let mut config = Config {
@@ -178,34 +180,43 @@ async fn start_node(id: NodeId, opts: Opts) -> Node {
     let config = Arc::new(config.validate().unwrap());
 
     let peers: PeerEndpoints = Arc::new(RwLock::new(HashMap::new()));
-    let raft = Raft::<TypeConfig>::new(
+    let raft = Raft::<TypeConfig, _>::new(
         id,
         config,
-        PeerNetworkFactory::with_config(peers.clone(),koris_raft::PeerConfig::local(id)),
+        PeerNetworkFactory::with_config(peers.clone(), koris_raft::PeerConfig::local(id)),
         log,
         sm.clone(),
     )
     .await
     .unwrap();
-    let forwarder = koris_raft::WriteForwarder::with_config(peers.clone(),koris_raft::PeerConfig::local(id));
+    let forwarder =
+        koris_raft::WriteForwarder::with_config(peers.clone(), koris_raft::PeerConfig::local(id));
     let state = Arc::new(ServerState::new(raft.clone(), sm, 7, id, forwarder));
 
     let peer_service = RaftPeerService::new(raft.clone(), state.sm.mvcc().clone());
     let peer_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let peer_url = format!("http://{}", peer_listener.local_addr().unwrap());
-    let rpc_addr=peer_listener.local_addr().unwrap(); drop(peer_listener);
+    let rpc_addr = peer_listener.local_addr().unwrap();
+    drop(peer_listener);
     tokio::spawn(async move {
         if opts.lag_auth_sync > 0 {
-            let peer = LaggingPeer { inner: peer_service, lag: std::sync::Mutex::new((opts.lag_auth_sync, None)) };
-            koris_raft::serve_peer(rpc_addr,koris_raft::PeerConfig::local(id),peer)
+            let peer = LaggingPeer {
+                inner: peer_service,
+                lag: std::sync::Mutex::new((opts.lag_auth_sync, None)),
+            };
+            koris_raft::serve_peer(rpc_addr, koris_raft::PeerConfig::local(id), peer)
                 .await
                 .unwrap();
         } else if opts.older {
-            koris_raft::serve_peer(rpc_addr,koris_raft::PeerConfig::local(id),OlderPeer(peer_service))
-                .await
-                .unwrap();
+            koris_raft::serve_peer(
+                rpc_addr,
+                koris_raft::PeerConfig::local(id),
+                OlderPeer(peer_service),
+            )
+            .await
+            .unwrap();
         } else {
-            koris_raft::serve_peer(rpc_addr,koris_raft::PeerConfig::local(id),peer_service)
+            koris_raft::serve_peer(rpc_addr, koris_raft::PeerConfig::local(id), peer_service)
                 .await
                 .unwrap();
         }
@@ -215,15 +226,22 @@ async fn start_node(id: NodeId, opts: Opts) -> Node {
     let kv = KvService::new(state.clone());
     let auth = AuthService::new(state.clone());
     let admin = AdminService::new(state.clone());
-    let mut services=axum::http::Extensions::new();
+    let mut services = axum::http::Extensions::new();
     services.insert(kv);
     services.insert(auth);
     services.insert(interceptor);
     services.insert(admin);
-    let client=crate::domain::register(services);
+    let client = crate::domain::register(services);
 
-
-    Node { _dir: dir, id, peer_url, client, peers, raft, state }
+    Node {
+        _dir: dir,
+        id,
+        peer_url,
+        client,
+        peers,
+        raft,
+        state,
+    }
 }
 
 /// Tell every node where every other node's peer port is.
@@ -268,12 +286,19 @@ async fn cluster(n: u64, voters: u64, opts: impl Fn(NodeId) -> Opts) -> Vec<Node
     }
     nodes[0].raft.initialize(members).await.unwrap();
     wait_for("a leader", || {
-        nodes.iter().all(|x| x.raft.metrics().borrow().current_leader.is_some())
+        nodes
+            .iter()
+            .all(|x| x.raft.metrics().borrow_watched().current_leader.is_some())
     })
     .await;
     // Membership committed, so a change is not refused as "already
     // undergoing a configuration change" (#44).
-    let leader = nodes[0].raft.metrics().borrow().current_leader.unwrap();
+    let leader = nodes[0]
+        .raft
+        .metrics()
+        .borrow_watched()
+        .current_leader
+        .unwrap();
     let leader = nodes.iter().find(|x| x.id == leader).unwrap();
     leader
         .raft
@@ -285,18 +310,29 @@ async fn cluster(n: u64, voters: u64, opts: impl Fn(NodeId) -> Opts) -> Vec<Node
 }
 
 fn leader_of(nodes: &[Node]) -> &Node {
-    let id = nodes[0].raft.metrics().borrow().current_leader.unwrap();
+    let id = nodes[0]
+        .raft
+        .metrics()
+        .borrow_watched()
+        .current_leader
+        .unwrap();
     nodes.iter().find(|n| n.id == id).unwrap()
 }
 
 fn a_follower_of(nodes: &[Node]) -> &Node {
-    let id = nodes[0].raft.metrics().borrow().current_leader.unwrap();
+    let id = nodes[0]
+        .raft
+        .metrics()
+        .borrow_watched()
+        .current_leader
+        .unwrap();
     nodes.iter().find(|n| n.id != id).unwrap()
 }
 
 fn with_token<T>(req: T, token: &str) -> Request<T> {
     let mut r = Request::new(req);
-    r.metadata_mut().insert("token", MetadataValue::try_from(token).unwrap());
+    r.metadata_mut()
+        .insert("token", MetadataValue::try_from(token).unwrap());
     r
 }
 
@@ -307,16 +343,25 @@ async fn auth_client(n: &Node) -> AuthClient {
 /// root (root role), and alice with read on `config/`, then auth on.
 async fn configure_auth(n: &Node) -> Result<(), Status> {
     let mut c = auth_client(n).await;
-    c.role_add(pb::AuthRoleAddRequest { name: "root".into() }).await?;
+    c.role_add(pb::AuthRoleAddRequest {
+        name: "root".into(),
+    })
+    .await?;
     c.user_add(pb::AuthUserAddRequest {
         name: "root".into(),
         password: "rootpw".into(),
         ..Default::default()
     })
     .await?;
-    c.user_grant_role(pb::AuthUserGrantRoleRequest { user: "root".into(), role: "root".into() })
-        .await?;
-    c.role_add(pb::AuthRoleAddRequest { name: "config".into() }).await?;
+    c.user_grant_role(pb::AuthUserGrantRoleRequest {
+        user: "root".into(),
+        role: "root".into(),
+    })
+    .await?;
+    c.role_add(pb::AuthRoleAddRequest {
+        name: "config".into(),
+    })
+    .await?;
     c.role_grant_permission(pb::AuthRoleGrantPermissionRequest {
         name: "config".into(),
         perm: Some(permissions::Permission {
@@ -332,8 +377,11 @@ async fn configure_auth(n: &Node) -> Result<(), Status> {
         ..Default::default()
     })
     .await?;
-    c.user_grant_role(pb::AuthUserGrantRoleRequest { user: "alice".into(), role: "config".into() })
-        .await?;
+    c.user_grant_role(pb::AuthUserGrantRoleRequest {
+        user: "alice".into(),
+        role: "config".into(),
+    })
+    .await?;
     c.auth_enable(pb::AuthEnableRequest {}).await?;
     Ok(())
 }
@@ -341,14 +389,21 @@ async fn configure_auth(n: &Node) -> Result<(), Status> {
 async fn login(n: &Node, name: &str, password: &str) -> Result<String, Status> {
     auth_client(n)
         .await
-        .authenticate(pb::AuthenticateRequest { name: name.into(), password: password.into() })
+        .authenticate(pb::AuthenticateRequest {
+            name: name.into(),
+            password: password.into(),
+        })
         .await
         .map(|r| r.into_inner().token)
 }
 
 async fn get(n: &Node, token: Option<&str>, key: &str) -> Result<pb::RangeResponse, Status> {
     let mut kv = KvClient::connect(n.client.clone()).await.unwrap();
-    let req = pb::RangeRequest { key: key.as_bytes().to_vec(), serializable: true, ..Default::default() };
+    let req = pb::RangeRequest {
+        key: key.as_bytes().to_vec(),
+        serializable: true,
+        ..Default::default()
+    };
     let req = match token {
         Some(t) => with_token(req, t),
         None => Request::new(req),
@@ -359,7 +414,11 @@ async fn get(n: &Node, token: Option<&str>, key: &str) -> Result<pb::RangeRespon
 async fn put(n: &Node, token: &str, key: &str) -> Result<(), Status> {
     let mut kv = KvClient::connect(n.client.clone()).await.unwrap();
     kv.put(with_token(
-        pb::PutRequest { key: key.as_bytes().to_vec(), value: b"v".to_vec(), ..Default::default() },
+        pb::PutRequest {
+            key: key.as_bytes().to_vec(),
+            value: b"v".to_vec(),
+            ..Default::default()
+        },
         token,
     ))
     .await
@@ -369,11 +428,20 @@ async fn put(n: &Node, token: &str, key: &str) -> Result<(), Status> {
 /// `UserList` on `n`, as root once auth is on (it needs root, #31).
 async fn users(n: &Node) -> Vec<String> {
     let req = if n.state.auth.is_enabled() {
-        with_token(pb::AuthUserListRequest {}, &login(n, "root", "rootpw").await.unwrap())
+        with_token(
+            pb::AuthUserListRequest {},
+            &login(n, "root", "rootpw").await.unwrap(),
+        )
     } else {
         Request::new(pb::AuthUserListRequest {})
     };
-    auth_client(n).await.user_list(req).await.unwrap().into_inner().users
+    auth_client(n)
+        .await
+        .user_list(req)
+        .await
+        .unwrap()
+        .into_inner()
+        .users
 }
 
 async fn wait_enabled(nodes: &[Node]) {
@@ -393,7 +461,12 @@ async fn a_change_made_on_one_member_is_enforced_on_every_member() {
 
     for n in &nodes {
         let err = get(n, None, "config/a").await.unwrap_err();
-        assert_eq!(err.code(), Code::InvalidArgument, "member {}: {err:?}", n.id);
+        assert_eq!(
+            err.code(),
+            Code::InvalidArgument,
+            "member {}: {err:?}",
+            n.id
+        );
         let mut u = users(n).await;
         u.sort();
         assert_eq!(u, vec!["alice", "root"], "member {}", n.id);
@@ -412,10 +485,18 @@ async fn a_change_made_on_one_member_is_enforced_on_every_member() {
         // root's too: it is used on another member below, and a member
         // knows a token only once it has applied its Authenticate.
         let t = root.clone();
-        wait_for("root's token replicated", || auth.user_for_token(&t).is_some()).await;
+        wait_for("root's token replicated", || {
+            auth.user_for_token(&t).is_some()
+        })
+        .await;
         get(n, Some(&alice), "config/a").await.unwrap();
         let err = get(n, Some(&alice), "secret/a").await.unwrap_err();
-        assert_eq!(err.code(), Code::PermissionDenied, "member {}: {err:?}", n.id);
+        assert_eq!(
+            err.code(),
+            Code::PermissionDenied,
+            "member {}: {err:?}",
+            n.id
+        );
     }
 
     // Revoking the grant on another member takes effect everywhere.
@@ -423,7 +504,10 @@ async fn a_change_made_on_one_member_is_enforced_on_every_member() {
     auth_client(other)
         .await
         .user_revoke_role(with_token(
-            pb::AuthUserRevokeRoleRequest { name: "alice".into(), role: "config".into() },
+            pb::AuthUserRevokeRoleRequest {
+                name: "alice".into(),
+                role: "config".into(),
+            },
             &root,
         ))
         .await
@@ -442,7 +526,12 @@ async fn a_change_made_on_one_member_is_enforced_on_every_member() {
     // Deleting alice revokes her token on every member.
     auth_client(issuer)
         .await
-        .user_delete(with_token(pb::AuthUserDeleteRequest { name: "alice".into() }, &root))
+        .user_delete(with_token(
+            pb::AuthUserDeleteRequest {
+                name: "alice".into(),
+            },
+            &root,
+        ))
         .await
         .unwrap();
     for n in &nodes {
@@ -454,7 +543,10 @@ async fn a_change_made_on_one_member_is_enforced_on_every_member() {
 
 #[tokio::test]
 async fn a_learner_caught_up_by_a_snapshot_gets_the_auth_state() {
-    let opts = Opts { snapshot_every: Some(20), ..Default::default() };
+    let opts = Opts {
+        snapshot_every: Some(20),
+        ..Default::default()
+    };
     let nodes = cluster(1, 1, |_| opts).await;
     let leader = &nodes[0];
     configure_auth(leader).await.unwrap();
@@ -463,11 +555,11 @@ async fn a_learner_caught_up_by_a_snapshot_gets_the_auth_state() {
         put(leader, &root, &format!("config/{i:03}")).await.unwrap();
     }
     wait_for("the leader to snapshot and purge its log", || {
-        let m = leader.raft.metrics().borrow().clone();
+        let m = leader.raft.metrics().borrow_watched().clone();
         m.snapshot.is_some() && m.purged.is_some_and(|p| p.index > 10)
     })
     .await;
-    let snap = leader.raft.metrics().borrow().snapshot.unwrap();
+    let snap = leader.raft.metrics().borrow_watched().snapshot.unwrap();
 
     let learner = start_node(2, opts).await;
     connect(&[leader, &learner]).await;
@@ -477,7 +569,12 @@ async fn a_learner_caught_up_by_a_snapshot_gets_the_auth_state() {
         .await
         .unwrap();
     wait_for("the learner to install the snapshot", || {
-        learner.raft.metrics().borrow().snapshot.is_some_and(|s| s.index >= snap.index)
+        learner
+            .raft
+            .metrics()
+            .borrow_watched()
+            .snapshot
+            .is_some_and(|s| s.index >= snap.index)
     })
     .await;
 
@@ -494,7 +591,10 @@ async fn a_learner_caught_up_by_a_snapshot_gets_the_auth_state() {
     let alice = login(leader, "alice", "pw").await.unwrap();
     let auth = learner.state.auth.clone();
     let t = alice.clone();
-    wait_for("token replicated to the learner", || auth.user_for_token(&t).is_some()).await;
+    wait_for("token replicated to the learner", || {
+        auth.user_for_token(&t).is_some()
+    })
+    .await;
     get(&learner, Some(&alice), "config/000").await.unwrap();
 }
 
@@ -514,7 +614,11 @@ async fn an_unreachable_member_refuses_auth_changes_until_it_is_back() {
 
 #[tokio::test]
 async fn an_older_member_refuses_auth_changes() {
-    let nodes = cluster(3, 3, |id| Opts { older: id == 3, ..Default::default() }).await;
+    let nodes = cluster(3, 3, |id| Opts {
+        older: id == 3,
+        ..Default::default()
+    })
+    .await;
     let err = configure_auth(&nodes[0]).await.unwrap_err();
     assert_eq!(err.code(), Code::Unavailable, "{err:?}");
     assert!(err.message().contains("older"), "{err:?}");
@@ -522,9 +626,13 @@ async fn an_older_member_refuses_auth_changes() {
 
     // KV writes are unaffected.
     let mut kv = KvClient::connect(nodes[0].client.clone()).await.unwrap();
-    kv.put(pb::PutRequest { key: b"k".to_vec(), value: b"v".to_vec(), ..Default::default() })
-        .await
-        .unwrap();
+    kv.put(pb::PutRequest {
+        key: b"k".to_vec(),
+        value: b"v".to_vec(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -552,14 +660,23 @@ async fn diverged_members_are_refused_until_one_is_adopted() {
             .role_add(pb::AuthRoleAddRequest { name: "r".into() })
             .await
             .unwrap_err();
-        assert_eq!(err.code(), Code::FailedPrecondition, "member {}: {err:?}", n.id);
+        assert_eq!(
+            err.code(),
+            Code::FailedPrecondition,
+            "member {}: {err:?}",
+            n.id
+        );
         assert!(err.message().contains("auth adopt"), "{err:?}");
         assert!(n.state.auth_gate.diverged(&n.state.auth));
     }
 
     // `auth members` shows who holds what.
     let mut admin = AdminClient::connect(nodes[0].client.clone()).await.unwrap();
-    let m = admin.auth_members(apb::AuthMembersRequest {}).await.unwrap().into_inner();
+    let m = admin
+        .auth_members(apb::AuthMembersRequest {})
+        .await
+        .unwrap()
+        .into_inner();
     assert!(!m.identical);
     assert_eq!(m.members.len(), 3);
     let two = m.members.iter().find(|x| x.member_id == 2).unwrap();
@@ -567,15 +684,26 @@ async fn diverged_members_are_refused_until_one_is_adopted() {
     assert_eq!(two.version, env!("CARGO_PKG_VERSION"));
 
     // Adopt member 1's (empty) state everywhere.
-    admin.auth_adopt(apb::AuthAdoptRequest { member_id: 1 }).await.unwrap();
+    admin
+        .auth_adopt(apb::AuthAdoptRequest { member_id: 1 })
+        .await
+        .unwrap();
     for n in &nodes {
         let deadline = Instant::now() + Duration::from_secs(30);
         while !users(n).await.is_empty() {
-            assert!(Instant::now() < deadline, "member {} still has mallory", n.id);
+            assert!(
+                Instant::now() < deadline,
+                "member {} still has mallory",
+                n.id
+            );
             sleep(Duration::from_millis(50)).await;
         }
     }
-    let m = admin.auth_members(apb::AuthMembersRequest {}).await.unwrap().into_inner();
+    let m = admin
+        .auth_members(apb::AuthMembersRequest {})
+        .await
+        .unwrap()
+        .into_inner();
     assert!(m.identical, "{m:?}");
 
     // Replication works from here on.
@@ -584,7 +712,11 @@ async fn diverged_members_are_refused_until_one_is_adopted() {
     // No member still reports divergence (the metric), including those
     // that made no auth change since the adopt.
     for n in &nodes {
-        assert!(!n.state.auth_gate.diverged(&n.state.auth), "member {}", n.id);
+        assert!(
+            !n.state.auth_gate.diverged(&n.state.auth),
+            "member {}",
+            n.id
+        );
     }
 }
 
@@ -599,7 +731,10 @@ async fn adopt_needs_root_while_auth_is_on() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::PermissionDenied, "{err:?}");
-    let err = admin.auth_members(apb::AuthMembersRequest {}).await.unwrap_err();
+    let err = admin
+        .auth_members(apb::AuthMembersRequest {})
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
     let root = login(&nodes[0], "root", "rootpw").await.unwrap();
     admin
@@ -618,18 +753,31 @@ async fn adopt_needs_root_while_auth_is_on() {
 async fn a_member_behind_by_an_entry_is_not_divergence() {
     // Member 3 answers two surveys late: the one after the first change
     // still shows the tables before it.
-    let nodes = cluster(3, 3, |id| Opts { lag_auth_sync: if id == 3 { 2 } else { 0 }, ..Opts::default() }).await;
+    let nodes = cluster(3, 3, |id| Opts {
+        lag_auth_sync: if id == 3 { 2 } else { 0 },
+        ..Opts::default()
+    })
+    .await;
     for (i, n) in nodes.iter().enumerate() {
         auth_client(n)
             .await
-            .role_add(pb::AuthRoleAddRequest { name: format!("r{i}") })
+            .role_add(pb::AuthRoleAddRequest {
+                name: format!("r{i}"),
+            })
             .await
             .unwrap_or_else(|e| panic!("auth change {i} through member {}: {e:?}", n.id));
     }
     for n in &nodes {
-        assert!(!n.state.auth_gate.diverged(&n.state.auth), "member {} thinks members diverged", n.id);
+        assert!(
+            !n.state.auth_gate.diverged(&n.state.auth),
+            "member {} thinks members diverged",
+            n.id
+        );
     }
 }
 
 mod domain;
-#[allow(unused_imports)] use domain::ReadMessage;
+#[allow(unused_imports)]
+use domain::ReadMessage;
+
+use openraft::async_runtime::WatchReceiver as _;

@@ -47,7 +47,12 @@ struct Query {
 
 fn parse_query(raw: Option<String>) -> Query {
     let mut q = Query::default();
-    for pair in raw.as_deref().unwrap_or("").split('&').filter(|p| !p.is_empty()) {
+    for pair in raw
+        .as_deref()
+        .unwrap_or("")
+        .split('&')
+        .filter(|p| !p.is_empty())
+    {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         let v = percent_decode(v);
         match k {
@@ -97,7 +102,12 @@ fn alarms(state: &ServerState) -> Vec<&'static str> {
 }
 
 fn has_leader(state: &ServerState) -> bool {
-    state.raft.metrics().borrow().current_leader.is_some()
+    state
+        .raft
+        .metrics()
+        .borrow_watched()
+        .current_leader
+        .is_some()
 }
 
 /// A keys-only, one-key Range, as etcd's health read: linearizable (the
@@ -114,7 +124,12 @@ async fn read(state: &ServerState, serializable: bool) -> Result<(), String> {
                 keys_only: true,
                 count_only: false,
             };
-            if state.linearize_read(&probe).await.map_err(|s| s.message().to_string())?.is_some() {
+            if state
+                .linearize_read(&probe)
+                .await
+                .map_err(|s| s.message().to_string())?
+                .is_some()
+            {
                 return Ok(());
             }
         }
@@ -133,18 +148,29 @@ async fn read(state: &ServerState, serializable: bool) -> Result<(), String> {
 }
 
 /// `/health`'s verdict: `Ok(())`, or the reason.
-pub async fn health(state: &ServerState, exclude: &HashSet<String>, serializable: bool) -> Result<(), String> {
+pub async fn health(
+    state: &ServerState,
+    exclude: &HashSet<String>,
+    serializable: bool,
+) -> Result<(), String> {
     if let Some(alarm) = alarms(state).into_iter().find(|a| !exclude.contains(*a)) {
         return Err(format!("ALARM {alarm}"));
     }
     if !serializable && !has_leader(state) {
         return Err("RAFT NO LEADER".to_string());
     }
-    read(state, serializable).await.map_err(|e| format!("RANGE ERROR:{e}"))
+    read(state, serializable)
+        .await
+        .map_err(|e| format!("RANGE ERROR:{e}"))
 }
 
 const LIVEZ: &[&str] = &["serializable_read"];
-const READYZ: &[&str] = &["data_corruption", "serializable_read", "linearizable_read", "non_learner"];
+const READYZ: &[&str] = &[
+    "data_corruption",
+    "serializable_read",
+    "linearizable_read",
+    "non_learner",
+];
 
 async fn check(state: &ServerState, name: &str) -> Result<(), String> {
     match name {
@@ -158,8 +184,12 @@ async fn check(state: &ServerState, name: &str) -> Result<(), String> {
         "serializable_read" => read(state, true).await,
         "linearizable_read" => read(state, false).await,
         "non_learner" => {
-            let m = state.raft.metrics().borrow().clone();
-            if m.membership_config.membership().voter_ids().any(|id| id == m.id) {
+            let m = state.raft.metrics().borrow_watched().clone();
+            if m.membership_config
+                .membership()
+                .voter_ids()
+                .any(|id| id == m.id)
+            {
                 Ok(())
             } else {
                 Err("not supported for learner".to_string())
@@ -186,17 +216,28 @@ pub async fn run_checks(state: &ServerState, names: &[&str]) -> (bool, String) {
 }
 
 fn text(status: StatusCode, body: String) -> Response {
-    (status, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], body).into_response()
+    (
+        status,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        body,
+    )
+        .into_response()
 }
 
 /// `GET /health`.
-pub async fn health_handler(State(state): State<Arc<ServerState>>, RawQuery(raw): RawQuery) -> Response {
+pub async fn health_handler(
+    State(state): State<Arc<ServerState>>,
+    RawQuery(raw): RawQuery,
+) -> Response {
     let q = parse_query(raw);
     let verdict = health(&state, &q.exclude, q.serializable).await;
     let (status, body) = match &verdict {
         Ok(()) => {
             state.traffic.health_success.inc();
-            (StatusCode::OK, r#"{"health":"true","reason":""}"#.to_string())
+            (
+                StatusCode::OK,
+                r#"{"health":"true","reason":""}"#.to_string(),
+            )
         }
         Err(reason) => {
             state.traffic.health_failures.inc();
@@ -206,29 +247,59 @@ pub async fn health_handler(State(state): State<Arc<ServerState>>, RawQuery(raw)
             (StatusCode::SERVICE_UNAVAILABLE, format!("{body}\n"))
         }
     };
-    let ctype = if verdict.is_ok() { "application/json" } else { "text/plain; charset=utf-8" };
+    let ctype = if verdict.is_ok() {
+        "application/json"
+    } else {
+        "text/plain; charset=utf-8"
+    };
     (status, [(header::CONTENT_TYPE, ctype)], body).into_response()
 }
 
-async fn checks_response(state: &ServerState, path: &str, names: Vec<&str>, raw: Option<String>) -> Response {
+async fn checks_response(
+    state: &ServerState,
+    path: &str,
+    names: Vec<&str>,
+    raw: Option<String>,
+) -> Response {
     let q = parse_query(raw);
-    let names: Vec<&str> = names.into_iter().filter(|n| !q.exclude.contains(*n)).collect();
+    let names: Vec<&str> = names
+        .into_iter()
+        .filter(|n| !q.exclude.contains(*n))
+        .collect();
     let (ok, detail) = run_checks(state, &names).await;
     if !ok {
         tracing::warn!(target: "fastetcd::health", path, reason = %detail.trim_end(), "health check failed");
         return text(StatusCode::SERVICE_UNAVAILABLE, detail);
     }
-    text(StatusCode::OK, if q.verbose { format!("{detail}ok\n") } else { "ok\n".to_string() })
+    text(
+        StatusCode::OK,
+        if q.verbose {
+            format!("{detail}ok\n")
+        } else {
+            "ok\n".to_string()
+        },
+    )
 }
 
 /// `GET /livez`.
-pub async fn livez_handler(State(state): State<Arc<ServerState>>, RawQuery(raw): RawQuery) -> Response {
+pub async fn livez_handler(
+    State(state): State<Arc<ServerState>>,
+    RawQuery(raw): RawQuery,
+) -> Response {
     checks_response(&state, "/livez", LIVEZ.to_vec(), raw).await
 }
 
 /// `GET /readyz`.
-pub async fn readyz_handler(State(state): State<Arc<ServerState>>, RawQuery(raw): RawQuery) -> Response {
-    if state.traffic.admission.get().is_some_and(|gate| gate.draining()) {
+pub async fn readyz_handler(
+    State(state): State<Arc<ServerState>>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    if state
+        .traffic
+        .admission
+        .get()
+        .is_some_and(|gate| gate.draining())
+    {
         return text(StatusCode::SERVICE_UNAVAILABLE, "member draining\n".into());
     }
     checks_response(&state, "/readyz", READYZ.to_vec(), raw).await
@@ -247,10 +318,12 @@ pub fn router(state: Arc<ServerState>) -> axum::Router {
             let route = path.clone();
             r = r.route(
                 &path,
-                axum::routing::get(move |State(state): State<Arc<ServerState>>, RawQuery(raw): RawQuery| {
-                    let route = route.clone();
-                    async move { checks_response(&state, &route, vec![*name], raw).await }
-                }),
+                axum::routing::get(
+                    move |State(state): State<Arc<ServerState>>, RawQuery(raw): RawQuery| {
+                        let route = route.clone();
+                        async move { checks_response(&state, &route, vec![*name], raw).await }
+                    },
+                ),
             );
         }
     }
@@ -263,12 +336,22 @@ mod tests {
 
     #[test]
     fn queries_parse_as_etcd_reads_them() {
-        let q = parse_query(Some("exclude=NOSPACE&exclude=CORRUPT&serializable=true&verbose".into()));
+        let q = parse_query(Some(
+            "exclude=NOSPACE&exclude=CORRUPT&serializable=true&verbose".into(),
+        ));
         assert!(q.serializable && q.verbose);
-        assert_eq!(q.exclude, ["NOSPACE", "CORRUPT"].iter().map(|s| s.to_string()).collect());
+        assert_eq!(
+            q.exclude,
+            ["NOSPACE", "CORRUPT"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        );
         let q = parse_query(Some("serializable=false&exclude=".into()));
         assert!(!q.serializable && q.exclude.is_empty());
         assert_eq!(percent_decode("a%20b+c"), "a b c");
         assert!(parse_query(None).exclude.is_empty());
     }
 }
+
+use openraft::async_runtime::WatchReceiver as _;

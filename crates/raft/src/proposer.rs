@@ -1,28 +1,10 @@
 //! Batched proposals: group commit (fastetcd#75).
 //!
-//! openraft 0.9's RaftCore takes client writes one message at a time,
-//! and appending each one's log entry waits for that entry's fsync
-//! (`RaftCore::append_to_log` awaits the `LogFlushed` callback, even
-//! with a log store whose `append` returns at once, as the WAL's does).
-//! So one fsync carries exactly one log entry, and a member's write rate
-//! was bounded by one fsync per write. The proposer queues proposals
-//! instead and proposes what queued as one [`FastetcdLogEntry::Batch`]
-//! — one RaftCore message, one append, one fsync — and each caller gets
-//! its own response back. A proposal that finds nothing in flight goes
-//! as a plain entry at once, exactly as without the proposer.
-//!
-//! **Group commit** (fastetcd#95): only [`IN_FLIGHT`] batch is in
-//! RaftCore at a time. The next one is formed the moment the previous
-//! is answered, from everything that arrived while it was written and
-//! applied, and goes to RaftCore at once. One, not more: RaftCore cannot
-//! answer a batch while it waits on the next one's fsync, so a second
-//! batch in flight delays the first one's answers by a whole fsync and
-//! splits the writers into more, smaller groups. #75 had three in
-//! flight; they queued in RaftCore behind each other, a write waited
-//! about four fsyncs, and 20 writers put ~4 writes in each fsync of a
-//! slow disk. Freeing the slot once a batch is durable rather than
-//! answered was tried too: the same answers wait an fsync behind the
-//! next batch (light load on a slow disk: 70 ms answered vs 210 ms).
+//! Group queued proposals in one log entry and keep a response per caller.
+//! A lone proposal bypasses batching. OpenRaft may pipeline storage I/O,
+//! so grouping here controls queue depth and entry size independently
+//! of the WAL writer's own group sync. The proposer limits in-flight
+//! batches to keep admission bounded under sustained load.
 //!
 //! A `Batch` entry cannot be decoded by a member older than this, so
 //! nothing is batched until every member (voters and learners) has
@@ -36,12 +18,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use openraft::Raft;
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
 use crate::kv_log_store::LogProgress;
 use crate::network::{ConfirmError, WriteForwarder};
-use crate::types::{FastetcdLogEntry, FastetcdLogResponse, NodeId, TypeConfig};
+use crate::types::{FastetcdLogEntry, FastetcdLogResponse, NodeId};
 
 /// `client_write`s in flight at once (see the module docs).
 pub const IN_FLIGHT: usize = 1;
@@ -64,15 +45,21 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone)]
 pub enum ProposeError {
     /// This member is not the leader; `leader_id` is, if known.
-    ForwardToLeader { leader_id: Option<NodeId>, message: String },
+    ForwardToLeader {
+        leader_id: Option<NodeId>,
+        message: String,
+    },
     /// Refused before handing the command to Raft.
     Overloaded,
+    /// Refused before append because there is no fresh quorum lease.
+    LeaseExpired,
     Failed(String),
 }
 
 impl std::fmt::Display for ProposeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            ProposeError::LeaseExpired => f.write_str("leader has no fresh quorum lease"),
             ProposeError::Overloaded => f.write_str("proposal queue saturated"),
             ProposeError::ForwardToLeader { message, .. } | ProposeError::Failed(message) => {
                 f.write_str(message)
@@ -96,13 +83,16 @@ struct Pending {
 
 impl Pending {
     fn is_mutation(&self) -> bool {
-        matches!(self.entry, FastetcdLogEntry::Apply { .. } | FastetcdLogEntry::Txn { .. })
+        matches!(
+            self.entry,
+            FastetcdLogEntry::Apply { .. } | FastetcdLogEntry::Txn { .. }
+        )
     }
 }
 
 /// Whether every member can decode a `Batch` entry.
 struct BatchGate {
-    raft: Raft<TypeConfig>,
+    raft: crate::KorisRaft,
     progress: LogProgress,
     forwarder: WriteForwarder,
     /// Open for the membership whose log index (+1) is `checked`.
@@ -119,7 +109,7 @@ impl BatchGate {
     /// appended that metrics do not show yet.
     fn membership(&self) -> Option<(u64, BTreeSet<NodeId>)> {
         let m = self.raft.metrics();
-        let m = m.borrow();
+        let m = m.borrow_watched();
         let key = crate::state_machine::next_index(m.membership_config.log_id().as_ref());
         if key < self.progress.membership.load(Ordering::Acquire) {
             return None;
@@ -221,7 +211,7 @@ pub struct Proposer {
 impl Proposer {
     /// Start the proposer's task. `progress` is the node's log store
     /// progress; `forwarder` reaches the other members.
-    pub fn spawn(raft: Raft<TypeConfig>, progress: LogProgress, forwarder: WriteForwarder) -> Self {
+    pub fn spawn(raft: crate::KorisRaft, progress: LogProgress, forwarder: WriteForwarder) -> Self {
         let (tx, rx) = mpsc::channel(MAX_BATCH);
         let gate = Arc::new(BatchGate {
             raft: raft.clone(),
@@ -255,10 +245,18 @@ impl Proposer {
     }
 
     /// Propose `entry` and wait for its result, as `client_write` would.
-    pub async fn propose(&self, entry: FastetcdLogEntry) -> Result<FastetcdLogResponse, ProposeError> {
+    pub async fn propose(
+        &self,
+        entry: FastetcdLogEntry,
+    ) -> Result<FastetcdLogResponse, ProposeError> {
         let bytes = bincode::serialized_size(&entry).unwrap_or(u64::MAX);
         let (reply, rx) = oneshot::channel();
-        let pending = Pending { queued: Instant::now(), entry, bytes, reply };
+        let pending = Pending {
+            queued: Instant::now(),
+            entry,
+            bytes,
+            reply,
+        };
         let stopped = || ProposeError::Failed("proposer stopped".into());
         if pending.is_mutation() {
             let slot = mutation_slot(&self.tx, &self.stats)?;
@@ -275,13 +273,15 @@ impl Proposer {
 // Reserve before checking capacity so concurrent writers cannot consume
 // the control headroom. One FIFO still orders all accepted commands.
 const CONTROL_SLOTS: usize = 32;
-fn mutation_slot<'a, T>(tx: &'a mpsc::Sender<T>, stats: &ProposerStats)
-    -> Result<mpsc::Permit<'a, T>, ProposeError>
-{
+fn mutation_slot<'a, T>(
+    tx: &'a mpsc::Sender<T>,
+    stats: &ProposerStats,
+) -> Result<mpsc::Permit<'a, T>, ProposeError> {
     match tx.try_reserve() {
         Ok(slot) if tx.capacity() >= CONTROL_SLOTS => Ok(slot),
-        Err(mpsc::error::TrySendError::Closed(_)) =>
-            Err(ProposeError::Failed("proposer stopped".into())),
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            Err(ProposeError::Failed("proposer stopped".into()))
+        }
         _ => {
             stats.rejected.fetch_add(1, Ordering::Relaxed);
             Err(ProposeError::Overloaded)
@@ -290,7 +290,7 @@ fn mutation_slot<'a, T>(tx: &'a mpsc::Sender<T>, stats: &ProposerStats)
 }
 
 async fn run(
-    raft: Raft<TypeConfig>,
+    raft: crate::KorisRaft,
     mut rx: mpsc::Receiver<Pending>,
     gate: Arc<BatchGate>,
     stats: Arc<ProposerStats>,
@@ -352,7 +352,9 @@ async fn run(
             stats.single.fetch_add(1, Ordering::Relaxed);
         } else {
             stats.batches.fetch_add(1, Ordering::Relaxed);
-            stats.batched.fetch_add(batch.len() as u64, Ordering::Relaxed);
+            stats
+                .batched
+                .fetch_add(batch.len() as u64, Ordering::Relaxed);
         }
         // Checked here, after waiting for the permit, not when the first
         // proposal was taken: a batch that passed a check made before the
@@ -370,15 +372,25 @@ async fn run(
     }
 }
 
-type ClientWriteError =
-    openraft::error::RaftError<NodeId, openraft::error::ClientWriteError<NodeId, openraft::BasicNode>>;
+type ClientWriteError = openraft::errors::RaftError<
+    crate::types::TypeConfig,
+    openraft::errors::ClientWriteError<crate::types::TypeConfig>,
+>;
 
 impl From<ClientWriteError> for ProposeError {
     fn from(e: ClientWriteError) -> Self {
         let message = e.to_string();
-        match e.forward_to_leader::<openraft::BasicNode>() {
-            Some(fwd) => ProposeError::ForwardToLeader { leader_id: fwd.leader_id, message },
-            None => ProposeError::Failed(message),
+        use openraft::errors::{ClientWriteError as Write, ForwardReason, RaftError};
+        match e {
+            RaftError::APIError(Write::ForwardToLeader(fwd)) => match fwd.reason {
+                ForwardReason::LeaseExpired => Self::LeaseExpired,
+                _ => Self::ForwardToLeader {
+                    leader_id: fwd.leader_id,
+                    message,
+                },
+            },
+            // LogEntryDiscarded has an unknown commit outcome. Never forward it.
+            _ => Self::Failed(message),
         }
     }
 }
@@ -393,7 +405,9 @@ fn admit(batch: &mut Vec<Pending>, now: Instant, stats: &ProposerStats) {
         let wait = now.duration_since(p.queued);
         max_us = max_us.max(wait.as_micros() as u64);
         if !p.is_mutation() || (!p.reply.is_closed() && wait < QUEUE_BUDGET) {
-            if i != kept { batch.swap(i, kept); }
+            if i != kept {
+                batch.swap(i, kept);
+            }
             kept += 1;
         }
     }
@@ -408,19 +422,24 @@ fn admit(batch: &mut Vec<Pending>, now: Instant, stats: &ProposerStats) {
     stats.wait_max_us.fetch_max(max_us, Ordering::Relaxed);
 }
 
-async fn submit(raft: &Raft<TypeConfig>, mut batch: Vec<Pending>, stats: &ProposerStats) {
+async fn submit(raft: &crate::KorisRaft, mut batch: Vec<Pending>, stats: &ProposerStats) {
     admit(&mut batch, Instant::now(), stats);
     if batch.is_empty() {
         return;
     }
     if batch.len() == 1 {
         let p = batch.pop().unwrap();
-        let r = raft.client_write(p.entry).await.map(|w| w.data).map_err(ProposeError::from);
+        let r = raft
+            .client_write(p.entry)
+            .await
+            .map(|w| w.data)
+            .map_err(ProposeError::from);
         let _ = p.reply.send(r);
         return;
     }
     let n = batch.len();
-    let (entries, replies): (Vec<_>, Vec<_>) = batch.into_iter().map(|p| (p.entry, p.reply)).unzip();
+    let (entries, replies): (Vec<_>, Vec<_>) =
+        batch.into_iter().map(|p| (p.entry, p.reply)).unzip();
     match raft.client_write(FastetcdLogEntry::Batch(entries)).await {
         Ok(w) => match w.data {
             FastetcdLogResponse::Batch(rs) if rs.len() == n => {
@@ -449,14 +468,40 @@ mod admission_tests {
     use super::*;
 
     #[test]
+    fn only_a_pre_append_lease_refusal_permits_resubmission() {
+        use openraft::errors::{
+            ClientWriteError as Write, ForwardReason, ForwardToLeader, RaftError,
+        };
+        let hint =
+            ForwardToLeader::<crate::TypeConfig>::empty().with_reason(ForwardReason::LeaseExpired);
+        let refused: ClientWriteError = RaftError::APIError(Write::ForwardToLeader(hint.clone()));
+        let uncertain: ClientWriteError = RaftError::APIError(Write::LogEntryDiscarded(hint));
+        assert!(matches!(
+            ProposeError::from(refused),
+            ProposeError::LeaseExpired
+        ));
+        assert!(matches!(
+            ProposeError::from(uncertain),
+            ProposeError::Failed(_)
+        ));
+    }
+
+    #[test]
     fn internal_commands_keep_fifo_capacity() {
         let (tx, mut rx) = mpsc::channel(CONTROL_SLOTS + 1);
         let stats = ProposerStats::default();
         mutation_slot(&tx, &stats).unwrap().send(0);
-        assert!(matches!(mutation_slot(&tx, &stats), Err(ProposeError::Overloaded)));
+        assert!(matches!(
+            mutation_slot(&tx, &stats),
+            Err(ProposeError::Overloaded)
+        ));
         assert_eq!(stats.rejected.load(Ordering::Relaxed), 1);
-        for i in 1..=CONTROL_SLOTS { tx.try_send(i).unwrap(); }
-        for i in 0..=CONTROL_SLOTS { assert_eq!(rx.try_recv().unwrap(), i); }
+        for i in 1..=CONTROL_SLOTS {
+            tx.try_send(i).unwrap();
+        }
+        for i in 0..=CONTROL_SLOTS {
+            assert_eq!(rx.try_recv().unwrap(), i);
+        }
         assert!(mutation_slot(&tx, &stats).is_ok());
     }
 
@@ -464,27 +509,41 @@ mod admission_tests {
     fn drop_only_unsubmitted_stale_mutations_in_order() {
         let now = Instant::now();
         let mut receivers = Vec::new();
-        let mut batch: Vec<_> = (0..5).map(|i| {
-            let (reply, rx) = oneshot::channel();
-            receivers.push(rx);
-            Pending {
-                entry: if i == 2 {
-                    FastetcdLogEntry::StartRevision
-                } else {
-                    FastetcdLogEntry::Apply { mutations: vec![] }
-                },
-                bytes: i,
-                queued: if i == 1 || i == 2 { now - QUEUE_BUDGET } else { now },
-                reply,
-            }
-        }).collect();
+        let mut batch: Vec<_> = (0..5)
+            .map(|i| {
+                let (reply, rx) = oneshot::channel();
+                receivers.push(rx);
+                Pending {
+                    entry: if i == 2 {
+                        FastetcdLogEntry::StartRevision
+                    } else {
+                        FastetcdLogEntry::Apply { mutations: vec![] }
+                    },
+                    bytes: i,
+                    queued: if i == 1 || i == 2 {
+                        now - QUEUE_BUDGET
+                    } else {
+                        now
+                    },
+                    reply,
+                }
+            })
+            .collect();
         receivers[3].close();
         let stats = ProposerStats::default();
         admit(&mut batch, now, &stats);
         assert_eq!(stats.cancelled.load(Ordering::Relaxed), 1);
         assert_eq!(stats.expired.load(Ordering::Relaxed), 1);
-        assert_eq!(stats.wait_max_us.load(Ordering::Relaxed), QUEUE_BUDGET.as_micros() as u64);
+        assert_eq!(
+            stats.wait_max_us.load(Ordering::Relaxed),
+            QUEUE_BUDGET.as_micros() as u64
+        );
         assert_eq!(batch.iter().map(|p| p.bytes).collect::<Vec<_>>(), [0, 2, 4]);
-        assert!(matches!(receivers[1].try_recv(), Ok(Err(ProposeError::Overloaded))));
+        assert!(matches!(
+            receivers[1].try_recv(),
+            Ok(Err(ProposeError::Overloaded))
+        ));
     }
 }
+
+use openraft::async_runtime::WatchReceiver as _;

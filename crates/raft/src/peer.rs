@@ -161,7 +161,7 @@ impl Drop for Link {
 pub struct PeerClient(Arc<Link>);
 fn hello(source: u64, target: u64, cluster: [u8; 32]) -> Vec<u8> {
     [
-        b"KRP\x01".as_slice(),
+        b"KRP\x02".as_slice(),
         &source.to_be_bytes(),
         &target.to_be_bytes(),
         &cluster,
@@ -478,7 +478,10 @@ mod tests {
         h.sessions.lock().unwrap().insert(sid, State::New(Some(3)));
         let valid = hello(3, 9, [7; 32]);
         assert_eq!(valid.len(), 52);
-        assert_eq!(&valid[..4], b"KRP\x01");
+        assert_eq!(&valid[..4], b"KRP\x02");
+        let mut legacy = valid.clone();
+        legacy[3] = 1;
+        assert!(h.authorize(sid, 1, &legacy).is_err());
         assert!(h.authorize(sid, 16, &valid).is_err());
         for n in 0..valid.len() {
             assert!(h.authorize(sid, 1, &valid[..n]).is_err())

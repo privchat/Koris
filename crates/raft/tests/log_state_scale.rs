@@ -6,11 +6,10 @@
 use std::sync::Arc;
 
 use openraft::storage::RaftLogStorage;
-use openraft::{Entry, EntryPayload, LeaderId, LogId};
+use openraft::{impls::leader_id_adv::LeaderId, Entry, EntryPayload, LogId};
 use tempfile::tempdir;
 
 use koris_raft::kv_log_store::KvLogStore;
-use koris_raft::types::TypeConfig;
 use koris_storage::redb_engine::RedbEngine;
 use koris_storage::{KvStore, WriteBatch, WriteOptions};
 
@@ -26,16 +25,24 @@ async fn get_log_state_reads_only_the_tail_of_a_large_log() {
     let term = 7u64;
     let mut batch = WriteBatch::new();
     for index in 1..=n {
-        let entry: Entry<TypeConfig> = Entry {
+        let entry: openraft::alias::EntryOf<koris_raft::types::TypeConfig> = Entry {
             log_id: LogId {
-                leader_id: LeaderId::new(term, 1),
+                leader_id: LeaderId {
+                    term: term,
+                    node_id: 1,
+                },
                 index,
             },
             payload: EntryPayload::Blank,
         };
-        batch.put("raft_log", &index.to_be_bytes(), &bincode::serialize(&entry).unwrap());
+        batch.put(
+            "raft_log",
+            &index.to_be_bytes(),
+            &bincode::serialize(&entry).unwrap(),
+        );
         if index % 5000 == 0 {
-            engine.commit(std::mem::take(&mut batch), WriteOptions::default())
+            engine
+                .commit(std::mem::take(&mut batch), WriteOptions::default())
                 .await
                 .unwrap();
         }

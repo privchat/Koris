@@ -8,85 +8,19 @@ use std::time::Duration;
 use openraft::{Config, Raft};
 use tempfile::tempdir;
 
-
-use koris_domain::api as pb;
 use domain::KvClient;
+use koris::server::kv::KvService;
+use koris::server::ServerState;
+use koris_domain::api as pb;
 use koris_raft::kv_log_store::KvLogStore;
 use koris_raft::types::{NodeId, TypeConfig};
 use koris_raft::FastetcdStateMachine;
-use koris::server::kv::KvService;
-use koris::server::ServerState;
 use koris_storage::mvcc::MvccStore;
 use koris_storage::redb_engine::RedbEngine;
 
-#[derive(Clone)]
-struct NopNet;
+use koris_raft::network::OfflinePeers as NopNet;
 
-impl openraft::network::RaftNetworkFactory<TypeConfig> for NopNet {
-    type Network = NopNetConn;
-    async fn new_client(
-        &mut self,
-        _target: NodeId,
-        _node: &openraft::BasicNode,
-    ) -> Self::Network {
-        NopNetConn
-    }
-}
-
-struct NopNetConn;
-
-fn err() -> openraft::error::RPCError<
-    NodeId,
-    openraft::BasicNode,
-    openraft::error::RaftError<NodeId>,
-> {
-    openraft::error::RPCError::Network(openraft::error::NetworkError::new(&std::io::Error::other(
-        "test: no peers",
-    )))
-}
-
-impl openraft::network::RaftNetwork<TypeConfig> for NopNetConn {
-    async fn append_entries(
-        &mut self,
-        _: openraft::raft::AppendEntriesRequest<TypeConfig>,
-        _: openraft::network::RPCOption,
-    ) -> Result<
-        openraft::raft::AppendEntriesResponse<NodeId>,
-        openraft::error::RPCError<NodeId, openraft::BasicNode, openraft::error::RaftError<NodeId>>,
-    > {
-        Err(err())
-    }
-    async fn install_snapshot(
-        &mut self,
-        _: openraft::raft::InstallSnapshotRequest<TypeConfig>,
-        _: openraft::network::RPCOption,
-    ) -> Result<
-        openraft::raft::InstallSnapshotResponse<NodeId>,
-        openraft::error::RPCError<
-            NodeId,
-            openraft::BasicNode,
-            openraft::error::RaftError<NodeId, openraft::error::InstallSnapshotError>,
-        >,
-    > {
-        Err(openraft::error::RPCError::Network(
-            openraft::error::NetworkError::new(&std::io::Error::other(
-                "test: no peers",
-            )),
-        ))
-    }
-    async fn vote(
-        &mut self,
-        _: openraft::raft::VoteRequest<NodeId>,
-        _: openraft::network::RPCOption,
-    ) -> Result<
-        openraft::raft::VoteResponse<NodeId>,
-        openraft::error::RPCError<NodeId, openraft::BasicNode, openraft::error::RaftError<NodeId>>,
-    > {
-        Err(err())
-    }
-}
-
-async fn wait_for_leader(raft: &Raft<TypeConfig>) {
+async fn wait_for_leader(raft: &koris_raft::KorisRaft) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut rx = raft.metrics();
     loop {
@@ -108,7 +42,9 @@ async fn start_test_server() -> (KvClient, tempfile::TempDir) {
     let path = dir.path().join("kv.redb");
     let engine: Arc<dyn koris_storage::KvStore> = Arc::new(RedbEngine::open(&path).unwrap());
     let mvcc = MvccStore::open(engine.clone()).await.unwrap();
-    let sm = FastetcdStateMachine::open(mvcc, dir.path().join("snapshots")).await.unwrap();
+    let sm = FastetcdStateMachine::open(mvcc, dir.path().join("snapshots"))
+        .await
+        .unwrap();
     let log = KvLogStore::new(engine);
     let config = Arc::new(
         Config {
@@ -120,12 +56,14 @@ async fn start_test_server() -> (KvClient, tempfile::TempDir) {
         .validate()
         .unwrap(),
     );
-    let raft = Raft::<TypeConfig>::new(1, config, NopNet, log.clone(), sm.clone())
+    let raft = Raft::<TypeConfig, _>::new(1, config, NopNet, log.clone(), sm.clone())
         .await
         .unwrap();
     let mut members: BTreeSet<NodeId> = BTreeSet::new();
     members.insert(1);
-    raft.initialize(members).await.unwrap();
+    raft.initialize(openraft::Membership::new_with_defaults(vec![members], []))
+        .await
+        .unwrap();
     wait_for_leader(&raft).await;
 
     let forwarder = koris_raft::WriteForwarder::new(koris_raft::network::empty_peers());
@@ -135,10 +73,9 @@ async fn start_test_server() -> (KvClient, tempfile::TempDir) {
 
     // Bind to an ephemeral port (async — tokio doesn't like
     // std::net listeners constructed outside its runtime).
-    let mut services=axum::http::Extensions::new();
+    let mut services = axum::http::Extensions::new();
     services.insert(kv);
-    let endpoint=crate::domain::register(services);
-
+    let endpoint = crate::domain::register(services);
 
     let client = KvClient::connect(endpoint).await.unwrap();
     (client, dir)
@@ -250,7 +187,11 @@ async fn historical_range_returns_old_value() {
         .unwrap();
     // Revision 1 is the empty store (#160); the first put is 2.
     let r0 = client
-        .range(pb::RangeRequest { key: b"k".to_vec(), revision: 1, ..Default::default() })
+        .range(pb::RangeRequest {
+            key: b"k".to_vec(),
+            revision: 1,
+            ..Default::default()
+        })
         .await
         .unwrap()
         .into_inner();
@@ -324,11 +265,13 @@ fn put_op(key: &[u8], prev_kv: bool) -> pb::RequestOp {
 
 fn delete_op(key: &[u8], range_end: &[u8], prev_kv: bool) -> pb::RequestOp {
     pb::RequestOp {
-        request: Some(pb::request_op::Request::RequestDeleteRange(pb::DeleteRangeRequest {
-            key: key.to_vec(),
-            range_end: range_end.to_vec(),
-            prev_kv,
-        })),
+        request: Some(pb::request_op::Request::RequestDeleteRange(
+            pb::DeleteRangeRequest {
+                key: key.to_vec(),
+                range_end: range_end.to_vec(),
+                prev_kv,
+            },
+        )),
     }
 }
 
@@ -351,7 +294,11 @@ async fn txn_response_ops_match_request_ops() {
     let (mut client, _dir) = start_test_server().await;
     for k in [&b"a"[..], b"b", b"c1", b"c2", b"r"] {
         client
-            .put(pb::PutRequest { key: k.to_vec(), value: b"v0".to_vec(), ..Default::default() })
+            .put(pb::PutRequest {
+                key: k.to_vec(),
+                value: b"v0".to_vec(),
+                ..Default::default()
+            })
             .await
             .unwrap();
     }
@@ -359,9 +306,9 @@ async fn txn_response_ops_match_request_ops() {
         .txn(pb::TxnRequest {
             compare: vec![],
             success: vec![
-                delete_op(b"a", b"", true), // single key, one hit: the #18 case
-                put_op(b"p", false),        // new key: no prev_kv
-                put_op(b"b", true),         // overwrite, with prev_kv
+                delete_op(b"a", b"", true),        // single key, one hit: the #18 case
+                put_op(b"p", false),               // new key: no prev_kv
+                put_op(b"b", true),                // overwrite, with prev_kv
                 delete_op(b"missing", b"", false), // zero hits
                 delete_op(b"c", b"d", false),      // range, two hits
                 // A key no earlier op touches; a range seeing the txn's
@@ -374,7 +321,11 @@ async fn txn_response_ops_match_request_ops() {
         .unwrap()
         .into_inner();
     assert!(resp.succeeded);
-    let ops: Vec<R> = resp.responses.into_iter().map(|r| r.response.unwrap()).collect();
+    let ops: Vec<R> = resp
+        .responses
+        .into_iter()
+        .map(|r| r.response.unwrap())
+        .collect();
     assert_eq!(ops.len(), 6);
 
     match &ops[0] {
@@ -417,7 +368,11 @@ async fn txn_failure_branch_response_ops_match_failure_ops() {
     use pb::response_op::Response as R;
     let (mut client, _dir) = start_test_server().await;
     client
-        .put(pb::PutRequest { key: b"k".to_vec(), value: b"v0".to_vec(), ..Default::default() })
+        .put(pb::PutRequest {
+            key: b"k".to_vec(),
+            value: b"v0".to_vec(),
+            ..Default::default()
+        })
         .await
         .unwrap();
     let resp = client
@@ -453,7 +408,11 @@ async fn txn_range_sees_own_writes() {
     let (mut client, _dir) = start_test_server().await;
     for k in [&b"b"[..], b"c"] {
         client
-            .put(pb::PutRequest { key: k.to_vec(), value: b"v0".to_vec(), ..Default::default() })
+            .put(pb::PutRequest {
+                key: k.to_vec(),
+                value: b"v0".to_vec(),
+                ..Default::default()
+            })
             .await
             .unwrap();
     }
@@ -473,7 +432,11 @@ async fn txn_range_sees_own_writes() {
         .unwrap()
         .into_inner();
     let txn_rev = resp.header.as_ref().unwrap().revision;
-    let ops: Vec<R> = resp.responses.into_iter().map(|r| r.response.unwrap()).collect();
+    let ops: Vec<R> = resp
+        .responses
+        .into_iter()
+        .map(|r| r.response.unwrap())
+        .collect();
     let range = |i: usize| match &ops[i] {
         R::ResponseRange(r) => r.clone(),
         other => panic!("op {i}: expected a range, got {other:?}"),
@@ -491,7 +454,10 @@ async fn txn_range_sees_own_writes() {
 
     // Outside the txn the store agrees.
     let b = client
-        .range(pb::RangeRequest { key: b"b".to_vec(), ..Default::default() })
+        .range(pb::RangeRequest {
+            key: b"b".to_vec(),
+            ..Default::default()
+        })
         .await
         .unwrap()
         .into_inner();
@@ -556,7 +522,11 @@ async fn range_header_revision_matches_its_contents_under_concurrent_writes() {
                 for i in 0..100 {
                     let key = format!("cm/w{w}-{i}").into_bytes();
                     let r = c
-                        .put(pb::PutRequest { key: key.clone(), value: b"v".to_vec(), ..Default::default() })
+                        .put(pb::PutRequest {
+                            key: key.clone(),
+                            value: b"v".to_vec(),
+                            ..Default::default()
+                        })
                         .await
                         .unwrap()
                         .into_inner();
@@ -603,8 +573,11 @@ async fn range_header_revision_matches_its_contents_under_concurrent_writes() {
     assert!(lists.len() > 10, "readers ran only {} LISTs", lists.len());
     let mut bad = Vec::new();
     for (rev, got) in &lists {
-        let want: BTreeSet<Vec<u8>> =
-            acked.iter().filter(|(_, r)| r <= rev).map(|(k, _)| k.clone()).collect();
+        let want: BTreeSet<Vec<u8>> = acked
+            .iter()
+            .filter(|(_, r)| r <= rev)
+            .map(|(k, _)| k.clone())
+            .collect();
         if *got != want {
             bad.push(format!(
                 "rv={rev}: missing {}, future {}",
@@ -613,8 +586,17 @@ async fn range_header_revision_matches_its_contents_under_concurrent_writes() {
             ));
         }
     }
-    assert!(bad.is_empty(), "{} of {} LISTs inconsistent: {:?}", bad.len(), lists.len(), &bad[..bad.len().min(5)]);
+    assert!(
+        bad.is_empty(),
+        "{} of {} LISTs inconsistent: {:?}",
+        bad.len(),
+        lists.len(),
+        &bad[..bad.len().min(5)]
+    );
 }
 
 mod domain;
-#[allow(unused_imports)] use domain::ReadMessage;
+#[allow(unused_imports)]
+use domain::ReadMessage;
+
+use openraft::async_runtime::WatchReceiver as _;

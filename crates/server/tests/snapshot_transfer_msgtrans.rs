@@ -13,10 +13,10 @@ use tempfile::TempDir;
 use tokio::sync::RwLock;
 use tokio::time::{sleep, Instant};
 
+use domain::KvClient;
 use koris::server::kv::KvService;
 use koris::server::ServerState;
 use koris_domain::api as pb;
-use domain::KvClient;
 use koris_raft::network::{PeerEndpoints, PeerNetworkFactory, RaftPeerService};
 use koris_raft::types::{NodeId, TypeConfig};
 use koris_raft::wal_log_store::{wal_dir, WalLogOptions, WalLogStore};
@@ -32,7 +32,7 @@ struct Node {
     peer_url: String,
     client_endpoint: String,
     peers: PeerEndpoints,
-    raft: Raft<TypeConfig>,
+    raft: koris_raft::KorisRaft,
     mvcc: MvccStore,
 }
 
@@ -58,6 +58,8 @@ async fn start_node(id: NodeId) -> Node {
             // at once and fsync can stall the leader past a tight
             // timeout, moving leadership mid-test (#44).
             heartbeat_interval: 100,
+            // The last chunk includes durable installation, independent of heartbeats.
+            install_snapshot_timeout: 30_000,
             election_timeout_min: 1500,
             election_timeout_max: 3000,
             // Snapshot and purge aggressively so a late joiner cannot be
@@ -74,7 +76,7 @@ async fn start_node(id: NodeId) -> Node {
     );
 
     let peers: PeerEndpoints = Arc::new(RwLock::new(HashMap::new()));
-    let raft = Raft::<TypeConfig>::new(
+    let raft = Raft::<TypeConfig, _>::new(
         id,
         config,
         PeerNetworkFactory::with_config(peers.clone(), koris_raft::PeerConfig::local(id)),
@@ -99,10 +101,9 @@ async fn start_node(id: NodeId) -> Node {
             .await
             .unwrap();
     });
-    let mut services=axum::http::Extensions::new();
+    let mut services = axum::http::Extensions::new();
     services.insert(kv);
-    let client_endpoint=crate::domain::register(services);
-
+    let client_endpoint = crate::domain::register(services);
 
     Node {
         _dir: dir,
@@ -150,7 +151,7 @@ async fn a_late_learner_is_caught_up_by_a_file_backed_snapshot() {
     members.insert(1, openraft::BasicNode::new(leader.peer_url.clone()));
     leader.raft.initialize(members).await.unwrap();
     wait_for("leader", || {
-        leader.raft.metrics().borrow().current_leader == Some(1)
+        leader.raft.metrics().borrow_watched().current_leader == Some(1)
     })
     .await;
 
@@ -190,11 +191,11 @@ async fn a_late_learner_is_caught_up_by_a_file_backed_snapshot() {
     // The log must be purged past the first write, so only a snapshot can
     // bring a new member up to date.
     wait_for("the leader to snapshot and purge its log", || {
-        let m = leader.raft.metrics().borrow().clone();
+        let m = leader.raft.metrics().borrow_watched().clone();
         m.snapshot.is_some() && m.purged.is_some_and(|p| p.index > 10)
     })
     .await;
-    let leader_snapshot = leader.raft.metrics().borrow().snapshot.unwrap();
+    let leader_snapshot = leader.raft.metrics().borrow_watched().snapshot.unwrap();
 
     let learner = start_node(2).await;
     leader
@@ -217,14 +218,14 @@ async fn a_late_learner_is_caught_up_by_a_file_backed_snapshot() {
         learner
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .snapshot
             .is_some_and(|s| s.index >= leader_snapshot.index)
     })
     .await;
     wait_for("the learner to apply everything", || {
-        let leader_applied = leader.raft.metrics().borrow().last_applied;
-        learner.raft.metrics().borrow().last_applied >= leader_applied
+        let leader_applied = leader.raft.metrics().borrow_watched().last_applied;
+        learner.raft.metrics().borrow_watched().last_applied >= leader_applied
     })
     .await;
 
@@ -269,4 +270,7 @@ async fn a_late_learner_is_caught_up_by_a_file_backed_snapshot() {
 }
 
 mod domain;
-#[allow(unused_imports)] use domain::ReadMessage;
+#[allow(unused_imports)]
+use domain::ReadMessage;
+
+use openraft::async_runtime::WatchReceiver as _;

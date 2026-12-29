@@ -33,9 +33,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use koris_domain::api as pb;
+use koris_domain::Status;
 use koris_raft::version_gate::GateError;
 use koris_raft::FastetcdLogEntry;
-use koris_domain::Status;
 
 use crate::server::state::ServerState;
 use crate::server::version_gate::{parse_version, Version};
@@ -131,14 +131,16 @@ pub fn floors(used: Used) -> Vec<Floor> {
     if used.downgrade_target {
         out.push(Floor {
             since: DOWNGRADE_TARGET_SINCE,
-            why: "this cluster's log has held a DowngradeTarget entry (Downgrade ENABLE or CANCEL), \
+            why:
+                "this cluster's log has held a DowngradeTarget entry (Downgrade ENABLE or CANCEL), \
                   which an older member cannot decode (#202)",
         });
     }
     if used.put_versions {
         out.push(Floor {
             since: (1, 44, 0),
-            why: "this cluster's log has held a PutVersions entry (a put's version counts puts, as \
+            why:
+                "this cluster's log has held a PutVersions entry (a put's version counts puts, as \
                   etcd's), which an older member cannot decode, and would store other versions \
                   for the same puts (#220)",
         });
@@ -166,8 +168,9 @@ pub fn parse_target(v: &str) -> Option<Version> {
 /// VALIDATE: may a cluster that has used `used`, answered by a member
 /// running `this`, go back to `target`? `Ok` carries `this`.
 pub fn validate(this: &str, target: &str, used: Used) -> Result<String, Status> {
-    let own = parse_version(this)
-        .ok_or_else(|| Status::internal(format!("this member's version {this:?} does not parse")))?;
+    let own = parse_version(this).ok_or_else(|| {
+        Status::internal(format!("this member's version {this:?} does not parse"))
+    })?;
     let Some(want) = parse_target(target) else {
         return Err(Status::invalid_argument(format!(
             "invalid downgrade target version {target:?}: give a fastetcd version, such as 1.33 \
@@ -187,13 +190,17 @@ pub fn validate(this: &str, target: &str, used: Used) -> Result<String, Status> 
              {this}"
         )));
     }
-    let refusing: Vec<Floor> =
-        floors(used).into_iter().filter(|f| want < Version::release(f.since)).collect();
+    let refusing: Vec<Floor> = floors(used)
+        .into_iter()
+        .filter(|f| want < Version::release(f.since))
+        .collect();
     let Some(lowest) = refusing.iter().map(|f| f.since).max() else {
         return Ok(this.to_string());
     };
-    let reasons: Vec<String> =
-        refusing.iter().map(|f| format!("below {}: {}", show(f.since), f.why)).collect();
+    let reasons: Vec<String> = refusing
+        .iter()
+        .map(|f| format!("below {}: {}", show(f.since), f.why))
+        .collect();
     Err(Status::failed_precondition(format!(
         "cannot downgrade this cluster to fastetcd {}: {}. The lowest version it may go back to \
          is {} (docs/03-deploy.md, Downgrades)",
@@ -207,9 +214,16 @@ pub fn validate(this: &str, target: &str, used: Used) -> Result<String, Status> 
 /// `target`, it is no older than [`DOWNGRADE_TARGET_SINCE`], and no other
 /// target is set (`current`). `Ok` carries the target as recorded (its
 /// version text, without a leading `v`).
-pub fn check_enable(this: &str, target: &str, used: Used, current: Option<&str>) -> Result<String, Status> {
+pub fn check_enable(
+    this: &str,
+    target: &str,
+    used: Used,
+    current: Option<&str>,
+) -> Result<String, Status> {
     if current.is_some() {
-        return Err(Status::failed_precondition(crate::server::etcd_errors::DOWNGRADE_IN_PROCESS));
+        return Err(Status::failed_precondition(
+            crate::server::etcd_errors::DOWNGRADE_IN_PROCESS,
+        ));
     }
     validate(this, target, used)?;
     let want = parse_target(target).expect("validate parsed it");
@@ -232,7 +246,9 @@ pub fn finished(target: &str, versions: &[String]) -> bool {
         return false;
     };
     !versions.is_empty()
-        && versions.iter().all(|v| parse_version(v).is_some_and(|v| (v.core.0, v.core.1) <= (t.core.0, t.core.1)))
+        && versions
+            .iter()
+            .all(|v| parse_version(v).is_some_and(|v| (v.core.0, v.core.1) <= (t.core.0, t.core.1)))
 }
 
 /// The `Maintenance/Downgrade` handler's work, after the auth check.
@@ -245,7 +261,9 @@ pub async fn serve(state: &ServerState, req: &pb::DowngradeRequest) -> Result<St
             let current = state.sm.mvcc().downgrade_target();
             let target = check_enable(this, &req.version, Used::of(state), current.as_deref())?;
             require_every_member_reads_it(state).await?;
-            state.propose(FastetcdLogEntry::DowngradeTarget(Some(target.clone()))).await?;
+            state
+                .propose(FastetcdLogEntry::DowngradeTarget(Some(target.clone())))
+                .await?;
             tracing::warn!(
                 target_version = %target,
                 "downgrade enabled: no version gate turns on a feature {target} could not read until it \
@@ -255,13 +273,20 @@ pub async fn serve(state: &ServerState, req: &pb::DowngradeRequest) -> Result<St
         }
         Ok(DowngradeAction::Cancel) => {
             let Some(target) = state.sm.mvcc().downgrade_target() else {
-                return Err(Status::failed_precondition(crate::server::etcd_errors::NO_INFLIGHT_DOWNGRADE));
+                return Err(Status::failed_precondition(
+                    crate::server::etcd_errors::NO_INFLIGHT_DOWNGRADE,
+                ));
             };
-            state.propose(FastetcdLogEntry::DowngradeTarget(None)).await?;
+            state
+                .propose(FastetcdLogEntry::DowngradeTarget(None))
+                .await?;
             tracing::warn!(target_version = %target, "downgrade cancelled");
             Ok(this.to_string())
         }
-        Err(_) => Err(Status::invalid_argument(format!("unknown downgrade action {}", req.action))),
+        Err(_) => Err(Status::invalid_argument(format!(
+            "unknown downgrade action {}",
+            req.action
+        ))),
     }
 }
 
@@ -272,7 +297,11 @@ async fn require_every_member_reads_it(state: &ServerState) -> Result<(), Status
         "enabling a downgrade needs every member at fastetcd {} or later",
         show(DOWNGRADE_TARGET_SINCE)
     );
-    match state.downgrade_gate.check(&state.raft, &state.forwarder).await {
+    match state
+        .downgrade_gate
+        .check(&state.raft, &state.forwarder)
+        .await
+    {
         Ok(()) => Ok(()),
         Err(GateError::Older { member, version }) => Err(Status::failed_precondition(format!(
             "{need}, and member {member:x} runs {}: it could not read the entry (#202)",
@@ -290,8 +319,14 @@ async fn require_every_member_reads_it(state: &ServerState) -> Result<(), Status
 /// `Status.downgrade_info`: the cluster's downgrade target, if one is set.
 pub fn info(state: &ServerState) -> pb::DowngradeInfo {
     match state.sm.mvcc().downgrade_target() {
-        Some(target) => pb::DowngradeInfo { enabled: true, target_version: target },
-        None => pb::DowngradeInfo { enabled: false, target_version: String::new() },
+        Some(target) => pb::DowngradeInfo {
+            enabled: true,
+            target_version: target,
+        },
+        None => pb::DowngradeInfo {
+            enabled: false,
+            target_version: String::new(),
+        },
     }
 }
 
@@ -329,12 +364,21 @@ pub fn follow(state: Arc<ServerState>) {
 /// answers it; `None` if one does not answer it.
 async fn member_versions(state: &ServerState) -> Option<Vec<String>> {
     let others: Vec<u64> = {
-        let m = state.raft.metrics().borrow().clone();
-        m.membership_config.membership().nodes().map(|(id, _)| *id).filter(|id| *id != m.id).collect()
+        let m = state.raft.metrics().borrow_watched().clone();
+        m.membership_config
+            .membership()
+            .nodes()
+            .map(|(id, _)| *id)
+            .filter(|id| *id != m.id)
+            .collect()
     };
     let mut out = vec![state.this_version.clone()];
     for member in others {
-        let r = state.forwarder.confirm_leader(member, 0, Duration::from_secs(2)).await.ok()?;
+        let r = state
+            .forwarder
+            .confirm_leader(member, 0, Duration::from_secs(2))
+            .await
+            .ok()?;
         out.push(r.version);
     }
     Some(out)
@@ -360,9 +404,14 @@ mod tests {
         assert_eq!(parse_target("1.33"), rel((1, 33, 0)));
         assert_eq!(parse_target("1.33.2"), rel((1, 33, 2)));
         assert_eq!(parse_target("v1.33.2"), rel((1, 33, 2)));
-        assert_eq!(parse_target(" 1.33.2-rc1 ").map(|v| v.to_string()), Some("1.33.2-rc1".into()));
+        assert_eq!(
+            parse_target(" 1.33.2-rc1 ").map(|v| v.to_string()),
+            Some("1.33.2-rc1".into())
+        );
         assert_eq!(parse_target("3.5"), rel((3, 5, 0)));
-        for bad in ["", "1", "1.x", "1.2.3.4", "junk", "1..2", "-1.2", "1.33-rc1", "1.33.0-"] {
+        for bad in [
+            "", "1", "1.x", "1.2.3.4", "junk", "1..2", "-1.2", "1.33-rc1", "1.33.0-",
+        ] {
             assert_eq!(parse_target(bad), None, "{bad:?}");
         }
     }
@@ -371,7 +420,10 @@ mod tests {
     fn a_target_above_every_floor_passes_with_this_version() {
         assert_eq!(validate("1.39.0", "1.33", ALL).unwrap(), "1.39.0");
         assert_eq!(validate("1.39.0", "1.38.0", ALL).unwrap(), "1.39.0");
-        assert_eq!(validate("1.39.0", "1.23.0", Used::default()).unwrap(), "1.39.0");
+        assert_eq!(
+            validate("1.39.0", "1.23.0", Used::default()).unwrap(),
+            "1.39.0"
+        );
     }
 
     #[test]
@@ -379,12 +431,21 @@ mod tests {
         let err = validate("1.39.0", "1.32.3", ALL).unwrap_err();
         assert_eq!(err.code(), Code::FailedPrecondition);
         assert!(err.message().contains("below 1.33.0"), "{}", err.message());
-        assert!(err.message().contains("lowest version it may go back to is 1.33.0"), "{}", err.message());
+        assert!(
+            err.message()
+                .contains("lowest version it may go back to is 1.33.0"),
+            "{}",
+            err.message()
+        );
         assert!(!err.message().contains("below 1.23.0"), "{}", err.message());
 
         let err = validate("1.39.0", "1.9", ALL).unwrap_err();
         for f in ["1.10.0", "1.12.0", "1.22.0", "1.23.0", "1.33.0"] {
-            assert!(err.message().contains(&format!("below {f}")), "{f}: {}", err.message());
+            assert!(
+                err.message().contains(&format!("below {f}")),
+                "{f}: {}",
+                err.message()
+            );
         }
     }
 
@@ -393,11 +454,23 @@ mod tests {
         // 1.33.0-rc1 predates 1.33.0, so the 1.33.0 floor refuses it (#203).
         let err = validate("1.39.0", "1.33.0-rc1", ALL).unwrap_err();
         assert_eq!(err.code(), Code::FailedPrecondition);
-        assert!(err.message().contains("to fastetcd 1.33.0-rc1"), "{}", err.message());
+        assert!(
+            err.message().contains("to fastetcd 1.33.0-rc1"),
+            "{}",
+            err.message()
+        );
         assert!(err.message().contains("below 1.33.0"), "{}", err.message());
-        assert!(err.message().contains("may go back to is 1.33.0"), "{}", err.message());
+        assert!(
+            err.message().contains("may go back to is 1.33.0"),
+            "{}",
+            err.message()
+        );
         let err = validate("1.39.0", "v1.23.0-rc.2", Used::default()).unwrap_err();
-        assert!(err.message().contains("may go back to is 1.23.0"), "{}", err.message());
+        assert!(
+            err.message().contains("may go back to is 1.23.0"),
+            "{}",
+            err.message()
+        );
         // A pre-release after a floor's release passes.
         assert_eq!(validate("1.39.0", "1.33.1-rc1", ALL).unwrap(), "1.39.0");
         // Against this member: its own release is newer than its pre-release,
@@ -406,7 +479,10 @@ mod tests {
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(err.message().contains("not older"), "{}", err.message());
         assert_eq!(validate("1.40.0", "1.40.0-rc1", ALL).unwrap(), "1.40.0");
-        assert_eq!(validate("1.40.0-rc.2", "1.40.0-rc.1", ALL).unwrap(), "1.40.0-rc.2");
+        assert_eq!(
+            validate("1.40.0-rc.2", "1.40.0-rc.1", ALL).unwrap(),
+            "1.40.0-rc.2"
+        );
         let err = validate("1.40.0-rc.2", "1.40.0-rc.10", ALL).unwrap_err();
         assert!(err.message().contains("not older"), "{}", err.message());
     }
@@ -415,12 +491,24 @@ mod tests {
     fn floors_follow_what_the_cluster_used() {
         // Without a replicated cluster id, 1.23 is the floor.
         let err = validate("1.39.0", "1.22.9", Used::default()).unwrap_err();
-        assert!(err.message().contains("may go back to is 1.23.0"), "{}", err.message());
+        assert!(
+            err.message().contains("may go back to is 1.23.0"),
+            "{}",
+            err.message()
+        );
         assert!(!err.message().contains("below 1.33.0"), "{}", err.message());
         // Batched only shows below 1.10, and only once used.
         let err = validate("1.39.0", "1.9.0", Used::default()).unwrap_err();
         assert!(!err.message().contains("below 1.10.0"), "{}", err.message());
-        let err = validate("1.39.0", "1.9.0", Used { batched: true, ..Used::default() }).unwrap_err();
+        let err = validate(
+            "1.39.0",
+            "1.9.0",
+            Used {
+                batched: true,
+                ..Used::default()
+            },
+        )
+        .unwrap_err();
         assert!(err.message().contains("below 1.10.0"), "{}", err.message());
     }
 
@@ -429,12 +517,19 @@ mod tests {
     #[test]
     fn a_start_revision_entry_sets_a_1_41_floor() {
         assert_eq!(validate("1.41.0", "1.40.1", ALL).unwrap(), "1.41.0");
-        let used = Used { start_revision: true, ..ALL };
+        let used = Used {
+            start_revision: true,
+            ..ALL
+        };
         let err = validate("1.41.0", "1.40.1", used).unwrap_err();
         assert_eq!(err.code(), Code::FailedPrecondition);
         assert!(err.message().contains("below 1.41.0"), "{}", err.message());
         assert!(err.message().contains("StartRevision"), "{}", err.message());
-        assert!(err.message().contains("may go back to is 1.41.0"), "{}", err.message());
+        assert!(
+            err.message().contains("may go back to is 1.41.0"),
+            "{}",
+            err.message()
+        );
     }
 
     /// fastetcd#220: once the log has held a PutVersions entry, 1.44 is
@@ -442,12 +537,20 @@ mod tests {
     #[test]
     fn a_put_versions_entry_sets_a_1_44_floor() {
         assert_eq!(validate("1.44.0", "1.43.5", ALL).unwrap(), "1.44.0");
-        let used = Used { put_versions: true, start_revision: true, ..ALL };
+        let used = Used {
+            put_versions: true,
+            start_revision: true,
+            ..ALL
+        };
         let err = validate("1.44.0", "1.43.5", used).unwrap_err();
         assert_eq!(err.code(), Code::FailedPrecondition);
         assert!(err.message().contains("below 1.44.0"), "{}", err.message());
         assert!(err.message().contains("PutVersions"), "{}", err.message());
-        assert!(err.message().contains("may go back to is 1.44.0"), "{}", err.message());
+        assert!(
+            err.message().contains("may go back to is 1.44.0"),
+            "{}",
+            err.message()
+        );
     }
 
     /// fastetcd#202: ENABLE takes a target VALIDATE passes and no older
@@ -455,17 +558,43 @@ mod tests {
     #[test]
     fn enable_checks_its_target() {
         let none = Used::default();
-        assert_eq!(check_enable("1.46.0", "1.45", none, None).unwrap(), "1.45.0");
-        assert_eq!(check_enable("1.46.0", "v1.45.2", none, None).unwrap(), "1.45.2");
+        assert_eq!(
+            check_enable("1.46.0", "1.45", none, None).unwrap(),
+            "1.45.0"
+        );
+        assert_eq!(
+            check_enable("1.46.0", "v1.45.2", none, None).unwrap(),
+            "1.45.2"
+        );
         let err = check_enable("1.46.0", "1.44.7", none, None).unwrap_err();
         assert_eq!(err.code(), Code::FailedPrecondition);
-        assert!(err.message().contains("no older than that"), "{}", err.message());
+        assert!(
+            err.message().contains("no older than that"),
+            "{}",
+            err.message()
+        );
         assert!(err.message().contains("1.45.0"), "{}", err.message());
         // VALIDATE's refusals come first.
-        assert_eq!(check_enable("1.45.0", "1.45.0", none, None).unwrap_err().code(), Code::InvalidArgument);
-        assert_eq!(check_enable("1.46.0", "3.5", none, None).unwrap_err().code(), Code::InvalidArgument);
+        assert_eq!(
+            check_enable("1.45.0", "1.45.0", none, None)
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            check_enable("1.46.0", "3.5", none, None)
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
         let err = check_enable("1.46.0", "1.45", none, Some("1.45.0")).unwrap_err();
-        assert_eq!((err.code(), err.message()), (Code::FailedPrecondition, crate::server::etcd_errors::DOWNGRADE_IN_PROCESS));
+        assert_eq!(
+            (err.code(), err.message()),
+            (
+                Code::FailedPrecondition,
+                crate::server::etcd_errors::DOWNGRADE_IN_PROCESS
+            )
+        );
     }
 
     /// A downgrade has finished once every member runs the target's
@@ -483,10 +612,17 @@ mod tests {
     /// Once the log has held a DowngradeTarget entry, 1.45 is the floor.
     #[test]
     fn a_downgrade_target_entry_sets_a_1_45_floor() {
-        let used = Used { downgrade_target: true, ..ALL };
+        let used = Used {
+            downgrade_target: true,
+            ..ALL
+        };
         let err = validate("1.46.0", "1.44.7", used).unwrap_err();
         assert!(err.message().contains("below 1.45.0"), "{}", err.message());
-        assert!(err.message().contains("DowngradeTarget"), "{}", err.message());
+        assert!(
+            err.message().contains("DowngradeTarget"),
+            "{}",
+            err.message()
+        );
         assert_eq!(validate("1.46.0", "1.45.0", used).unwrap(), "1.46.0");
     }
 
@@ -503,7 +639,13 @@ mod tests {
         ] {
             let err = validate("1.39.0", target, ALL).unwrap_err();
             assert_eq!(err.code(), Code::InvalidArgument, "{target:?}");
-            assert!(err.message().contains(says), "{target:?}: {}", err.message());
+            assert!(
+                err.message().contains(says),
+                "{target:?}: {}",
+                err.message()
+            );
         }
     }
 }
+
+use openraft::async_runtime::WatchReceiver as _;

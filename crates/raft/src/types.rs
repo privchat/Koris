@@ -6,8 +6,6 @@
 //! after `apply()`. Both are versioned (via the enum tag) so we can
 //! add new variants without breaking existing logs.
 
-use openraft::BasicNode;
-use openraft::TokioRuntime;
 use serde::{Deserialize, Serialize};
 
 use koris_storage::mvcc::auth::{AuthApplyError, AuthOp, AuthTables};
@@ -21,23 +19,16 @@ use koris_storage::mvcc::{
 /// bootstrap (hash, or just an explicit `--node-id` flag).
 pub type NodeId = u64;
 
-/// Top-level openraft type configuration. The `declare_raft_types!`
-/// macro could be used here; spelling it out lets us put detail in
-/// docstrings.
-#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
-pub struct TypeConfig;
+openraft::declare_raft_types!(
+    pub TypeConfig:
+        D = FastetcdLogEntry,
+        R = FastetcdLogResponse,
+);
 
-impl openraft::RaftTypeConfig for TypeConfig {
-    type D = FastetcdLogEntry;
-    type R = FastetcdLogResponse;
-    type NodeId = NodeId;
-    type Node = BasicNode;
-    type Entry = openraft::Entry<Self>;
-    /// A snapshot body in a file, never whole in RAM (fastetcd#30). See
-    /// [`crate::snapshot_data`].
-    type SnapshotData = crate::snapshot_data::SnapshotFile;
-    type AsyncRuntime = TokioRuntime;
-    type Responder = openraft::impls::OneshotResponder<Self>;
+impl std::fmt::Display for FastetcdLogEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Koris({:?})", std::mem::discriminant(self))
+    }
 }
 
 /// A cluster-membership change forwarded to the leader.
@@ -110,16 +101,6 @@ pub struct ConfirmLeaderRequest {
 pub struct ConfirmLeaderResponse {
     pub saved_term: u64,
     pub version: String,
-}
-
-/// `TransferLeader` (#57): the leader of `leader_vote` hands leadership to
-/// `to`, whose log holds `last_log_id`. The answer is a `bool`: whether
-/// the member's vote was `leader_vote` (it waived that vote's lease).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TransferLeaderRequest {
-    pub leader_vote: openraft::Vote<NodeId>,
-    pub to: NodeId,
-    pub last_log_id: Option<openraft::LogId<NodeId>>,
 }
 
 /// The application-level log entry. Every committed Raft entry decodes

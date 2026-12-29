@@ -63,18 +63,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use openraft::error::{CheckIsLeaderError, RaftError};
-use openraft::{BasicNode, Raft, ServerState};
+use openraft::errors::{LinearizableReadError, RaftError};
+use openraft::ServerState;
 use tokio::sync::watch;
 
 use crate::kv_log_store::LogProgress;
 use crate::network::WriteForwarder;
 use crate::state_machine::next_index;
-use crate::types::{NodeId, TypeConfig};
+use crate::types::NodeId;
 
 /// Error of a read barrier: the same as `Raft::ensure_linearizable`'s,
 /// so callers keep handling `ForwardToLeader` as they did.
-pub type ReadBarrierError = RaftError<NodeId, CheckIsLeaderError<NodeId, BasicNode>>;
+pub type ReadBarrierError =
+    RaftError<crate::types::TypeConfig, LinearizableReadError<crate::types::TypeConfig>>;
 
 /// How long the local path waits for the state machine before checking
 /// again that it still applies. A sole-voter leader applies what it
@@ -124,7 +125,13 @@ impl LocalReadIndex {
     /// `progress` from the node's `KvLogStore::progress`, `applied` from
     /// its `FastetcdStateMachine::applied_index`.
     pub fn new(progress: LogProgress, applied: watch::Receiver<u64>) -> Self {
-        Self { progress, applied, peers: None, rounds: Arc::default(), stats: Arc::default() }
+        Self {
+            progress,
+            applied,
+            peers: None,
+            rounds: Arc::default(),
+            stats: Arc::default(),
+        }
     }
 
     /// Barriers served so far, by path.
@@ -141,12 +148,12 @@ impl LocalReadIndex {
 
     /// A confirmed read index (`index + 1`) for a leader with other
     /// voters, from the first round that started after this call.
-    async fn multi_voter_read_index(&self, raft: &Raft<TypeConfig>) -> Option<u64> {
+    async fn multi_voter_read_index(&self, raft: &crate::KorisRaft) -> Option<u64> {
         let peers = self.peers.as_ref()?;
         // A follower does not queue for a round only to find out.
         {
             let m = raft.metrics();
-            let m = m.borrow();
+            let m = m.borrow_watched();
             if m.state != ServerState::Leader || m.current_leader != Some(m.id) {
                 return None;
             }
@@ -166,10 +173,10 @@ impl LocalReadIndex {
 
     /// One round: read index from local state, then a quorum of voters
     /// confirms no newer term has been voted for.
-    async fn confirm_round(&self, raft: &Raft<TypeConfig>, peers: &WriteForwarder) -> Option<u64> {
+    async fn confirm_round(&self, raft: &crate::KorisRaft, peers: &WriteForwarder) -> Option<u64> {
         let (me, term, configs) = {
             let m = raft.metrics();
-            let m = m.borrow();
+            let m = m.borrow_watched();
             if m.running_state.is_err()
                 || m.state != ServerState::Leader
                 || m.current_leader != Some(m.id)
@@ -194,15 +201,23 @@ impl LocalReadIndex {
 
         let mut confirmed: BTreeSet<NodeId> = BTreeSet::from([me]);
         let quorum = |c: &BTreeSet<NodeId>| {
-            configs.iter().all(|cfg| cfg.iter().filter(|id| c.contains(id)).count() * 2 > cfg.len())
+            configs
+                .iter()
+                .all(|cfg| cfg.iter().filter(|id| c.contains(id)).count() * 2 > cfg.len())
         };
         if !quorum(&confirmed) {
-            let others: BTreeSet<NodeId> =
-                configs.iter().flatten().copied().filter(|id| *id != me).collect();
+            let others: BTreeSet<NodeId> = configs
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|id| *id != me)
+                .collect();
             let mut asks = tokio::task::JoinSet::new();
             for id in others {
                 let peers = peers.clone();
-                asks.spawn(async move { (id, peers.confirm_leader(id, term, CONFIRM_TIMEOUT).await) });
+                asks.spawn(
+                    async move { (id, peers.confirm_leader(id, term, CONFIRM_TIMEOUT).await) },
+                );
             }
             while let Some(done) = asks.join_next().await {
                 let Ok((id, answer)) = done else { continue };
@@ -225,9 +240,9 @@ impl LocalReadIndex {
     /// The read index (`index + 1`) if this node is the leader and sole
     /// voter as of `raft`'s metrics, with no membership change pending
     /// that they don't show yet.
-    fn sole_voter_read_index(&self, raft: &Raft<TypeConfig>) -> Option<u64> {
+    fn sole_voter_read_index(&self, raft: &crate::KorisRaft) -> Option<u64> {
         let m = raft.metrics();
-        let m = m.borrow();
+        let m = m.borrow_watched();
         if m.running_state.is_err()
             || m.state != ServerState::Leader
             || m.current_leader != Some(m.id)
@@ -239,9 +254,7 @@ impl LocalReadIndex {
             return None;
         }
         let configs = m.membership_config.membership().get_joint_config();
-        let sole = configs.len() == 1
-            && configs[0].len() == 1
-            && configs[0].contains(&m.id);
+        let sole = configs.len() == 1 && configs[0].len() == 1 && configs[0].contains(&m.id);
         if !sole {
             return None;
         }
@@ -258,7 +271,7 @@ impl LocalReadIndex {
 /// machine. `Err` with `ForwardToLeader` means this node is not the
 /// leader; any other `Err` means leadership could not be confirmed.
 pub async fn read_barrier(
-    raft: &Raft<TypeConfig>,
+    raft: &crate::KorisRaft,
     local: Option<&LocalReadIndex>,
 ) -> Result<(), ReadBarrierError> {
     if let Some(local) = local {
@@ -287,7 +300,15 @@ pub async fn read_barrier(
         }
         local.stats.raft.fetch_add(1, Ordering::Relaxed);
     }
-    confirm_read(|| async { raft.ensure_linearizable().await.map(|_| ()) }).await
+    confirm_read(|| async {
+        raft.ensure_linearizable(
+            openraft::LinearizerOption::from(openraft::ReadPolicy::ReadIndex)
+                .with_wait_timeout(CONFIRM_TIMEOUT / 2),
+        )
+        .await
+        .map(|_| ())
+    })
+    .await
 }
 
 // A missed heartbeat round is not evidence that a read is safe. Start
@@ -298,11 +319,15 @@ where
     Fut: std::future::Future<Output = Result<(), ReadBarrierError>>,
 {
     match confirm().await {
-        Err(RaftError::APIError(CheckIsLeaderError::QuorumNotEnough(first))) => {
+        Err(RaftError::APIError(LinearizableReadError::QuorumNotEnough(first))) => {
             tracing::debug!("read barrier missed quorum; confirming once more");
             tokio::time::timeout(CONFIRM_TIMEOUT, confirm())
                 .await
-                .unwrap_or_else(|_| Err(RaftError::APIError(CheckIsLeaderError::QuorumNotEnough(first))))
+                .unwrap_or_else(|_| {
+                    Err(RaftError::APIError(LinearizableReadError::QuorumNotEnough(
+                        first,
+                    )))
+                })
         }
         other => other,
     }
@@ -313,8 +338,11 @@ mod retry_tests {
     use super::*;
 
     fn miss() -> Result<(), ReadBarrierError> {
-        Err(RaftError::APIError(CheckIsLeaderError::QuorumNotEnough(
-            openraft::error::QuorumNotEnough { cluster: String::new(), got: Default::default() },
+        Err(RaftError::APIError(LinearizableReadError::QuorumNotEnough(
+            openraft::errors::QuorumNotEnough {
+                cluster: String::new(),
+                got: Default::default(),
+            },
         )))
     }
 
@@ -324,8 +352,13 @@ mod retry_tests {
             let mut attempts = 0;
             let result = confirm_read(|| {
                 attempts += 1;
-                std::future::ready(if attempts == 2 && success { Ok(()) } else { miss() })
-            }).await;
+                std::future::ready(if attempts == 2 && success {
+                    Ok(())
+                } else {
+                    miss()
+                })
+            })
+            .await;
             assert_eq!(attempts, 2);
             assert_eq!(result.is_ok(), success);
         }
@@ -336,11 +369,14 @@ mod retry_tests {
         let mut attempts = 0;
         let result = confirm_read(|| {
             attempts += 1;
-            std::future::ready(Err(RaftError::APIError(CheckIsLeaderError::ForwardToLeader(
-                openraft::error::ForwardToLeader::empty(),
-            ))))
-        }).await;
+            std::future::ready(Err(RaftError::APIError(
+                LinearizableReadError::ForwardToLeader(openraft::errors::ForwardToLeader::empty()),
+            )))
+        })
+        .await;
         assert!(result.is_err());
         assert_eq!(attempts, 1);
     }
 }
+
+use openraft::async_runtime::WatchReceiver as _;

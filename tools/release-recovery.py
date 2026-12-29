@@ -67,7 +67,7 @@ def cluster_drill(root, server, ctl, probe, env):
         with ExitStack() as cleanup:
             nodes = []
             for i, n in enumerate(names):
-                args = [server, "--name", n, "--data-dir", prefix+n, "--client-addr", f"127.0.0.1:{ports[i]}",
+                args = [os.environ.get("KORIS_PREVIOUS_SERVER", server) if prefix == "source-" else server, "--name", n, "--data-dir", prefix+n, "--client-addr", f"127.0.0.1:{ports[i]}",
                         "--listen-metrics-url", f"127.0.0.1:{ports[i+6]}", "--listen-peer-urls", urls[i],
                         "--initial-advertise-peer-urls", urls[i], "--initial-cluster", group,
                         "--initial-cluster-token", token, "--peer-client-cert-auth", "--peer-cert-file", n+".crt",
@@ -130,8 +130,8 @@ def drill(root, server, ctl, probe, version):
         return run(server, "--node-id", "1", "--data-dir", directory, *args, **kw)
 
     @contextmanager
-    def member(directory):
-        args = [server, "--node-id", "1", "--data-dir", directory, "--client-addr", addr,
+    def member(directory, binary=server):
+        args = [binary, "--node-id", "1", "--data-dir", directory, "--client-addr", addr,
                 "--listen-peer-urls", url, "--initial-advertise-peer-urls", url,
                 "--initial-cluster", "default=" + url, "--listen-metrics-url", f"127.0.0.1:{metrics}"]
         if directory == src:
@@ -157,7 +157,7 @@ def drill(root, server, ctl, probe, version):
             check(base64.b64decode(rows[0]["value"]) == str(i).encode(), "wrong payload")
         return int(data["header"]["revision"])
 
-    with member(src) as node:
+    with member(src, os.environ.get("KORIS_PREVIOUS_SERVER", server)) as node:
         run(probe, stdin="put 1\nget 1\n")
         cut = get(1)
         until = time.monotonic() + 30

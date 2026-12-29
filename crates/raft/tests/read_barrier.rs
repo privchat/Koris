@@ -1,15 +1,10 @@
 //! The read barrier does not queue behind writes (fastetcd#71).
 //!
-//! A sole-voter leader serves its read index from the log store and the
-//! state machine (`read_barrier` with a `LocalReadIndex`). openraft's
-//! `ensure_linearizable` is a message to RaftCore, which handles one
-//! client write at a time and awaits its log fsync first, so a read
-//! waited behind every write queued ahead of it. Here every durable
-//! commit takes 100 ms (a slow disk), 30 writes are queued, and the
-//! local barrier must answer in a fraction of the queue's 3 s while
-//! still seeing every write acknowledged before it began.
+//! With 100 ms durable commits and 30 queued writes, both OpenRaft
+//! ReadIndex and the local barrier must cover all acknowledged writes.
+//! OpenRaft 0.10 pipelines I/O, so a serial queue delay is no longer
+//! a valid control. Keep the tighter local latency bound.
 
-use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,7 +13,7 @@ use openraft::{Config, Raft, RaftMetrics};
 use tempfile::tempdir;
 
 use koris_raft::kv_log_store::KvLogStore;
-use koris_raft::types::{FastetcdLogEntry, NodeId, TypeConfig};
+use koris_raft::types::{FastetcdLogEntry, TypeConfig};
 use koris_raft::{read_barrier, FastetcdStateMachine, LocalReadIndex};
 use koris_storage::mvcc::{Mutation, MvccStore};
 use koris_storage::redb_engine::RedbEngine;
@@ -55,79 +50,20 @@ impl KvStore for SlowSync {
 
 /// Minimal in-process "network" that errors on any peer message. A
 /// single-node cluster never sends peer messages once it's elected.
-#[derive(Clone)]
-struct NopNetwork;
+use koris_raft::network::OfflinePeers as NopNetwork;
 
-impl openraft::network::RaftNetworkFactory<TypeConfig> for NopNetwork {
-    type Network = NopNet;
-    async fn new_client(&mut self, _target: NodeId, _node: &openraft::BasicNode) -> Self::Network {
-        NopNet
-    }
-}
-
-struct NopNet;
-
-impl openraft::network::RaftNetwork<TypeConfig> for NopNet {
-    async fn append_entries(
-        &mut self,
-        _rpc: openraft::raft::AppendEntriesRequest<TypeConfig>,
-        _option: openraft::network::RPCOption,
-    ) -> Result<
-        openraft::raft::AppendEntriesResponse<NodeId>,
-        openraft::error::RPCError<NodeId, openraft::BasicNode, openraft::error::RaftError<NodeId>>,
-    > {
-        Err(openraft::error::RPCError::Network(
-            openraft::error::NetworkError::new(&std::io::Error::other(
-                "no network in single-node test",
-            )),
-        ))
-    }
-
-    async fn install_snapshot(
-        &mut self,
-        _rpc: openraft::raft::InstallSnapshotRequest<TypeConfig>,
-        _option: openraft::network::RPCOption,
-    ) -> Result<
-        openraft::raft::InstallSnapshotResponse<NodeId>,
-        openraft::error::RPCError<
-            NodeId,
-            openraft::BasicNode,
-            openraft::error::RaftError<NodeId, openraft::error::InstallSnapshotError>,
-        >,
-    > {
-        Err(openraft::error::RPCError::Network(
-            openraft::error::NetworkError::new(&std::io::Error::other(
-                "no network in single-node test",
-            )),
-        ))
-    }
-
-    async fn vote(
-        &mut self,
-        _rpc: openraft::raft::VoteRequest<NodeId>,
-        _option: openraft::network::RPCOption,
-    ) -> Result<
-        openraft::raft::VoteResponse<NodeId>,
-        openraft::error::RPCError<NodeId, openraft::BasicNode, openraft::error::RaftError<NodeId>>,
-    > {
-        Err(openraft::error::RPCError::Network(
-            openraft::error::NetworkError::new(&std::io::Error::other(
-                "no network in single-node test",
-            )),
-        ))
-    }
-}
-
-async fn wait_for_leader(raft: &Raft<TypeConfig>) {
-    let mut rx: tokio::sync::watch::Receiver<RaftMetrics<NodeId, openraft::BasicNode>> =
-        raft.metrics();
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        rx.wait_for(|m| matches!(m.state, openraft::ServerState::Leader)),
-    )
+async fn wait_for_leader(raft: &koris_raft::KorisRaft) {
+    let mut rx: openraft::alias::WatchReceiverOf<
+        TypeConfig,
+        RaftMetrics<koris_raft::types::TypeConfig>,
+    > = raft.metrics();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !matches!(rx.borrow_watched().state, openraft::ServerState::Leader) {
+            rx.changed().await.unwrap();
+        }
+    })
     .await
-    .expect("leader within 10s")
-    .unwrap();
+    .expect("leader within 10s");
 }
 
 fn put(key: String) -> FastetcdLogEntry {
@@ -145,7 +81,7 @@ fn put(key: String) -> FastetcdLogEntry {
 
 /// Queue `n` writes; each records its key once acknowledged.
 fn spawn_writes(
-    raft: &Raft<TypeConfig>,
+    raft: &koris_raft::KorisRaft,
     prefix: &str,
     n: usize,
     done: &Arc<Mutex<Vec<String>>>,
@@ -166,8 +102,9 @@ fn spawn_writes(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sole_voter_read_does_not_wait_for_queued_writes() {
     let dir = tempdir().unwrap();
-    let engine: Arc<dyn KvStore> =
-        Arc::new(SlowSync(RedbEngine::open(dir.path().join("db.redb")).unwrap()));
+    let engine: Arc<dyn KvStore> = Arc::new(SlowSync(
+        RedbEngine::open(dir.path().join("db.redb")).unwrap(),
+    ));
     let mvcc = MvccStore::open(engine.clone()).await.unwrap();
     let sm = FastetcdStateMachine::open(mvcc.clone(), dir.path().join("snapshots"))
         .await
@@ -186,7 +123,7 @@ async fn sole_voter_read_does_not_wait_for_queued_writes() {
         .validate()
         .unwrap(),
     );
-    let raft = Raft::<TypeConfig>::new(1, config, NopNetwork, log, sm.clone())
+    let raft = Raft::<TypeConfig, _>::new(1, config, NopNetwork, log, sm.clone())
         .await
         .unwrap();
 
@@ -194,23 +131,40 @@ async fn sole_voter_read_does_not_wait_for_queued_writes() {
     // barrier refuses.
     assert!(read_barrier(&raft, Some(&local)).await.is_err());
 
-    raft.initialize(BTreeSet::from([1])).await.unwrap();
+    raft.initialize(std::collections::BTreeMap::from([(
+        1u64,
+        openraft::BasicNode::default(),
+    )]))
+    .await
+    .unwrap();
     wait_for_leader(&raft).await;
     raft.client_write(put("warm".into())).await.unwrap();
 
     let done = Arc::new(Mutex::new(Vec::new()));
 
-    // Control: openraft's own barrier waits behind the queue.
+    // Control: measure the upstream barrier under the same load.
     let writes = spawn_writes(&raft, "a", 30, &done);
     tokio::time::sleep(Duration::from_millis(50)).await;
+    let acknowledged = done.lock().unwrap().clone();
     let t = Instant::now();
-    raft.ensure_linearizable().await.unwrap();
+    raft.ensure_linearizable(openraft::ReadPolicy::ReadIndex)
+        .await
+        .unwrap();
     let control = t.elapsed();
+    for key in std::iter::once("warm").chain(acknowledged.iter().map(String::as_str)) {
+        assert_eq!(
+            mvcc.range(key.as_bytes(), b"", 0, 0, false, true)
+                .await
+                .unwrap()
+                .count,
+            1
+        );
+    }
     for w in writes {
         w.await.unwrap();
     }
 
-    // The local barrier does not.
+    // Check the local barrier during a second wave.
     let writes = spawn_writes(&raft, "b", 30, &done);
     tokio::time::sleep(Duration::from_millis(50)).await;
     let mut slowest = Duration::ZERO;
@@ -222,8 +176,14 @@ async fn sole_voter_read_does_not_wait_for_queued_writes() {
         // Linearizable: every write acknowledged before the read began
         // is visible after the barrier.
         for key in &acked {
-            let r = mvcc.range(key.as_bytes(), b"", 0, 0, false, true).await.unwrap();
-            assert_eq!(r.count, 1, "{key} was acknowledged before the read but is not visible");
+            let r = mvcc
+                .range(key.as_bytes(), b"", 0, 0, false, true)
+                .await
+                .unwrap();
+            assert_eq!(
+                r.count, 1,
+                "{key} was acknowledged before the read but is not visible"
+            );
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -231,13 +191,16 @@ async fn sole_voter_read_does_not_wait_for_queued_writes() {
         w.await.unwrap();
     }
 
-    eprintln!("ensure_linearizable behind 30 writes: {control:?}; local barrier slowest: {slowest:?}");
+    eprintln!(
+        "ensure_linearizable behind 30 writes: {control:?}; local barrier slowest: {slowest:?}"
+    );
     assert!(
-        control > Duration::from_secs(1),
-        "control: expected ensure_linearizable to queue behind the writes, took {control:?}"
+        control < Duration::from_secs(1),
+        "control: upstream read queued for {control:?}"
     );
     assert!(
         slowest < 3 * FSYNC,
         "local read barrier took {slowest:?} behind queued writes"
     );
 }
+use openraft::async_runtime::WatchReceiver as _;

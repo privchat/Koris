@@ -33,11 +33,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use openraft::SnapshotMeta;
-
-use crate::types::NodeId;
-
-type Meta = SnapshotMeta<NodeId, openraft::BasicNode>;
+type Meta = openraft::alias::SnapshotMetaOf<crate::types::TypeConfig>;
 
 const SNAP_EXT: &str = "snap";
 const META_EXT: &str = "meta";
@@ -61,7 +57,11 @@ pub const DEFAULT_RETAIN: usize = 1;
 /// Metadata of the newest retained snapshot in `dir`, read without
 /// reconciling or creating the directory (unlike [`SnapshotStore::open`]).
 pub fn latest_meta_in(dir: &Path) -> Option<Meta> {
-    SnapshotStore { dir: dir.to_path_buf(), retain: DEFAULT_RETAIN }.latest_meta()
+    SnapshotStore {
+        dir: dir.to_path_buf(),
+        retain: DEFAULT_RETAIN,
+    }
+    .latest_meta()
 }
 
 /// A directory of retained snapshots.
@@ -454,13 +454,18 @@ pub fn is_out_of_space(e: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openraft::{CommittedLeaderId, LogId};
+    use openraft::{impls::leader_id_adv::LeaderId, LogId};
 
     fn meta_at(index: u64) -> Meta {
-        SnapshotMeta {
-            last_log_id: Some(LogId::new(CommittedLeaderId::new(1, 0), index)),
+        openraft::SnapshotMeta {
+            last_log_id: Some(LogId::new(
+                LeaderId {
+                    term: 1,
+                    node_id: 0,
+                },
+                index,
+            )),
             last_membership: Default::default(),
-            snapshot_id: format!("snap-{index}"),
         }
     }
 
@@ -472,7 +477,7 @@ mod tests {
             store.store(&meta_at(index), &[index as u8; 32]).unwrap();
         }
         assert_eq!(store.indices(), vec![4, 5], "only the newest two survive");
-        assert_eq!(store.latest_meta().unwrap().snapshot_id, "snap-5");
+        assert_eq!(store.latest_meta().unwrap().last_log_id.unwrap().index, 5);
         assert_eq!(store.read_body(5).unwrap(), vec![5u8; 32]);
     }
 
@@ -505,16 +510,28 @@ mod tests {
         store.store(&meta_at(1), &[1u8; 64]).unwrap();
 
         let (file, path) = store.begin_incoming().unwrap();
-        assert_eq!(store.indices(), vec![1], "beginning a transfer rolls nothing off");
+        assert_eq!(
+            store.indices(),
+            vec![1],
+            "beginning a transfer rolls nothing off"
+        );
         drop(file);
         std::fs::remove_file(&path).unwrap(); // what dropping the incoming body does
-        assert_eq!(store.indices(), vec![1], "the abandoned transfer left the snapshot");
+        assert_eq!(
+            store.indices(),
+            vec![1],
+            "the abandoned transfer left the snapshot"
+        );
         assert_eq!(store.read_body(1).unwrap(), vec![1u8; 64]);
 
         let (mut file, path) = store.begin_incoming().unwrap();
         file.write_all(&[2u8; 64]).unwrap();
         store.adopt(&meta_at(2), &file, &path).unwrap();
-        assert_eq!(store.indices(), vec![2], "an adopted transfer takes the one slot");
+        assert_eq!(
+            store.indices(),
+            vec![2],
+            "an adopted transfer takes the one slot"
+        );
     }
 
     #[test]
@@ -580,7 +597,7 @@ mod tests {
         assert!(!path.exists(), "the temp file is renamed, not copied");
         assert_eq!(store.indices(), vec![9]);
         assert_eq!(store.read_body(9).unwrap(), vec![9u8; 64]);
-        assert_eq!(store.latest_meta().unwrap().snapshot_id, "snap-9");
+        assert_eq!(store.latest_meta().unwrap().last_log_id.unwrap().index, 9);
     }
 
     #[test]

@@ -11,23 +11,32 @@
 use std::sync::Arc;
 
 use openraft::storage::RaftStateMachine;
-use openraft::{Entry, EntryPayload, LeaderId, LogId, Membership, StoredMembership};
+use openraft::{
+    impls::leader_id_adv::LeaderId, Entry, EntryPayload, LogId, Membership, StoredMembership,
+};
 use tempfile::tempdir;
 
-use koris_raft::types::{FastetcdLogEntry, NodeId, TypeConfig};
+use koris_raft::types::FastetcdLogEntry;
 use koris_raft::FastetcdStateMachine;
 use koris_storage::mvcc::{Mutation, MvccStore};
 use koris_storage::redb_engine::RedbEngine;
 use koris_storage::KvStore;
 
-fn log_id(term: u64, index: u64) -> LogId<NodeId> {
+fn log_id(term: u64, index: u64) -> koris_raft::KorisLogId {
     LogId {
-        leader_id: LeaderId::new(term, 1),
+        leader_id: LeaderId {
+            term: term,
+            node_id: 1,
+        },
         index,
     }
 }
 
-fn put_entry(index: u64, key: &str, value: &str) -> Entry<TypeConfig> {
+fn put_entry(
+    index: u64,
+    key: &str,
+    value: &str,
+) -> openraft::alias::EntryOf<koris_raft::types::TypeConfig> {
     Entry {
         log_id: log_id(1, index),
         payload: EntryPayload::Normal(FastetcdLogEntry::Apply {
@@ -52,7 +61,9 @@ where
 {
     let engine: Arc<dyn KvStore> = Arc::new(RedbEngine::open(path).unwrap());
     let mvcc = MvccStore::open(engine).await.unwrap();
-    let sm = FastetcdStateMachine::open(mvcc.clone(), path.parent().unwrap().join("snapshots")).await.unwrap();
+    let sm = FastetcdStateMachine::open(mvcc.clone(), path.parent().unwrap().join("snapshots"))
+        .await
+        .unwrap();
     f(sm, mvcc).await
 }
 
@@ -63,7 +74,7 @@ async fn last_applied_survives_restart() {
 
     // First "process": apply three normal entries.
     with_reopened(&path, |mut sm, mvcc| async move {
-        sm.apply(vec![
+        sm.apply_entries(vec![
             put_entry(1, "a", "1"),
             put_entry(2, "b", "2"),
             put_entry(3, "c", "3"),
@@ -99,8 +110,8 @@ async fn membership_entries_persist_their_log_id() {
     // folds their staged log id into a write batch — flush_raft_meta
     // has to commit it or the restart replays them.
     with_reopened(&path, |mut sm, _mvcc| async move {
-        let members = Membership::new(vec![[1, 2, 3].into_iter().collect()], None);
-        sm.apply(vec![
+        let members = Membership::new_with_defaults(vec![[1, 2, 3].into_iter().collect()], []);
+        sm.apply_entries(vec![
             put_entry(1, "a", "1"),
             Entry {
                 log_id: log_id(1, 2),
@@ -151,7 +162,9 @@ async fn recovery_floor_only_applies_to_damaged_stores() {
     // floor must not clobber it.
     let healthy = dir.path().join("healthy.redb");
     with_reopened(&healthy, |mut sm, _mvcc| async move {
-        sm.apply(vec![put_entry(1, "a", "1")]).await.unwrap();
+        sm.apply_entries(vec![put_entry(1, "a", "1")])
+            .await
+            .unwrap();
     })
     .await;
     with_reopened(&healthy, |mut sm, _mvcc| async move {
@@ -202,7 +215,7 @@ async fn restart_does_not_double_apply() {
     let path = dir.path().join("raft.redb");
 
     with_reopened(&path, |mut sm, _mvcc| async move {
-        sm.apply(vec![put_entry(1, "k", "v1"), put_entry(2, "k", "v2")])
+        sm.apply_entries(vec![put_entry(1, "k", "v1"), put_entry(2, "k", "v2")])
             .await
             .unwrap();
     })

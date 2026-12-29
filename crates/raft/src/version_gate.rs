@@ -10,10 +10,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use openraft::Raft;
-
 use crate::network::{ConfirmError, WriteForwarder};
-use crate::types::{NodeId, TypeConfig};
+use crate::types::NodeId;
 
 /// Persisted Raft feature level inherited at the Koris version reset.
 /// Advance only when the log compatibility contract changes.
@@ -44,7 +42,10 @@ pub enum PreId {
 impl Version {
     /// The release `major.minor.patch`, no pre-release.
     pub fn release(core: (u64, u64, u64)) -> Self {
-        Self { core, pre: Vec::new() }
+        Self {
+            core,
+            pre: Vec::new(),
+        }
     }
 
     pub fn is_prerelease(&self) -> bool {
@@ -55,12 +56,14 @@ impl Version {
 impl Ord for Version {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         use std::cmp::Ordering;
-        self.core.cmp(&other.core).then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
-            (true, true) => Ordering::Equal,
-            (true, false) => Ordering::Greater,
-            (false, true) => Ordering::Less,
-            (false, false) => self.pre.cmp(&other.pre),
-        })
+        self.core
+            .cmp(&other.core)
+            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => self.pre.cmp(&other.pre),
+            })
     }
 }
 
@@ -94,7 +97,8 @@ pub fn parse_version(v: &str) -> Option<Version> {
         Some((v, b)) => (v, Some(b)),
         None => (v, None),
     };
-    let ident_ok = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let ident_ok =
+        |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
     if let Some(b) = build {
         if !b.split('.').all(ident_ok) {
             return None;
@@ -111,7 +115,9 @@ pub fn parse_version(v: &str) -> Option<Version> {
         s.parse().ok()
     };
     let parts: Vec<&str> = core.split('.').collect();
-    let [a, b, c] = parts.as_slice() else { return None };
+    let [a, b, c] = parts.as_slice() else {
+        return None;
+    };
     let core = (num(a)?, num(b)?, num(c)?);
     let mut ids = Vec::new();
     if let Some(p) = pre {
@@ -133,7 +139,10 @@ pub fn parse_version(v: &str) -> Option<Version> {
 pub enum GateError {
     /// The member answered with an older version (`None`: older than
     /// `ConfirmLeader` itself, 1.10).
-    Older { member: NodeId, version: Option<String> },
+    Older {
+        member: NodeId,
+        version: Option<String>,
+    },
     /// The member did not answer.
     Unreachable { member: NodeId, error: String },
     /// A downgrade to `target`, older than the gate's version, is in
@@ -142,9 +151,12 @@ pub enum GateError {
 }
 
 /// The current membership's key: its log index + 1 (0: none yet).
-pub fn membership_key(raft: &Raft<TypeConfig>) -> u64 {
-    let m = raft.metrics().borrow().clone();
-    m.membership_config.log_id().map(|l| l.index + 1).unwrap_or(0)
+pub fn membership_key(raft: &crate::KorisRaft) -> u64 {
+    let m = raft.metrics().borrow_watched().clone();
+    m.membership_config
+        .log_id()
+        .map(|l| l.index + 1)
+        .unwrap_or(0)
 }
 
 /// Whether a downgrade to `target` holds a gate opening at `min`: the
@@ -179,7 +191,11 @@ impl std::fmt::Debug for MembersAtLeast {
 
 impl MembersAtLeast {
     pub const fn new(min: (u64, u64, u64)) -> Self {
-        Self { min, passed: AtomicU64::new(0), hold: std::sync::OnceLock::new() }
+        Self {
+            min,
+            passed: AtomicU64::new(0),
+            hold: std::sync::OnceLock::new(),
+        }
     }
 
     /// Closed while `mvcc`'s downgrade target is older than `min`
@@ -201,7 +217,7 @@ impl MembersAtLeast {
     }
 
     /// Passed for the current membership already, and not held: no RPC.
-    pub fn passed(&self, raft: &Raft<TypeConfig>) -> bool {
+    pub fn passed(&self, raft: &crate::KorisRaft) -> bool {
         self.held().is_none() && self.passed.load(Ordering::Acquire) == membership_key(raft) + 1
     }
 
@@ -209,7 +225,7 @@ impl MembersAtLeast {
     /// while a downgrade target older than `min` is set.
     pub async fn check(
         &self,
-        raft: &Raft<TypeConfig>,
+        raft: &crate::KorisRaft,
         forwarder: &WriteForwarder,
     ) -> Result<(), GateError> {
         if let Some(target) = self.held() {
@@ -220,16 +236,33 @@ impl MembersAtLeast {
             return Ok(());
         }
         let others: Vec<NodeId> = {
-            let m = raft.metrics().borrow().clone();
-            m.membership_config.membership().nodes().map(|(id, _)| *id).filter(|id| *id != m.id).collect()
+            let m = raft.metrics().borrow_watched().clone();
+            m.membership_config
+                .membership()
+                .nodes()
+                .map(|(id, _)| *id)
+                .filter(|id| *id != m.id)
+                .collect()
         };
         for member in others {
             match forwarder.confirm_leader(member, 0, PROBE).await {
-                Ok(r) if parse_version(&r.version).is_some_and(|v| v >= Version::release(self.min)) => {}
-                Ok(r) => return Err(GateError::Older { member, version: Some(r.version) }),
-                Err(ConfirmError::Older) => return Err(GateError::Older { member, version: None }),
+                Ok(r)
+                    if parse_version(&r.version)
+                        .is_some_and(|v| v >= Version::release(self.min)) => {}
+                Ok(r) => {
+                    return Err(GateError::Older {
+                        member,
+                        version: Some(r.version),
+                    });
+                }
+                Err(ConfirmError::Older) => {
+                    return Err(GateError::Older {
+                        member,
+                        version: None,
+                    });
+                }
                 Err(ConfirmError::Unreachable(error)) => {
-                    return Err(GateError::Unreachable { member, error })
+                    return Err(GateError::Unreachable { member, error });
                 }
             }
         }
@@ -253,7 +286,10 @@ mod tests {
         assert!(holds("1.46.0-rc1", (1, 46, 0)));
         assert!(!holds("1.46.0", (1, 46, 0)));
         assert!(!holds("1.45.0", (1, 44, 0)));
-        assert!(holds("junk", (1, 0, 0)), "a target that does not parse holds every gate");
+        assert!(
+            holds("junk", (1, 0, 0)),
+            "a target that does not parse holds every gate"
+        );
         let gate = MembersAtLeast::new((1, 46, 0));
         assert_eq!(gate.held(), None, "no store: nothing holds it");
     }
@@ -265,7 +301,17 @@ mod tests {
         assert_eq!(v("1.22.1-rc1").core, (1, 22, 1));
         assert!(v("1.22.1-rc1").is_prerelease());
         assert_eq!(v("v1.22.0+abc.1"), Version::release((1, 22, 0)));
-        for bad in ["junk", "", "1.22", "1.22.0.1", "1.22.0-", "1.22.0-rc..1", "1.22.0+", "1.x.0", "1.22.0-rc_1"] {
+        for bad in [
+            "junk",
+            "",
+            "1.22",
+            "1.22.0.1",
+            "1.22.0-",
+            "1.22.0-rc..1",
+            "1.22.0+",
+            "1.x.0",
+            "1.22.0-rc_1",
+        ] {
             assert_eq!(parse_version(bad), None, "{bad:?}");
         }
         assert!(v("1.21.9") < Version::release((1, 22, 0)));
@@ -291,8 +337,16 @@ mod tests {
             let (a, b) = (parse_version(w[0]).unwrap(), parse_version(w[1]).unwrap());
             assert!(a < b, "{} < {}", w[0], w[1]);
         }
-        assert_eq!(parse_version("1.0.0+x").unwrap().cmp(&parse_version("1.0.0+y").unwrap()), std::cmp::Ordering::Equal);
-        assert_eq!(parse_version("1.0.0-rc.1").unwrap().to_string(), "1.0.0-rc.1");
+        assert_eq!(
+            parse_version("1.0.0+x")
+                .unwrap()
+                .cmp(&parse_version("1.0.0+y").unwrap()),
+            std::cmp::Ordering::Equal
+        );
+        assert_eq!(
+            parse_version("1.0.0-rc.1").unwrap().to_string(),
+            "1.0.0-rc.1"
+        );
     }
 
     #[test]
@@ -303,3 +357,5 @@ mod tests {
         assert!(parse_version("1.22.1-rc1").unwrap() >= min);
     }
 }
+
+use openraft::async_runtime::WatchReceiver as _;

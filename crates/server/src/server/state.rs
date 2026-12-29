@@ -3,7 +3,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use openraft::Raft;
 use koris_domain::Status;
 
 use crate::server::auth::AuthState;
@@ -12,12 +11,10 @@ use crate::server::recovery::RecoveryAlarm;
 use crate::server::space::SpaceGuard;
 use crate::server::traffic::{GaugeHold, Traffic};
 use koris_raft::precheck::{self, PrecheckError};
-use koris_raft::{ProposeError, Proposer};
 use koris_raft::types::MembershipChange;
+use koris_raft::{FastetcdLogEntry, FastetcdLogResponse, FastetcdStateMachine, WriteForwarder};
+use koris_raft::{ProposeError, Proposer};
 use koris_storage::mvcc::Refusal;
-use koris_raft::{
-    FastetcdLogEntry, FastetcdLogResponse, FastetcdStateMachine, TypeConfig, WriteForwarder,
-};
 
 /// Bundle of handles every gRPC service needs: the Raft node (for
 /// proposing writes), the state machine (for direct reads and
@@ -25,7 +22,7 @@ use koris_raft::{
 /// that go into every `ResponseHeader`.
 #[derive(Clone)]
 pub struct ServerState {
-    pub raft: Raft<TypeConfig>,
+    pub raft: koris_raft::KorisRaft,
     pub sm: FastetcdStateMachine,
     /// The cluster id every response carries: this member's own until the
     /// cluster's is replicated, then the cluster's (fastetcd#38).
@@ -91,7 +88,7 @@ pub struct ServerState {
 
 impl ServerState {
     pub fn new(
-        raft: Raft<TypeConfig>,
+        raft: koris_raft::KorisRaft,
         sm: FastetcdStateMachine,
         cluster_id: u64,
         member_id: u64,
@@ -99,8 +96,12 @@ impl ServerState {
     ) -> Self {
         let auth = sm.mvcc().auth_memory().clone();
         let mvcc = sm.mvcc().clone();
-        let lessor =
-            koris_raft::lessor::Lessor::new(raft.clone(), sm.mvcc().clone(), forwarder.clone(), None);
+        let lessor = koris_raft::lessor::Lessor::new(
+            raft.clone(),
+            sm.mvcc().clone(),
+            forwarder.clone(),
+            None,
+        );
         Self {
             lessor,
             raft,
@@ -122,16 +123,22 @@ impl ServerState {
             // Every gate is held while a downgrade target older than it is
             // set (fastetcd#202).
             nested_txn_gate: Arc::new(
-                crate::server::version_gate::MembersAtLeast::new(crate::server::version_gate::NESTED_TXN_SINCE)
-                    .held_by(mvcc.clone()),
+                crate::server::version_gate::MembersAtLeast::new(
+                    crate::server::version_gate::NESTED_TXN_SINCE,
+                )
+                .held_by(mvcc.clone()),
             ),
             start_revision_gate: Arc::new(
-                crate::server::version_gate::MembersAtLeast::new(crate::server::start_revision::START_REVISION_SINCE)
-                    .held_by(mvcc.clone()),
+                crate::server::version_gate::MembersAtLeast::new(
+                    crate::server::start_revision::START_REVISION_SINCE,
+                )
+                .held_by(mvcc.clone()),
             ),
             put_versions_gate: Arc::new(
-                crate::server::version_gate::MembersAtLeast::new(crate::server::put_versions::PUT_VERSIONS_SINCE)
-                    .held_by(mvcc.clone()),
+                crate::server::version_gate::MembersAtLeast::new(
+                    crate::server::put_versions::PUT_VERSIONS_SINCE,
+                )
+                .held_by(mvcc.clone()),
             ),
             downgrade_gate: Arc::new(crate::server::version_gate::MembersAtLeast::new(
                 crate::server::downgrade::DOWNGRADE_TARGET_SINCE,
@@ -183,7 +190,10 @@ impl ServerState {
     /// Let a sole-voter leader serve linearizable reads from its own
     /// log and state machine progress (fastetcd#71): `progress` from
     /// the node's `WalLogStore`, and its state machine's applied index.
-    pub fn with_local_read_index(mut self, progress: koris_raft::kv_log_store::LogProgress) -> Self {
+    pub fn with_local_read_index(
+        mut self,
+        progress: koris_raft::kv_log_store::LogProgress,
+    ) -> Self {
         self.read_index = Some(koris_raft::LocalReadIndex::new(
             progress,
             self.sm.applied_index(),
@@ -230,7 +240,7 @@ impl ServerState {
         let applied = self
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .last_applied
             .map_or(0, |l| l.index);
         let committed = self
@@ -262,7 +272,7 @@ impl ServerState {
 
     /// Fetch the current raft term — used for `ResponseHeader.raft_term`.
     pub async fn current_term(&self) -> u64 {
-        self.raft.metrics().borrow().current_term
+        self.raft.metrics().borrow_watched().current_term
     }
 
     /// Propose a write. If this node isn't the raft leader, openraft's
@@ -271,10 +281,7 @@ impl ServerState {
     /// #4), hand the same entry off to the leader over the peer
     /// channel via `forwarder` and return its result as if it had
     /// been applied locally.
-    pub async fn propose(
-        &self,
-        entry: FastetcdLogEntry,
-    ) -> Result<FastetcdLogResponse, Status> {
+    pub async fn propose(&self, entry: FastetcdLogEntry) -> Result<FastetcdLogResponse, Status> {
         // etcd's `ErrRequestTooLarge`: the request, as the log would hold
         // it, over `--max-request-bytes` (#54).
         if let Some(max) = self.max_request_bytes {
@@ -294,35 +301,57 @@ impl ServerState {
         // before proposing it (see `koris_raft::precheck`). A follower
         // forwards and the leader checks.
         if precheck::is_leader(&self.raft) {
-            match precheck::check(&self.raft, self.read_index.as_ref(), self.sm.mvcc(), &entry).await {
+            match precheck::check(&self.raft, self.read_index.as_ref(), self.sm.mvcc(), &entry)
+                .await
+            {
                 Ok(()) => {}
                 Err(PrecheckError::LeaseNotFound) => {
-                    return Err(Status::not_found(precheck::LEASE_NOT_FOUND))
+                    return Err(Status::not_found(precheck::LEASE_NOT_FOUND));
                 }
                 Err(PrecheckError::Refused(r)) => return Err(refusal_status(&r)),
                 Err(PrecheckError::Unavailable(m)) => return Err(Status::unavailable(m)),
             }
         }
-        let result = match &self.proposer {
-            Some(p) => p.propose(entry.clone()).await,
-            None => self
-                .raft
-                .client_write(entry.clone())
-                .await
-                .map(|w| w.data)
-                .map_err(ProposeError::from),
+        let submit = || async {
+            match &self.proposer {
+                Some(p) => p.propose(entry.clone()).await,
+                None => self
+                    .raft
+                    .client_write(entry.clone())
+                    .await
+                    .map(|w| w.data)
+                    .map_err(ProposeError::from),
+            }
+        };
+        // A new leader can be visible before its first quorum acknowledgement.
+        // Only a definite refusal before append permits a second submission.
+        let result = match submit().await {
+            Err(ProposeError::LeaseExpired) => {
+                koris_raft::read_barrier(&self.raft, None)
+                    .await
+                    .map_err(|e| Status::unavailable(format!("leader confirmation: {e}")))?;
+                submit().await
+            }
+            result => result,
         };
         let response = match result {
             Ok(r) => r,
-            Err(ProposeError::Overloaded) => return Err(Status::resource_exhausted("proposal queue saturated")),
-            Err(ProposeError::ForwardToLeader { leader_id: Some(leader_id), .. }) => {
-                self.forwarder.forward(leader_id, &entry).await.map_err(|msg| {
+            Err(ProposeError::Overloaded) => {
+                return Err(Status::resource_exhausted("proposal queue saturated"));
+            }
+            Err(ProposeError::ForwardToLeader {
+                leader_id: Some(leader_id),
+                ..
+            }) => self
+                .forwarder
+                .forward(leader_id, &entry)
+                .await
+                .map_err(|msg| {
                     if msg == precheck::LEASE_NOT_FOUND {
                         return Status::not_found(msg);
                     }
                     Status::unavailable(format!("forwarded write to leader {leader_id}: {msg}"))
-                })?
-            }
+                })?,
             Err(e) => return Err(Status::unavailable(format!("raft client_write: {e}"))),
         };
         // Refused at apply: nothing was applied; the client gets etcd's
@@ -357,7 +386,7 @@ impl ServerState {
         match koris_raft::read_barrier(&self.raft, self.read_index.as_ref()).await {
             Ok(()) => Ok(None),
             Err(e) => {
-                if let Some(fwd) = e.forward_to_leader::<openraft::BasicNode>() {
+                if let Some(fwd) = e.forward_to_leader() {
                     if let Some(leader_id) = fwd.leader_id {
                         return self
                             .forwarder
@@ -384,18 +413,22 @@ impl ServerState {
         node_id: koris_raft::NodeId,
         addr: &str,
     ) -> Result<(), Status> {
-        let change = MembershipChange::AddLearner { node_id, addr: addr.to_string() };
+        let change = MembershipChange::AddLearner {
+            node_id,
+            addr: addr.to_string(),
+        };
         if let Some(sent) = self.membership_to_leader(&change).await {
             return sent;
         }
         match koris_raft::network::change_membership_waiting(&self.raft, || {
-            self.raft.add_learner(node_id, openraft::BasicNode::new(addr), false)
+            self.raft
+                .add_learner(node_id, openraft::BasicNode::new(addr), false)
         })
         .await
         {
             Ok(_) => Ok(()),
-            Err(e) => {
-                self.forward_membership(
+            Err(e) => self
+                .forward_membership(
                     &e,
                     MembershipChange::AddLearner {
                         node_id,
@@ -403,10 +436,7 @@ impl ServerState {
                     },
                 )
                 .await
-                .unwrap_or_else(|| {
-                    Err(Status::unavailable(format!("raft add_learner: {e}")))
-                })
-            }
+                .unwrap_or_else(|| Err(Status::unavailable(format!("raft add_learner: {e}")))),
         }
     }
 
@@ -416,7 +446,9 @@ impl ServerState {
         &self,
         voters: std::collections::BTreeSet<koris_raft::NodeId>,
     ) -> Result<(), Status> {
-        let change = MembershipChange::SetVoters { voters: voters.iter().copied().collect() };
+        let change = MembershipChange::SetVoters {
+            voters: voters.iter().copied().collect(),
+        };
         if let Some(sent) = self.membership_to_leader(&change).await {
             return sent;
         }
@@ -434,9 +466,7 @@ impl ServerState {
                     },
                 )
                 .await
-                .unwrap_or_else(|| {
-                    Err(Status::unavailable(format!("raft change_membership: {e}")))
-                })
+                .unwrap_or_else(|| Err(Status::unavailable(format!("raft change_membership: {e}"))))
             }
         }
     }
@@ -449,7 +479,10 @@ impl ServerState {
         node_id: koris_raft::NodeId,
         addr: &str,
     ) -> Result<(), Status> {
-        let forwarded = MembershipChange::SetNodeAddr { node_id, addr: addr.to_string() };
+        let forwarded = MembershipChange::SetNodeAddr {
+            node_id,
+            addr: addr.to_string(),
+        };
         if let Some(sent) = self.membership_to_leader(&forwarded).await {
             return sent;
         }
@@ -460,13 +493,17 @@ impl ServerState {
         .await
         {
             Ok(_) => Ok(()),
-            Err(e) => self
-                .forward_membership(
+            Err(e) => {
+                self.forward_membership(
                     &e,
-                    MembershipChange::SetNodeAddr { node_id, addr: addr.to_string() },
+                    MembershipChange::SetNodeAddr {
+                        node_id,
+                        addr: addr.to_string(),
+                    },
                 )
                 .await
-                .unwrap_or_else(|| Err(Status::unavailable(format!("raft change_membership: {e}")))),
+                .unwrap_or_else(|| Err(Status::unavailable(format!("raft change_membership: {e}"))))
+            }
         }
     }
 
@@ -480,12 +517,19 @@ impl ServerState {
     async fn membership_to_leader(&self, change: &MembershipChange) -> Option<Result<(), Status>> {
         let leader = {
             let m = self.raft.metrics();
-            let m = m.borrow();
+            let m = m.borrow_watched();
             m.current_leader.filter(|l| *l != m.id)
         }?;
-        Some(self.forwarder.forward_membership(leader, change).await.map_err(|msg| {
-            Status::unavailable(format!("forwarded membership change to leader {leader}: {msg}"))
-        }))
+        Some(
+            self.forwarder
+                .forward_membership(leader, change)
+                .await
+                .map_err(|msg| {
+                    Status::unavailable(format!(
+                        "forwarded membership change to leader {leader}: {msg}"
+                    ))
+                }),
+        )
     }
 
     /// If `err` is a `ForwardToLeader` naming a leader, send `change`
@@ -498,16 +542,14 @@ impl ServerState {
     /// ForwardToLeader to the client instead is the #7 compat gap.
     async fn forward_membership<E>(
         &self,
-        err: &openraft::error::RaftError<koris_raft::NodeId, E>,
+        err: &openraft::errors::RaftError<koris_raft::types::TypeConfig, E>,
         change: MembershipChange,
     ) -> Option<Result<(), Status>>
     where
         E: std::error::Error
-            + openraft::TryAsRef<
-                openraft::error::ForwardToLeader<koris_raft::NodeId, openraft::BasicNode>,
-            >,
+            + openraft::TryAsRef<openraft::errors::ForwardToLeader<koris_raft::types::TypeConfig>>,
     {
-        let fwd = err.forward_to_leader::<openraft::BasicNode>()?;
+        let fwd = err.forward_to_leader()?;
         let leader_id = fwd.leader_id?;
         Some(
             self.forwarder
@@ -547,3 +589,5 @@ pub async fn response_header(
         raft_term: state.current_term().await,
     }
 }
+
+use openraft::async_runtime::WatchReceiver as _;
