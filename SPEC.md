@@ -437,3 +437,11 @@ python3 tools/capacity.py build/k07 --peak-revisions-per-sec 250 \
 - 回归结果。工作区 593 通过、0 失败、2 默认忽略（quick_repair_child 由父测试调用，two_phase_commit_cost 单独 Release 通过），OpenRaft 192、协议 4、Rust SDK 8、跨 SDK 契约 7、容量及诊断工具 7 通过。Rust maintenance_routes 首次返回 14 Unavailable，未捕获失败调用栈，整套复跑及 13 次单项复验通过，原因未定。Kotlin Native、TLS 轮换及错误 SAN、三组并发集群、独立实例故障注入、网络隔离恢复通过。
 - 计划停机与异常断连分别验证 1248、1176 次写入，相邻成功操作最大间隔 380、4055 ms。异常断连有 3 次结果未知，回查找到 1 次，另有一次读取失败。无多数派时 4.139 秒结束测试。结果未知不能自动重放。
 - Linux ARM64 Release 长稳约 78 分钟，history 6 组和 cache 9 组各 8 轮，80 万加 86.4 万业务写入。所有场景休息期 FD 相对起点最大增量 0，末次 Watcher 0，提案拒绝、过期、取消及 Watch 重同步和滞后取消计数均为 0。提交前最大等待 185424 µs。history 的 Watch 场景 trim 后 RSS 为 134828 KiB（不压缩）和 38220 KiB（保留 1000 revision）。这次观测不构成长期内存上界。
+
+### 生产预检与维护验收
+
+- [逐台发布规程](docs/deployment/production.md) 与 [成员参数样例](docs/deployment/member.example.json)。复用 tools/capacity.py，未传 --deployment 时沿用内存估算入口。传入时另查单成员退出后的多数派、探针收敛及停机时间、Watch、FD、磁盘与额外 RSS。容量上限须留正余量，多数派允许恰好满足。历史样本不完整、计数倒退或输入越界须拒绝。严格模式禁止直接放行超出测量区间或有 Watch 重同步、滞后取消的样本。
+- 复用 RP-16/17 Linux history 实测文件。示例输入每秒 250 个 revision，回放 60 秒，压缩滞后 20 秒，保留 15000，峰值 20000。Put、Watch 估算分别为 69738816、66282240 字节。预留 256 MiB，额外 RSS 按 256 MiB 输入。1024 MiB 退出 0，512 MiB 两项超预算退出 1，256 MiB 无可用预算退出 2。这些输入是示例，未取得实际部署的峰值及恢复时限。
+- maintenance_routes 在同机四组并发冷启动中，原判断第一次运行 120 次有 3 次首次写入返回 Unavailable。第二轮 120 次有 2 次，Raft 明确返回 ForwardToLeader 且无可转发目标。失败均发生在发出 SIGTERM 前。单成员 status 的 Leader 观察与后续提案之间可能发生选举变化。仅对该成员再查一次同任期与日志应用进度仍有 1/120 失败，未保留此 SDK 改动。
+- 冷启动测试的前置条件调整为三个投票成员均已有非零 revision 与应用进度，跨一个默认心跳周期两次报告同一 Leader 和任期，且该 Leader 在成员集中。等待受 20 秒预算约束。之后仍使用原始 Routes 发现，写入只发一次。各阶段附带失败上下文。四组并发各 60 次，240 次全部通过。该约束仅用于建立健康的测试起点，生产发现不强制全员在线。发现后仍可能失去 Leader，14 仍按结果未知处理。
+- 远端基线 c2f1ee2 / d5300f2 的 4 个工作流全部成功，链接见 TODO。后续本地预检及测试改动另验，工作区 593 通过、2 默认忽略，磁盘成本测试单独 Release 通过。OpenRaft 192、协议 4、Rust SDK 含文档 9、跨 SDK 7、容量与压力工具 9 通过。Native 测试、TLS 滚动换证和错误 SAN 复验通过。计划停机演练 verified=741、readFailed=2、unknown=0，异常断连 verified=885、unknown=4、found=1，最大成功间隔分别 1176、3881 ms。无多数派停止用时 4.178 秒。故障注入有可观测业务中断，不承诺无损切换。

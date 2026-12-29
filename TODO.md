@@ -152,5 +152,7 @@ RT-06、08 已在 macOS ARM64 验证回环 TLS、错误 CA 拒绝、鉴权写入
 - [x] RP-16 就绪探针摘除、TCP 转发、在途排空与 Leader 移交验收。
 - [x] RP-17 逐写阶段、虚拟机与宿主采样关联，受控同步延迟复验。
 - [ ] [隔离部署与压力复验](docs/benchmarks/rp17.md) 后仍需在实际负载均衡器测传播时间和长连接切换，采集生产宿主调度及设备数据。真实多主机、独占物理机 NVMe 保持待验。
-- [x] RP-16/17 本地回归与 Linux Release 15 场景长稳通过，详见 SPEC.md。新增部署演练与诊断负例已写入工作流，待下次推送运行。
-- [ ] 跟踪 Rust SDK maintenance_routes 首次 Unavailable。若重现，保留调用阶段、成员状态和选主时间线，禁止通过重放写入掩盖异常。
+- [x] RP-16/17 本地回归与 Linux Release 15 场景长稳通过，详见 SPEC.md。[Koris c2f1ee2](https://github.com/privchat/koris/actions/runs/52402273430) 的部署演练与诊断负例通过。Kotlin d5300f2 三处固定引用对应的 [Native](https://github.com/privchat/koris-kotlin/actions/runs/52402283709)、[K-07](https://github.com/privchat/koris-kotlin/actions/runs/52402283628)、[K-07B](https://github.com/privchat/koris-kotlin/actions/runs/52402283812) 全部通过。
+- [x] maintenance_routes 定位到初始选主与首次写入竞态。测试前核验初始集群收敛，保留分阶段错误，四组并发 240 次通过，无写入重试。
+- [x] [生产部署规程](docs/deployment/production.md) 和逐成员容量预检。加入多数派、摘除与停机、内存、磁盘、Watch 和 FD 边界，三种 CLI 退出码已复验。
+- [ ] 用生产实测替换样例，复测单节点维护后的峰值和剩余资源。真实多主机与独占物理机 NVMe 保留待验。

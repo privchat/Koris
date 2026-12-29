@@ -1,0 +1,15 @@
+{
+  "voters": 3,
+  "ready_voters": 3,
+  "withdraw_ms": 2000,
+  "removal_ms": 1500,
+  "stop_ms": 30000,
+  "close_flush_ms": 8000,
+  "peak_watches": 1400,
+  "watch_budget": 2048,
+  "peak_fd": 5000,
+  "fd_limit": 8192,
+  "disk_peak_mib": 16384,
+  "disk_limit_mib": 32768,
+  "extra_rss_mib": 256
+}
