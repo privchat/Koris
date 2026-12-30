@@ -1549,7 +1549,7 @@ dependencies = [
 [[package]]
 name = "koris-client"
 version = "0.1.0"
-source = "git+https://github.com/privchat/koris-client.git?rev=06b8d7e2bf08cc6e2ebd9c0748758d9c09118392#06b8d7e2bf08cc6e2ebd9c0748758d9c09118392"
+source = "git+https://github.com/privchat/koris-client.git?rev=7f9b834f3dc5ffaf1e03d2ebb93b0fe7a49888ab#7f9b834f3dc5ffaf1e03d2ebb93b0fe7a49888ab"
 dependencies = [
  "anyhow",
  "base64",
@@ -1775,7 +1775,7 @@ checksum = "8e287095830c160a80cbc51832911150becf84904ca78824daa872af780dfb66"
 [[package]]
 name = "msgtrans"
 version = "2.1.0"
-source = "git+https://github.com/zoujiaqing/msgtrans.git?rev=bc3f58e79c26f5b31164aa55a0aed323d2d302b7#bc3f58e79c26f5b31164aa55a0aed323d2d302b7"
+source = "git+https://github.com/zoujiaqing/msgtrans.git?rev=f4d167471b4873d52f3b88d584979faad0136d1e#f4d167471b4873d52f3b88d584979faad0136d1e"
 dependencies = [
  "async-trait",
  "bytes",

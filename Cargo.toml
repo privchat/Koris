@@ -24,7 +24,7 @@ authors = ["Koris contributors", "fastetcd contributors"]
 repository = "https://github.com/privchat/Koris"
 
 [workspace.dependencies]
-msgtrans = { version = "=2.1.0", git = "https://github.com/zoujiaqing/msgtrans.git", rev = "bc3f58e79c26f5b31164aa55a0aed323d2d302b7", default-features = false, features = ["tcp-tls"] }
+msgtrans = { version = "=2.1.0", git = "https://github.com/zoujiaqing/msgtrans.git", rev = "f4d167471b4873d52f3b88d584979faad0136d1e", default-features = false, features = ["tcp-tls"] }
 criterion = { version = "0.5", features = ["async_tokio"] }
 argon2 = "0.5"
 rand = "0.8"

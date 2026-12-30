@@ -198,10 +198,18 @@ RT-06、08 已在 macOS ARM64 验证回环 TLS、错误 CA 拒绝、鉴权写入
 - [x] P0-01 msgtrans 2.1.0 候选 bc3f58e 库在 Rust 1.88 编译，稳定版工具链 243 项测试、单包发布 dry-run 及 2.0.0 双向互通通过。
 - [x] P0-02 八包联合打包、规范化清单及摘要检查，解包后隔离构建 Release。官方 OpenRaft 0.10.2，服务依赖树无旧 RPC 栈。
 - [x] P0-03 Rust 客户端替换两处高版本 API，1.88.0 联合候选全目标及最小库、仅客户端、仅服务端编译通过。三仓增加 MSRV 作业。
-- [x] P0-03 本地固定 protocol 2f1d4a1、client 06b8d7e、msgtrans bc3f58e，同步 Cargo.lock。使用本机 Git 对象缓存，原工作区和独立源码目录都通过 1.88.0 离线锁定检查。
+- [x] P0-03 上轮固定 protocol 2f1d4a1、client 06b8d7e、msgtrans bc3f58e，同步 Cargo.lock。使用本机 Git 对象缓存，原工作区和独立源码目录都通过 1.88.0 离线锁定检查。
 - [ ] 远端复验。上一轮四仓 CI 通过，重新验收 com.netonstream 坐标迁移后的固定引用。
 - [ ] P0-04 msgtrans 和 koris-protocol 单包 dry-run 通过，按提交发布入口已实现。公开索引 msgtrans 最新为 2.0.0，七个 Koris 包查询为 404。名称、发布权限、逐包公开解析和安装待验。
 - [ ] P0-05 Maven 本地签名、独立验签与三端消费通过。已确认 com.netonstream 可访问且公钥可发现，公开发布与下载待验。
 - [x] P0-06 本机三进程停写升级、强停新版 Leader、损坏副本拒绝、旧程序从完整冷备恢复、继续写读通过。禁止跨代混跑或新写入后直接回退。
 - [ ] 真实多主机与独占物理机 NVMe 继续待验。未上传。
 - [x] P0 联合回归 614 通过、0 失败。4 个默认忽略项均由专项或父测试覆盖。八包摘要、离线重建与 KRP 故障回退通过。
+
+## DR-03 崩溃后离线恢复与发布基线
+
+- [x] Linux Debug 重现原任期重复竞选，补齐 WAL 投票镜像同步修复、损坏独立镜像拒绝与启动首个 panic 诊断。覆盖检查点前 SIGKILL、完整对读和恢复后写入。
+- [x] Linux CI 增加 40 轮真实进程强杀和延迟同步，保留原工作区全量测试与 DR-01、DR-02。
+- [x] msgtrans f4d1674、koris-client 7f9b834、koris-protocol 2f1d4a1 固定到清单和锁文件。Kotlin 坐标 com.netonstream:koris-kotlin:0.1.0。
+- [ ] 真实多主机、独占物理机 NVMe 待验。公开发布与消费待授权。
+- [x] DR-03 本地验收。Linux ARM64 Debug 最终用例 60/60，Release 延迟注入 100/100。macOS 工作区 605 通过、2 个原有忽略项。Rust 1.88 全目标、8 个 crate 摘要及独立构建、三节点恢复与 KRP 冷回退、跨 SDK 和支付验收通过。仅限隔离测试环境。

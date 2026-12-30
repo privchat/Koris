@@ -55,6 +55,8 @@ jobs:
           cargo tree --locked -p koris-raft --prefix none > /tmp/raft-tree
           grep -q '^openraft v0.10.2 ' /tmp/raft-tree || grep -qx 'openraft v0.10.2' /tmp/raft-tree
       - name: Run workspace including DR-02 restore crash boundaries
+        env:
+          RUST_BACKTRACE: '1'
         run: cargo test --locked --workspace --no-fail-fast
 
   peer-pressure:
@@ -80,6 +82,10 @@ jobs:
         run: |
           cargo build --locked --release -p koris --bin koris --bin korisctl --example deploy_probe
           cc -Wall -Werror -O2 -shared -fPIC tools/peer-sync-delay.c -o "$RUNNER_TEMP/peer-sync-delay.so"
+      - name: DR-03 repeat SIGKILL, offline backup and fresh recovery with delayed WAL sync
+        timeout-minutes: 10
+        run: |
+          python3 -Bu tools/crash-replay.py target/release --rounds 40 --parallel 2 --delay-lib "$RUNNER_TEMP/peer-sync-delay.so"
       - name: Verify DR-01 crash WAL protection and Release recovery
         timeout-minutes: 5
         run: |

@@ -526,7 +526,7 @@ CLI、启动摘要、备份生成版本和认证状态报告产品版本。Confi
 
 ## 0.1.0 发布门槛 P0-01～06
 
-1. **传输层**。msgtrans 2.1.0 以 bc3f58e 为候选。d921f67 保留过渡访问器，bc3f58e 移除 Rust 与 UniFFI 旧名。使用 metadata、metadata_length、set_metadata。v1 字节样本保持不变。源码迁移与 KRP 升级分开验收。
+1. **传输层**。msgtrans 2.1.0 以 f4d1674 为候选。d921f67 保留过渡访问器，bc3f58e 移除 Rust 与 UniFFI 旧名。使用 metadata、metadata_length、set_metadata。v1 字节样本保持不变。源码迁移与 KRP 升级分开验收。
 2. **依赖**。日常构建保留可取得的 Git 提交，发布清单使用精确版本。联合演练以相邻工作树作为候选，检查八个规范化清单，逐个生成 SHA-256，再从解包内容离线构建。禁止把联合工作树通过当成远端锁文件通过。
 3. **编译器**。发布的 Rust 库及服务用 1.88.0 验收。请求编号使用 checked_add 与 fetch_update，溢出拒绝分配。快照锁用 fs2 独占文件锁，持有文件至读改写结束。非发布 FFI 及多包打包工具使用当前稳定工具链。
 4. **发行**。单包提交、版本、依赖及 dry-run 必须一致。注册表名称可用性、发布权限及从公共仓库全新安装独立验收。详见 [发布操作](docs/deployment/dependencies.md)。
@@ -539,9 +539,19 @@ CLI、启动摘要、备份生成版本和认证状态报告产品版本。Confi
 
 ### P0 本地验收记录
 
-- 依赖锁为 2f1d4a1 / 06b8d7e / bc3f58e。1.88.0 对工作区和单独源码目录进行全目标锁定检查，使用本地 Cargo 缓存。原始 d9a4699 的两项 E0658 已消除。两个新依赖提交已推送，远端 CI 单独验收。
+- 上轮依赖锁为 2f1d4a1 / 06b8d7e / bc3f58e。1.88.0 对工作区和单独源码目录进行全目标锁定检查，使用本地 Cargo 缓存。原始 d9a4699 的两项 E0658 已消除。两个新依赖提交已推送，远端 CI 单独验收。
 - 八包 SHA256SUMS 复核通过。msgtrans、koris-protocol 各自的 cargo publish --dry-run 均在上传前退出。KRP v1 旧程序 SHA-256 为 2491fe42a66e01096074c3136f32b939fa442f53bd7910db5a1ebc690917cd28。最终演练冷回退从 revision 2 读回并写至 3，耗时 476 ms，新版三节点恢复耗时 921 ms，仅代表本机。
 - 非计划强停 Leader 观测到 2 次请求失败，恢复 6.842 s。计划移交该轮无失败，恢复 1.382 s。维护流量两轮分别核验 1188 和 1234 笔，未知结果与读失败均为零，最大间隙分别 442 ms、3559 ms。不能承诺零中断。
 - Rust 1.88 联合工作区排除单独验收的 msgtrans，614 通过、0 失败、4 默认忽略。maintenance_routes 与 real_server 指向 Release 服务另跑通过，two_phase_commit_cost 以 Release 单跑通过，quick_repair_child 由父进程指定 --ignored 调起。Kotlin macOS ARM64 7 项通过，跨 SDK 契约、轮换、错误 SAN、滚动故障、维护流量与无多数派停机通过。
 
 单包预演在全新的临时 target 目录运行。只采信本次产生的同名 .crate，多个副本须具有相同 SHA-256，缺失或冲突直接失败。先前从共享 target/package 根目录取得的单包摘要作废，联合演练的 SHA256SUMS 独立核对。
+
+## DR-03 离线备份的选举安全
+
+Linux Debug 在 SIGKILL 后重现 OpenRaft 0.10.2 的 proposer/leader.rs:145 断言。原 WAL 的投票为任期 1，回放到索引 102 或 103。save_vote 先同步 WAL，再异步持久化 redb 中的 raft_meta/vote。检查点前崩溃会丢失镜像。离线回放已提交日志时无需再选举，旧实现只恢复内存中的 vote，随后复制的 redb 可能已有任期 1 的 applied，却没有相应投票。独立恢复从空投票开始，第一个候选任期又是 1，无法超过最后日志任期。后续 GetLinearizer 返回 panicked 是核心任务退出后的症状。Release 关闭调试断言不能保证任期安全。
+
+- 打开 WAL 时，先校验并恢复原始投票（含节点、任期及 committed 位）。缺失或滞后的镜像同步写回，冲突或写入失败立即报错。即使 applied 已追平，也必须在提前返回前执行。正常请求路径不新增同步写。
+- 离线备份在复制前同步 redb。独立镜像进入新 WAL 或替换目标目录之前，投票任期不得低于已应用任期。无原始 WAL 时禁止推测投票。遇到旧坏镜像，应从保有原 WAL 的源目录重新备份，或使用已验证的其他备份。带 WAL 的升级备份保留独立恢复路径。
+- Debug 用例检查丢失及滞后镜像、旧镜像强制恢复拒绝、100 个键值和修订号、恢复后下一次写入。Linux Release 运行 python3 tools/crash-replay.py target/release --rounds 40 --parallel 2 --delay-lib /path/to/peer-sync-delay.so。每轮新建目录，确认 1、2、31、100 或 127 次写入后 SIGKILL，离线备份，在新目录恢复并逐键读取。恢复端 WAL 同步延迟轮换 0、10、100、300 ms，保留真实同步。任何后台 panic 均判失败。
+
+当前发布基线为 msgtrans 2.1.0 f4d1674、koris-protocol 2f1d4a1、koris-client 7f9b834。相对 bc3f58e 仅调整公开 API 快照顺序。既有互通记录保留原始提交。

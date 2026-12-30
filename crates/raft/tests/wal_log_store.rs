@@ -1043,3 +1043,57 @@ async fn a_stuck_fsync_or_checkpoint_says_which_it_is() {
 }
 
 use openraft::async_runtime::WatchReceiver as _;
+
+#[tokio::test]
+async fn replay_repairs_missing_and_stale_backup_votes_before_any_election() {
+    use koris_storage::{WriteBatch, WriteOptions};
+    let dir = tempfile::tempdir().unwrap();
+    let wal = wal_dir(dir.path());
+    let engine = Arc::new(RedbEngine::open(dir.path().join("vote.redb")).unwrap());
+    let old = openraft::Vote::new_committed(1, 7);
+    let latest = openraft::Vote::new(4, 9);
+    {
+        let mut log = WalLogStore::open(&wal, engine.clone(), small()).await.unwrap();
+        log.save_vote(&old).await.unwrap();
+        log.save_vote(&latest).await.unwrap();
+    }
+    for previous in [None, Some(old)] {
+        // Simulate a checkpoint lagging the synced WAL at SIGKILL.
+        let mut batch = WriteBatch::new();
+        if let Some(v) = previous {
+            batch.put("raft_meta", b"vote", &bincode::serialize(&v).unwrap());
+        } else {
+            batch.delete("raft_meta", b"vote");
+        }
+        engine.commit(batch, WriteOptions::default()).await.unwrap();
+        let mut log = WalLogStore::open(&wal, engine.clone(), small()).await.unwrap();
+        assert_eq!(log.read_vote().await.unwrap(), Some(latest));
+        let snap = engine.snapshot().await.unwrap();
+        assert_eq!(
+            snap.get("raft_meta", b"vote").await.unwrap(),
+            Some(bincode::serialize(&latest).unwrap())
+        );
+    }
+}
+
+#[tokio::test]
+async fn standalone_image_cannot_campaign_behind_applied_term() {
+    use koris_storage::{WriteBatch, WriteOptions};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Arc::new(RedbEngine::open(dir.path().join("old.redb")).unwrap());
+    let applied: koris_raft::KorisLogId = openraft::LogId::new(
+        openraft::impls::leader_id_adv::LeaderId { term: 3, node_id: 7 },
+        102,
+    );
+    let mut batch = WriteBatch::new();
+    batch.put(
+        "mvcc_meta",
+        koris_storage::mvcc::store::META_KEY_RAFT_APPLIED,
+        &bincode::serialize(&Some(applied)).unwrap(),
+    );
+    engine.commit(batch, WriteOptions::default()).await.unwrap();
+    let wal = wal_dir(dir.path());
+    let err = WalLogStore::open(&wal, engine, small()).await.err().unwrap();
+    assert!(err.to_string().contains("backup vote behind applied term"));
+    assert!(!wal.exists());
+}

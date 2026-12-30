@@ -437,6 +437,9 @@ pub async fn cmd_backup(data_dir: &Path, node_id: NodeId, out: &Path) -> anyhow:
             );
         }
     }
+    // Persist replay and any final election mirror before copying raw redb pages.
+    engine.sync().await?;
+    koris_raft::wal_log_store::validate_image_vote(engine.snapshot().await?.as_ref()).await?;
     // Never truncate a prior backup, a symlink target or the source itself.
     let parent = out
         .parent()
@@ -626,6 +629,10 @@ async fn restore_inner(
         }
         rev
     };
+    if !sidecar {
+        let staged_db = RedbEngine::open(&image)?;
+        koris_raft::wal_log_store::validate_image_vote(staged_db.snapshot().await?.as_ref()).await?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

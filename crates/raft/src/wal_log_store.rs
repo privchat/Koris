@@ -532,12 +532,39 @@ fn sync_parent(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Check standalone images before replacing a directory or creating a new WAL.
+pub async fn validate_image_vote(snap: &dyn koris_storage::Snapshot) -> anyhow::Result<()> {
+    // A standalone image has no authoritative WAL to repair its vote from.
+    // Never invent a vote or let OpenRaft campaign behind the applied term.
+    if let Some(raw) = snap
+        .get("mvcc_meta", koris_storage::mvcc::store::META_KEY_RAFT_APPLIED)
+        .await?
+    {
+        let applied: Option<crate::KorisLogId> = bincode::deserialize(&raw)?;
+        if let Some(id) = applied {
+            let saved: Option<openraft::alias::VoteOf<TypeConfig>> =
+                snap.get(TABLE_META, META_VOTE)
+                    .await?
+                    .as_deref()
+                    .map(bincode::deserialize)
+                    .transpose()?;
+            anyhow::ensure!(
+                saved.map_or(0, |v| v.leader_id.term) >= id.leader_id.term,
+                "backup vote behind applied term {}; recover from the original WAL or a verified backup",
+                id.leader_id.term
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Build `dir` from the log in the data file's `raft_log`/`raft_meta`
 /// (a data directory from before #85, or one just restored from a
 /// backup). Returns how many entries were copied.
 async fn migrate(dir: &Path, engine: &Arc<dyn KvStore>, opts: WalOptions) -> anyhow::Result<u64> {
     let snap = engine.snapshot().await?;
     let vote = snap.get(TABLE_META, META_VOTE).await?;
+    validate_image_vote(snap.as_ref()).await?;
     let committed = snap.get(TABLE_META, META_COMMITTED).await?;
     let purged = snap.get(TABLE_META, META_LAST_PURGED).await?;
 
@@ -659,6 +686,22 @@ impl WalLogStore {
             Some(b) => Some(bincode::deserialize(&b)?),
             None => None,
         };
+
+        // The vote is synced to the WAL, but its redb mirror can lag a crash.
+        // Repair before returning even when all entries are already applied:
+        // offline backup can copy redb without another election or save_vote.
+        if let Some((_, bytes)) = replay.meta.get(&KIND_VOTE) {
+            let mirrored = engine.snapshot().await?.get(TABLE_META, META_VOTE).await?;
+            if mirrored.as_deref() != Some(bytes.as_slice()) {
+                if let Some(raw) = mirrored {
+                    let prior: openraft::alias::VoteOf<TypeConfig> = bincode::deserialize(&raw)?;
+                    anyhow::ensure!(Some(prior) <= vote, "backup vote conflicts with WAL");
+                }
+                let mut batch = WriteBatch::new();
+                batch.put(TABLE_META, META_VOTE, bytes);
+                engine.commit(batch, WriteOptions::default()).await?;
+            }
+        }
 
         let reader = wal.reader();
         let entries: BTreeMap<u64, Slot> = replay

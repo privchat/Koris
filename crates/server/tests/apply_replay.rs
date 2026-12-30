@@ -23,7 +23,12 @@ const KEYS: i64 = 100;
 /// Start `fastetcd` on `dir` and connect a KV client to it.
 async fn start(dir: &Path) -> (spawned::Spawned, KvClient) {
     // Ports it cannot lose, and its output kept for a failure (#63).
-    let member = spawned::spawn_koris(&[std::ffi::OsStr::new("--data-dir"), dir.as_os_str()]).await;
+    let member = spawned::spawn_koris(&[
+        std::ffi::OsStr::new("--data-dir"),
+        dir.as_os_str(),
+        // Leave the vote mirror and applies exposed to a real crash before checkpoint.
+        std::ffi::OsStr::new("--wal-checkpoint-interval-ms=600000"),
+    ]).await;
     let url = member.client_url();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
@@ -33,7 +38,13 @@ async fn start(dir: &Path) -> (spawned::Spawned, KvClient) {
                 return (member, kv);
             }
         }
-        assert!(tokio::time::Instant::now() < deadline, "fastetcd did not come up:\n{}", member.log_tail());
+        // Repeated linearizer errors bury the original RaftCore panic in the tail.
+        let log = std::fs::read_to_string(&member.log).unwrap_or_default();
+        if let Some(offset) = log.find("panicked at") {
+            panic!("Koris startup panic in {}:\n{}", dir.display(),
+                   log[offset..].lines().take(60).collect::<Vec<_>>().join("\n"));
+        }
+        assert!(tokio::time::Instant::now() < deadline, "Koris did not come up:\n{}", member.log_tail());
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -141,6 +152,22 @@ async fn an_offline_backup_after_sigkill_holds_every_acknowledged_put() {
         .output()
         .unwrap();
     assert!(out.status.success(), "restore failed: {}", String::from_utf8_lossy(&out.stderr));
+    // Recreate an old incomplete image. Even --force must not replace a healthy store.
+    let broken = dir.path().join("missing-vote.redb");
+    std::fs::copy(&backup, &broken).unwrap();
+    {
+        use koris_storage::{KvStore, WriteBatch, WriteOptions};
+        let engine = RedbEngine::open(&broken).unwrap();
+        let mut batch = WriteBatch::new();
+        batch.delete("raft_meta", b"vote");
+        engine.commit(batch, WriteOptions::default()).await.unwrap();
+    }
+    let refused = std::process::Command::new(fastetcd)
+        .arg("--data-dir").arg(restored.path())
+        .arg("restore").arg(&broken).arg("--force").output().unwrap();
+    assert!(!refused.status.success());
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(error.contains("backup vote behind applied term"), "{error}");
     let (_child, mut kv) = start(restored.path()).await;
     let all = kv
         .range(RangeRequest { key: b"k".to_vec(), range_end: b"l".to_vec(), ..Default::default() })
@@ -148,6 +175,16 @@ async fn an_offline_backup_after_sigkill_holds_every_acknowledged_put() {
         .expect("range")
         .into_inner();
     assert_eq!(all.count, KEYS, "every acknowledged put is in the restored member");
-    let last = all.kvs.last().unwrap();
-    assert_eq!((last.key.as_slice(), last.value.as_slice()), (format!("k{:03}", KEYS - 1).as_bytes(), format!("v{}", KEYS - 1).as_bytes()));
+    assert_eq!(all.kvs.len(), KEYS as usize);
+    for (i, item) in all.kvs.iter().enumerate() {
+        assert_eq!(item.key, format!("k{i:03}").into_bytes());
+        assert_eq!(item.value, format!("v{i}").into_bytes());
+        assert_eq!(item.mod_revision, i as i64 + 2);
+    }
+    let written = kv.put(PutRequest {
+        key: b"after".to_vec(),
+        value: b"restore".to_vec(),
+        ..Default::default()
+    }).await.expect("post-restore write").into_inner();
+    assert_eq!(written.header.unwrap().revision, KEYS + 2);
 }
