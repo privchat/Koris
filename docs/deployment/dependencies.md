@@ -48,7 +48,7 @@
 - REL-03 使用 crates.io 官方 openraft 和 openraft-legacy，均锁定 =0.10.2。后者仅用于分块快照接口适配。
 - REL-04 在同一父目录准备 koris、koris-client、koris-protocol 和 msgtrans 的候选工作树。执行 `python3 tools/package-rehearsal.py --recovery`。脚本将候选源码复制进临时工作区，用精确版本的路径依赖替换三处 Git 来源，交给 Cargo 的临时 registry 联合打包并验证。检查归一化 manifest，再用临时工作区源码编译 Release 执行恢复演练。归档输出在 target/rehearsal/package，仅供本地验证，不可直接上传。
 - REL-05 Kotlin 2.5.0、coroutines 1.11.0、serialization-json 1.13.0、io 0.5.0、tls 0.4.0、openssl 4.1.0-1、msgtrans 0.5.1。签名演练见 koris-kotlin/SPEC.md。
-- REL-06 区分已推送的 DR 基线与本地候选。正式上传前在干净提交核对所有权、名称、版本、许可、签名与校验清单，确认真实 registry 可解析。先发 msgtrans、koris-protocol、koris-domain，再发 koris-client、koris-storage，最后发 koris-raft、koris-migrate、koris。每一步等待上游可解析，再替换实际清单中的 Git 来源并更新锁，运行 cargo publish --dry-run 和新项目安装测试。Maven Central 另验 org.privchat 权限与公钥可发现性。
+- REL-06 区分已推送的 DR 基线与本地候选。正式上传前在干净提交核对所有权、名称、版本、许可、签名与校验清单，确认真实 registry 可解析。先发 msgtrans、koris-protocol、koris-domain，再发 koris-client、koris-storage，最后发 koris-raft、koris-migrate、koris。每一步等待上游可解析，再替换实际清单中的 Git 来源并更新锁，运行 cargo publish --dry-run 和新项目安装测试。Maven Central 统一使用 com.netonstream:koris-kotlin:0.1.0。签名前确认命名空间权限及公钥可发现性。
 
 ### P0 操作顺序
 

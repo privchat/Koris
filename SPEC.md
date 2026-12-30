@@ -482,7 +482,7 @@ python3 tools/capacity.py build/k07 --peak-revisions-per-sec 250 \
 
 ### 0.1.0 版本边界
 
-Koris 自有 Rust 包（koris、koris-domain、koris-storage、koris-raft、koris-migrate、koris-protocol、koris-client）及 org.privchat:koris-kotlin 统一为 0.1.0。korisctl 随服务端发布。两个上游来源独立计版，msgtrans 2.1.0、OpenRaft 0.10.2。联合打包从工作区读取实际版本，协议和 Rust 客户端必须与工作区一致。
+Koris 自有 Rust 包（koris、koris-domain、koris-storage、koris-raft、koris-migrate、koris-protocol、koris-client）及 com.netonstream:koris-kotlin 统一为 0.1.0。korisctl 随服务端发布。两个上游来源独立计版，msgtrans 2.1.0、OpenRaft 0.10.2。联合打包从工作区读取实际版本，协议和 Rust 客户端必须与工作区一致。
 
 CLI、启动摘要、备份生成版本和认证状态报告产品版本。ConfirmLeader 与原有 Downgrade 接口比较日志能力，使用独立 RAFT_FORMAT_VERSION（1.45.2）。这个编号保留对已有日志条目、成员门槛和降级目标的解释，不随产品版本重置。磁盘格式标识和二进制协议不改。产品版本改变仍按现有规则触发启动前安全备份。不得以产品版本号证明跨版本滚动升级安全。
 
