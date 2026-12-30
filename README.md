@@ -25,11 +25,11 @@ To share data, use the same key bytes. Kotlin's `withKoris("staging") { it.get("
 
 ## Quick start
 
-Build with stable Rust. No schema compiler is required. Start a local node in an empty working directory.
+Install [Koris 0.1.0](https://crates.io/crates/koris/0.1.0) with Rust 1.88 or newer. The package includes `korisctl`. Install the optional BoltDB importer separately with `cargo install --locked --version 0.1.0 koris-migrate`. Start a local node in an empty working directory.
 
 ```sh
-cargo build --locked --bin koris --bin korisctl
-target/debug/koris --data-dir ./default.koris --client-addr 127.0.0.1:2379
+cargo install --locked --version 0.1.0 koris
+koris --data-dir ./default.koris --client-addr 127.0.0.1:2379
 ```
 
 In another terminal, check readiness.
@@ -59,9 +59,9 @@ Use `watch.subscribe` from snapshot revision R + 1. Choose a zero window for ord
 ## Inspect a node
 
 ```sh
-target/debug/korisctl status
-target/debug/korisctl members
-target/debug/korisctl leases
+korisctl status
+korisctl members
+korisctl leases
 ```
 
 Set `KORIS_TOKEN` for authenticated requests. The `login USER` command reads `KORIS_PASSWORD` and prints a sensitive token. Keep it out of logs. For remote access, supply `--addr IP:PORT` and `--pin` with the base64 SHA-256 digest of the server's public key (SPKI). Alternatively use `--ca roots.pem --server-name koris.example`.
@@ -94,7 +94,7 @@ msgtrans port. See the [contract](SPEC.md) and [local measurements](docs/benchma
 
 The Cargo package and server binary are both named `koris`. The default build
 includes `koris::server` and `koris::client`. Both use `koris::protocol`.
-For a client application, disable default features and enable only `client`.
+For a client application, use `koris = { version = "=0.1.0", default-features = false, features = ["client"] }` or depend directly on `koris-client = "=0.1.0"`.
 For payload types alone, disable default features without enabling either role.
 
 ```rust

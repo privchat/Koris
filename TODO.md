@@ -165,7 +165,7 @@ RT-06、08 已在 macOS ARM64 验证回环 TLS、错误 CA 拒绝、鉴权写入
 - [ ] 跨故障域备份、真实多主机演练、独占物理机 NVMe 继续待验。
 - [x] DR-01 在目标独占期间检查 WAL 与持久化进度，强杀后直接覆盖及 --force 均拒绝，核对 WAL 摘要和重启读回。
 - [x] DR-02 七阶段进程退出注入、标记保护、独立目录恢复、残尾拒绝，接入 Linux 工作流。
-- [ ] 正式上传前按[依赖核对与发布顺序](docs/deployment/dependencies.md)解除真实 registry 解析阻断并复验。
+- [x] Rust 公开索引与安装已复验。
 
 ### REL 本地发布演练
 - [x] REL-01 更新撤回的 pin-project-lite、validit、serde 系列锁定版本。
@@ -173,13 +173,13 @@ RT-06、08 已在 macOS ARM64 验证回环 TLS、错误 CA 拒绝、鉴权写入
 - [x] REL-03 切换官方 OpenRaft 0.10.2，删除内置源码和自有发行包。
 - [x] REL-04 联合打包 protocol、client、domain、storage、raft、migrate、koris、msgtrans。
 - [x] REL-05 Kotlin 本地 Maven 签名和独立消费。详见 SDK SPEC。
-- [ ] 正式上传、真实多主机和独占物理机 NVMe 仍待验。
+- [ ] 真实多主机与独占物理机 NVMe 待验。Kotlin 未上传。
 - [x] REL-06 已推送 DR 基线六个工作流成功，本地候选全量回归与 Release 灾备通过。详见 SPEC 的 REL-06 验收记录。后续候选推送后需独立复验 CI。
 
 ### 0.1.0 与上游
 - [x] 统一七个自有 Rust 包与 Kotlin SDK 的默认版本，分开产品标识和 Raft 日志能力。
 - [x] OpenRaft 0.10.2 隔离迁移验证，覆盖单选民刷盘、慢盘追赶、指定 Leader 移交及故障回退。只对可复现的上游差异提 PR。
-- [ ] 0.1.0 候选尚未上传。真实多主机和独占物理机 NVMe 保留待验。
+- [ ] 真实多主机与独占物理机 NVMe 待验。Kotlin 未上传。
 - [x] REL 基线 7 个工作流成功。本地 0.1.0 回归、联合打包、签名及恢复通过，详见 SPEC 版本统一验收记录。
 
 ### REL-07 官方 OpenRaft 迁移
@@ -200,10 +200,10 @@ RT-06、08 已在 macOS ARM64 验证回环 TLS、错误 CA 拒绝、鉴权写入
 - [x] P0-03 Rust 客户端替换两处高版本 API，1.88.0 联合候选全目标及最小库、仅客户端、仅服务端编译通过。三仓增加 MSRV 作业。
 - [x] P0-03 上轮固定 protocol 2f1d4a1、client 06b8d7e、msgtrans bc3f58e，同步 Cargo.lock。使用本机 Git 对象缓存，原工作区和独立源码目录都通过 1.88.0 离线锁定检查。
 - [x] 远端复验。冻结基线四仓 9 个工作流、18 个作业通过，覆盖迁移后的固定引用。
-- [ ] P0-04 msgtrans 和 koris-protocol 单包 dry-run 通过，按提交发布入口已实现。公开索引 msgtrans 最新为 2.0.0，七个 Koris 包查询为 404。名称、发布权限、逐包公开解析和安装待验。
+- [x] P0-04 Rust 正式发布与公开解析已完成，见文末。
 - [ ] P0-05 Maven 本地签名、独立验签与三端消费通过。已确认 com.netonstream 可访问且公钥可发现，公开发布与下载待验。
 - [x] P0-06 本机三进程停写升级、强停新版 Leader、损坏副本拒绝、旧程序从完整冷备恢复、继续写读通过。禁止跨代混跑或新写入后直接回退。
-- [ ] 真实多主机与独占物理机 NVMe 继续待验。未上传。
+- [ ] 真实多主机与独占物理机 NVMe 继续待验。Kotlin 未上传。
 - [x] P0 联合回归 614 通过、0 失败。4 个默认忽略项均由专项或父测试覆盖。八包摘要、离线重建与 KRP 故障回退通过。
 
 ## DR-03 崩溃后离线恢复与发布基线
@@ -211,7 +211,7 @@ RT-06、08 已在 macOS ARM64 验证回环 TLS、错误 CA 拒绝、鉴权写入
 - [x] Linux Debug 重现原任期重复竞选，补齐 WAL 投票镜像同步修复、损坏独立镜像拒绝与启动首个 panic 诊断。覆盖检查点前 SIGKILL、完整对读和恢复后写入。
 - [x] Linux CI 增加 40 轮真实进程强杀和延迟同步，保留原工作区全量测试与 DR-01、DR-02。
 - [x] msgtrans f4d1674、koris-client 7f9b834、koris-protocol 2f1d4a1 固定到清单和锁文件。Kotlin 坐标 com.netonstream:koris-kotlin:0.1.0。
-- [ ] 真实多主机、独占物理机 NVMe 待验。公开发布与消费待授权。
+- [ ] 真实多主机与独占物理机 NVMe 待验。Kotlin 未上传。
 - [x] DR-03 本地验收。Linux ARM64 Debug 最终用例 60/60，Release 延迟注入 100/100。macOS 工作区 605 通过、2 个原有忽略项。Rust 1.88 全目标、8 个 crate 摘要及独立构建、三节点恢复与 KRP 冷回退、跨 SDK 和支付验收通过。仅限隔离测试环境。
 
 ## 0.1.0 发布候选冻结（2026-12-30）
@@ -219,6 +219,12 @@ RT-06、08 已在 macOS ARM64 验证回环 TLS、错误 CA 拒绝、鉴权写入
 - [x] RC-01 七仓同步并锁定[源码基线](SPEC.md)，不发正式标签。上一轮四仓 CI 18/18 通过。
 - [x] RC-02 八份本地归档摘要复核，四个独立包单包预演通过，见[依赖与顺序](docs/deployment/dependencies.md)。
 - [x] RC-03 Kotlin 四坐标和 25 个依赖 POM 核对完成，三端离线消费通过，公开密钥验签 22/22。
-- [ ] P0-04 取得 msgtrans 发布与七个新包创建权限。授权后按顺序逐包预演、发布、复核索引与所有者，完成剩余四包真实解析及空目录安装验证。
-- [ ] P0-05 确认 Central 当前账号对 com.netonstream 有发布权限。授权后发布四坐标并从 Central 独立消费。
+- [x] P0-04 Rust 正式发布与公开解析已完成，见文末。
+- [ ] P0-05 Central 已验证 com.netonstream。复核组织配额，获授权后发布四坐标并从 Central 独立消费。
 - [ ] 跨故障域备份、真实多主机与独占物理机 NVMe 继续待验。
+
+## Rust 0.1.0 发布验收
+
+- [x] 公开下载 8 个包，提交、SHA-256、所有者和独立编译通过。隔离目录安装 koris、korisctl、koris-migrate，均为 0.1.0。
+- [x] 正式服务端三进程恢复 1512 ms，冷回退 783 ms，离线备份未丢已确认写入。定期快照落后一个修订。
+- [ ] Kotlin 发布、真实多主机和独占物理机 NVMe 继续待验。

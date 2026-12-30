@@ -41,10 +41,9 @@ def prepare(out):
                          ("crates/server/Cargo.toml", "../../")):
         path = out / file
         for name in ("koris-client", "koris-protocol", "msgtrans"):
-            if not re.search(rf"^{name} = .*git = ", path.read_text(), re.M):
-                continue
-            replace(path, rf'^({name} = \{{ .*?)git = "[^"]+", rev = "[a-f0-9]{{40}}"',
-                    rf'\g<1>path = "{prefix}{name}"')
+            pattern = rf'^({name} = \{{ )(?=version = ")'
+            if re.search(pattern, path.read_text(), re.M):
+                replace(path, pattern, rf'\g<1>path = "{prefix}{name}", ')
     version = re.search(r'^version = "([^"]+)"', (out / "Cargo.toml").read_text(), re.M).group(1)
     for module in ("koris-client", "koris-protocol"):
         if f'version = "{version}"' not in (out / module / "Cargo.toml").read_text().splitlines():

@@ -67,12 +67,7 @@ def main():
             continue
         expected = PACKAGES[dep["name"]][1]
         require(dep["req"] == "=" + expected, "dependency version mismatch: " + dep["name"])
-        if (dep["source"] or "").startswith("git+"):
-            sibling = PACKAGES[dep["name"]][0]
-            ref = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=sibling, text=True).strip()
-            require(dep["source"].endswith("?rev=" + ref), f"refresh {dep['name']} pin before release")
-            require(not subprocess.check_output(["git", "status", "--porcelain"], cwd=sibling),
-                    f"dirty prerequisite {sibling}")
+        require(not (dep["source"] or "").startswith("git+"), "Git dependency: " + dep["name"])
         check_index(dep["name"], expected)
     cmd = ["cargo", "publish", "--locked", "--registry", "crates-io", "-p", name]
     # A dry run can leave a pre-existing target/package/*.crate untouched.
