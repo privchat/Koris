@@ -555,3 +555,21 @@ Linux Debug 在 SIGKILL 后重现 OpenRaft 0.10.2 的 proposer/leader.rs:145 断
 - Debug 用例检查丢失及滞后镜像、旧镜像强制恢复拒绝、100 个键值和修订号、恢复后下一次写入。Linux Release 运行 python3 tools/crash-replay.py target/release --rounds 40 --parallel 2 --delay-lib /path/to/peer-sync-delay.so。每轮新建目录，确认 1、2、31、100 或 127 次写入后 SIGKILL，离线备份，在新目录恢复并逐键读取。恢复端 WAL 同步延迟轮换 0、10、100、300 ms，保留真实同步。任何后台 panic 均判失败。
 
 当前发布基线为 msgtrans 2.1.0 f4d1674、koris-protocol 2f1d4a1、koris-client 7f9b834。相对 bc3f58e 仅调整公开 API 快照顺序。既有互通记录保留原始提交。
+
+## 0.1.0 发布候选冻结（2026-12-30）
+
+冻结下表的源码与依赖，不改正式版本号，不生成正式标签。仅接受发布阻断修复。发生源码、依赖、签名或打包变化时更新对应 SHA，重跑受影响的下游验证并记录新摘要。纯文档提交另记最终发布 SHA，正式发布仍须从干净提交重新预演。
+
+| 仓库 | 冻结提交 | 角色 |
+|---|---|---|
+| msgtrans | f4d167471b4873d52f3b88d584979faad0136d1e | Rust 2.1.0 |
+| koris-protocol | 2f1d4a10977f0807b70c5c4e5ba42451960d0e4d | 协议 0.1.0 |
+| koris-client | 7f9b834f3dc5ffaf1e03d2ebb93b0fe7a49888ab | Rust SDK 0.1.0 |
+| Koris | 5c8d5632b091fd57d43a631c110f85f3a9d144e0 | 五个工作区包 0.1.0 |
+| koris-kotlin | 482c0ab1ab2ddd8d10e1b20eac0e53c9571a3275 | Kotlin SDK 0.1.0 |
+| msgtrans-kotlin | cbce4792030b5811b8e467781c19f44f56adde0e | 对照源码，消费 Central 0.5.1 |
+| neton-application | 798ac305856c8ce2718635d91fd3610cc2ce4487 | 业务验收，不随包发布 |
+
+执行[发布顺序与验收](docs/deployment/dependencies.md)。索引 404 只说明没有查到包，不能预留名称。账号可读、包所有权、令牌可写和上传成功分别记录。不得通过上传探测权限。授权后逐包核对公开版本与摘要，等待索引可解析，失败即停。发现同版本已存在时先核对来源和校验和，不覆盖或盲目重试。
+
+候选冻结不扩大生产支持范围。跨故障域备份、真实多主机和独占物理机 NVMe 验收单独跟踪。

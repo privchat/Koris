@@ -48,7 +48,7 @@
 - REL-03 使用 crates.io 官方 openraft 和 openraft-legacy，均锁定 =0.10.2。后者仅用于分块快照接口适配。
 - REL-04 在同一父目录准备 koris、koris-client、koris-protocol 和 msgtrans 的候选工作树。执行 `python3 tools/package-rehearsal.py --recovery`。脚本将候选源码复制进临时工作区，用精确版本的路径依赖替换三处 Git 来源，交给 Cargo 的临时 registry 联合打包并验证。检查归一化 manifest，再用临时工作区源码编译 Release 执行恢复演练。归档输出在 target/rehearsal/package，仅供本地验证，不可直接上传。
 - REL-05 Kotlin 2.5.0、coroutines 1.11.0、serialization-json 1.13.0、io 0.5.0、tls 0.4.0、openssl 4.1.0-1、msgtrans 0.5.1。签名演练见 koris-kotlin/SPEC.md。
-- REL-06 区分已推送的 DR 基线与本地候选。正式上传前在干净提交核对所有权、名称、版本、许可、签名与校验清单，确认真实 registry 可解析。先发 msgtrans、koris-protocol、koris-domain，再发 koris-client、koris-storage，最后发 koris-raft、koris-migrate、koris。每一步等待上游可解析，再替换实际清单中的 Git 来源并更新锁，运行 cargo publish --dry-run 和新项目安装测试。Maven Central 统一使用 com.netonstream:koris-kotlin:0.1.0。签名前确认命名空间权限及公钥可发现性。
+- REL-06 区分已推送的 DR 基线与本地候选。正式上传前在干净提交核对所有权、名称、版本、许可、签名与校验清单，确认真实 registry 可解析。先发 msgtrans、koris-protocol、koris-domain，再发 koris-client、koris-storage，最后发 koris-raft、koris-migrate、koris。每一步等待上游可解析，检查 Cargo 归一化后的依赖仅引用 registry 且版本精确匹配，保留开发清单 Git 固定引用，运行 cargo publish --dry-run 和新项目安装测试。Maven Central 统一使用 com.netonstream:koris-kotlin:0.1.0。签名前确认命名空间权限及公钥可发现性。
 
 ### P0 操作顺序
 
@@ -64,3 +64,22 @@ python3 tools/release-rust.py --registry msgtrans
 默认合并演练只写本地。联合包用临时路径代替 Git 来源，Cargo 校验后直接从解包目录重建 Release。koris-migrate 是独立程序，不随服务链接。SHA256SUMS 仅对应本地演练包。正式包的提交信息和锁文件可能不同，须单独记录哈希。
 
 正式发布前按 protocol → client → 服务的顺序同步已推送的 Git 引用与 Cargo.lock，确保 client 和服务使用同一 msgtrans。各自干净检出后执行 `cargo +1.88.0 check --locked --workspace --all-targets` 并复验 CI。发行顺序为 msgtrans、koris-protocol、koris-domain、koris-client、koris-storage、koris-raft、koris-migrate、koris。对每个包分别使用 `--registry 包名` 预演。只有获得上传授权才可再传 `--publish-at 完整提交哈希`，该选项执行真实发布。若上传后索引延迟，先查已发布记录，勿重复上传。每次确认版本可解析再进行下一包。最终在空目录从 crates.io 安装 koris 和 koris-migrate 并运行版本、建群、写读及恢复验收。
+
+## 0.1.0 冻结核对结果（2026-12-30）
+
+八个包均声明 Apache-2.0，Cargo 元数据未禁止发布。按上文顺序执行，下表列出真实索引上的前置条件。除 msgtrans 2.1.0 外版本均为 0.1.0。服务使用官方 openraft 和 openraft-legacy 0.10.2。korisctl 是 koris 默认功能中的二进制，不单独注册包名。
+
+| 包 | 需要先在 crates.io 可解析 | 本轮单包预演 |
+|---|---|---|
+| msgtrans | 无内部依赖 | 通过，公开最新 2.0.0 |
+| koris-protocol | 无 | 通过 |
+| koris-domain | 无 | 通过 |
+| koris-client | msgtrans、koris-protocol | 等待 |
+| koris-storage | 无 | 通过 |
+| koris-raft | msgtrans、koris-storage | 等待 |
+| koris-migrate | koris-domain、koris-storage | 等待 |
+| koris | msgtrans、koris-client、koris-protocol、koris-domain、koris-storage、koris-raft | 等待 |
+
+crates.io 的 msgtrans 所有者为 zoujiaqing，本机未发现可用 Cargo 发布令牌。七个新包及相应下划线别名的索引均未查到。首次发布需具有创建新包权限，后续核对各包 owners。八个本地演练包的 SHA256SUMS 复核通过，目录另有旧版归档，禁止整目录上传。
+
+Maven 独立于 Rust 的索引发布顺序。com.netonstream 下的 koris-kotlin 及 -macosarm64、-linuxx64、-linuxarm64 四个 0.1.0 POM 均返回 404。候选 POM 引用的 25 个不同依赖 POM 全部返回 200。现有签名包三端离线消费通过，ZIP SHA-256 为 `d57f798bf0a1d3ecbd96f31e6877623c90998e8fc904cdc415e72a1e4399bf04`。从 keys.openpgp.org 获取公钥 `AA93E367430D0F9FC4CCB7AB4EC1381BAA4F649B` 验签 22/22。Central 可读取该组历史部署，命名空间查询返回 403，尚不能确认当前发布授权。发布前在 Portal 复核账号与 namespace 授权，核对候选包来源，重新生成时重新验签和记录摘要。授权后四坐标同批部署，再移除 staging 从公开仓库复验三端消费。
